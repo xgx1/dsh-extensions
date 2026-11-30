@@ -190,8 +190,8 @@ systemctl --user restart dsh-web
 ## 开发
 
 ```sh
-pnpm install
-pnpm typecheck && pnpm build
+nub install
+nub run typecheck && nub run build
 ```
 
 ## 出处

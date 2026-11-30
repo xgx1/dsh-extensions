@@ -14,7 +14,7 @@ The host half provides no behavior; its row exists so the client-module loader c
 
 ## Install
 
-Add the package to a profile's `dependencies` and its name to `dsh.profile.bundles`, then run `pnpm install` in the profile directory. The bundle patch inserts the roster row.
+Add the package to a profile's `dependencies` and its name to `dsh.profile.bundles`, then run `nub install` in the profile directory. The bundle patch inserts the roster row.
 
 ## Notes
 

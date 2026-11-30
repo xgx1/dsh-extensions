@@ -76,7 +76,7 @@ DSH 宿主插件：**可配置的模型请求重试预算**（重试次数 + 每
 
 ```bash
 cd /home/sx/projects/MyAI/dsh-extensions/plugins/dsh-llm-retry-schedule
-pnpm install && pnpm build            # 产出 lib/index.js（profile 只加载构建产物）
+nub install && nub run build            # 产出 lib/index.js（profile 只加载构建产物）
 dsh plugin --profile web add link:/home/sx/projects/MyAI/dsh-extensions/plugins/dsh-llm-retry-schedule
 # 再把 "dsh-llm-retry-schedule" 追加进 ~/.dsh/profiles/web/package.json 的 dsh.profile.bundles
 dsh --profile web --dump-config | grep -A6 llm-retry-schedule   # 离线确认组合结果
@@ -84,12 +84,12 @@ dsh --profile web --dump-config | grep -A6 llm-retry-schedule   # 离线确认�
 
 `dsh plugin` 只转发 pnpm，**不会**替你选 bundle；`dsh.profile.bundles` 必须自己加（或走 Web 侧栏 Plugins 页 / `plugin_manager` 工具）。base 层开了 HMR，所以配置改动即时生效；插件装卸由 loader 管理，无需重启 `dsh-web.service`。
 
-卸载：从 `dsh.profile.bundles` 移除该包名（或整行 `disabled: true`），再把依赖 `pnpm remove` 掉即可——官方 `llm-retry` 从头到尾都在，卸载后行为立刻回到指数退避。
+卸载：从 `dsh.profile.bundles` 移除该包名（或整行 `disabled: true`），再把依赖 `nub remove` 掉即可——官方 `llm-retry` 从头到尾都在，卸载后行为立刻回到指数退避。
 
 ## 验证
 
 ```bash
-pnpm run typecheck && pnpm test && pnpm run build
+nub run typecheck && nub run test && nub run build
 ```
 
 `tests/` 分三层，全部通过才算数：
