@@ -40,5 +40,12 @@
     "build": "tsdown",
     "typecheck": "tsc --noEmit --pretty false",
     "test": "vitest run"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "nub",
+      "version": "^0.11.3",
+      "onFail": "ignore"
+    }
   }
 }
