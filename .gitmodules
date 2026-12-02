@@ -82,3 +82,6 @@
 [submodule "skills/skills"]
 	path = skills/skills
 	url = https://github.com/xgx1/skills.git
+[submodule "vendor/dsh-agy-native"]
+	path = vendor/dsh-agy-native
+	url = https://github.com/xgx1/dsh-agy-native.git
