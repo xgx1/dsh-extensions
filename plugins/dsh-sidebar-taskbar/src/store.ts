@@ -1,13 +1,15 @@
 /**
- * Turso store for the finished group of the sidebar task bar: one `taskbar.db`
- * under the Harness home, one row per session the bar still owes a look at.
- * The classification and dismissal rules stay in the client; this owns
- * durability only, which browser-local storage cannot give across browsers
- * and host restarts.
+ * Host-side store for the finished group of the sidebar task bar: one
+ * `taskbar.db` under the Harness home, one row per session the bar still
+ * owes a look at. The Rust sidecar (`rust/`) owns the database; this module
+ * only speaks its line-delimited JSON protocol over stdio. Classification and
+ * dismissal rules stay in the client, so this owns durability alone — which
+ * browser-local storage cannot give across browsers and host restarts.
  */
-import { connect, type Database } from '@tursodatabase/database'
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /** The persisted finished-group state: the two sets the client folds. */
 export interface DoneState {
@@ -17,73 +19,54 @@ export interface DoneState {
   readonly unread: readonly string[]
 }
 
-/** One `done` row as read back. */
-interface DoneRow {
-  readonly session_id: string
-  readonly shown: number
-  readonly unread: number
+/** One sidecar reply; `ok` decides which of the two bodies applies. */
+type Reply =
+  | { ok: true; shown?: string[]; unread?: string[] }
+  | { ok: false; error: string }
+
+/** One request waiting for its reply line. */
+interface Waiter {
+  resolve(line: string): void
+  reject(error: Error): void
 }
 
-/** Table DDL. `shown`/`unread` are per-session flags, not list membership. */
-const CREATE_TABLE = `CREATE TABLE IF NOT EXISTS done (
-  session_id TEXT PRIMARY KEY,
-  shown      INTEGER NOT NULL,
-  unread     INTEGER NOT NULL
-) STRICT`
+/** The built sidecar binary, resolved next to this module's package. */
+const DEFAULT_CORE = fileURLToPath(new URL('../rust/target/release/dsh-sidebar-taskbar-core', import.meta.url))
 
-/** Validate a durable row read back from the task bar database. */
-function storedRow(value: unknown): DoneRow {
-  const row = value as Partial<Record<keyof DoneRow, unknown>>
-  if (typeof row.session_id !== 'string' || typeof row.shown !== 'number' || typeof row.unread !== 'number') {
-    throw new Error('taskbar database row does not match the done layout')
-  }
-  return { session_id: row.session_id, shown: row.shown, unread: row.unread }
+/** Whether one reply body reports success. */
+function failed(reply: Reply): string | undefined {
+  return reply.ok ? undefined : reply.error
 }
 
 /**
- * Open the database, creating its directory and the `done` table.
- * @param path - the database file, created owner-only when missing.
- * @returns the open connection.
- */
-async function openDatabase(path: string): Promise<Database> {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  const db = await connect(path)
-  await db.exec('PRAGMA journal_mode = WAL')
-  await db.exec(CREATE_TABLE)
-  return db
-}
-
-/**
- * The Turso {@link DoneState} store. Writes replace the whole set, so a row
- * for a session the bar forgot cannot outlive the request that forgot it.
+ * The Rust sidecar's stdio client. Requests are answered in the order they are
+ * sent, so one queue of waiters pairs each reply with its request. A sidecar
+ * that died is respawned by the next request; the database keeps its state.
  */
 export class DoneStore {
-  private readonly ready: Promise<Database>
-  /** Tail of the write queue: a concurrent write never interleaves transactions. */
-  private writes: Promise<void> = Promise.resolve()
+  private child: ChildProcessWithoutNullStreams | undefined
+  /** Replies that arrived with no waiter left to take them. */
+  private readonly replies: string[] = []
+  /** Requests waiting for a reply, oldest first. */
+  private readonly pending: Waiter[] = []
+  private closing: Promise<void> | undefined
 
   /**
-   * @param path - the database file to keep the finished group in.
+   * @param path - the database file the sidecar keeps the finished group in.
+   * @param core - the sidecar binary; defaults to the built one in this package.
    */
-  constructor(path: string) {
-    this.ready = openDatabase(path)
-    // Every operation re-awaits `ready`, so an open failure surfaces to its caller.
-    this.ready.catch(() => {})
-  }
+  constructor(private readonly path: string, private readonly core: string = DEFAULT_CORE) {}
 
   /**
    * Read every stored session.
    * @returns the two sets, in no promised order.
    */
   async read(): Promise<DoneState> {
-    const db = await this.ready
-    const statement = await db.prepare('SELECT session_id, shown, unread FROM done')
-    const rows: unknown[] = await statement.all()
-    const stored = rows.map(storedRow)
-    return {
-      shown: stored.filter(row => row.shown !== 0).map(row => row.session_id),
-      unread: stored.filter(row => row.unread !== 0).map(row => row.session_id),
-    }
+    const reply = await this.request({ cmd: 'read' })
+    const error = failed(reply)
+    if (error !== undefined) throw new Error('taskbar: read failed: ' + error)
+    if (!reply.ok) throw new Error('taskbar: read failed')
+    return { shown: reply.shown ?? [], unread: reply.unread ?? [] }
   }
 
   /**
@@ -91,41 +74,105 @@ export class DoneStore {
    * @param state - the sets to keep; every other stored row is dropped.
    */
   async write(state: DoneState): Promise<void> {
-    const db = await this.ready
-    const shown = new Set(state.shown)
-    const unread = new Set(state.unread)
-    const ids = new Set([...shown, ...unread])
-    await this.serialize(async () => {
-      await db.exec('BEGIN IMMEDIATE')
-      try {
-        await (await db.prepare('DELETE FROM done')).run()
-        const insert = await db.prepare('INSERT INTO done (session_id, shown, unread) VALUES (?, ?, ?)')
-        for (const id of ids) await insert.run(id, shown.has(id) ? 1 : 0, unread.has(id) ? 1 : 0)
-        await db.exec('COMMIT')
-      } catch (error: unknown) {
-        await db.exec('ROLLBACK')
-        throw error
+    const reply = await this.request({ cmd: 'write', shown: state.shown, unread: state.unread })
+    const error = failed(reply)
+    if (error !== undefined) throw new Error('taskbar: write failed: ' + error)
+  }
+
+  /**
+   * Stop the sidecar. Idempotent; the database is left openable by a restart.
+   * @returns resolution after the process is gone or never started.
+   */
+  async close(): Promise<void> {
+    this.closing ??= this.stop()
+    await this.closing
+  }
+
+  /**
+   * Send one request and await its reply.
+   *
+   * A sidecar that died while the request was in flight cannot answer it, so
+   * that request fails and the next one starts a fresh sidecar; the host route
+   * reports the failure rather than the bar silently persisting nothing.
+   * @param body - the request payload.
+   * @returns the sidecar's reply for that request.
+   */
+  private async request(body: Record<string, unknown>): Promise<Reply> {
+    const child = this.ensureChild()
+    const line = await this.exchange(child, JSON.stringify(body))
+    return JSON.parse(line) as Reply
+  }
+
+  /**
+   * Write one request line and read the reply line that answers it.
+   * @param child - the live sidecar.
+   * @param line - the serialized request.
+   * @returns the serialized reply.
+   */
+  private exchange(child: ChildProcessWithoutNullStreams, line: string): Promise<string> {
+    const ready = this.replies.shift()
+    if (ready !== undefined) return Promise.resolve(ready)
+    return new Promise<string>((resolve, reject) => {
+      const waiter: Waiter = { resolve, reject }
+      // A reply that arrives after the sidecar died cannot be trusted to
+      // answer this request, so a failed write removes the waiter instead of
+      // leaving it to take the next process's reply.
+      const dropWaiter = (): void => {
+        const at = this.pending.indexOf(waiter)
+        if (at !== -1) this.pending.splice(at, 1)
+        reject(new Error('taskbar: sidecar stdin closed'))
       }
+      child.stdin.once('error', dropWaiter)
+      this.pending.push(waiter)
+      child.stdin.write(line + '\n')
     })
   }
 
   /**
-   * Release the connection. Idempotent; an opening database is awaited first.
-   * @returns resolution after the connection is closed.
+   * Start the sidecar unless one is already live.
+   * @returns the live child.
    */
-  async close(): Promise<void> {
-    const db = await this.ready.catch(() => undefined)
-    await db?.close()
+  private ensureChild(): ChildProcessWithoutNullStreams {
+    if (this.child !== undefined) return this.child
+    // The sidecar creates the directory too, but creating it here keeps its
+    // stderr free of a first-run notice.
+    void mkdir(dirname(this.path), { recursive: true, mode: 0o700 }).catch(() => {})
+    const child = spawn(this.core, [this.path], { stdio: ['pipe', 'pipe', 'pipe'] })
+    this.child = child
+    let buffered = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      buffered += chunk
+      const lines = buffered.split('\n')
+      buffered = lines.pop() ?? ''
+      for (const line of lines) {
+        if (line === '') continue
+        const waiter = this.pending.shift()
+        if (waiter === undefined) this.replies.push(line)
+        else waiter.resolve(line)
+      }
+    })
+    const drop = (): void => {
+      if (this.child === child) this.child = undefined
+      for (const waiter of this.pending.splice(0)) waiter.reject(new Error('taskbar: sidecar exited'))
+    }
+    child.once('exit', drop)
+    child.once('error', drop)
+    // A sidecar nobody reads would block on a full stderr pipe.
+    child.stderr.resume()
+    return child
   }
 
   /**
-   * Run one write past every other write.
-   * @param work - the write to run once the queue reaches it.
-   * @returns the write's own result.
+   * Ask the sidecar to exit and wait for it.
+   * @returns resolution once the process is gone.
    */
-  private serialize<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.writes.then(work, work)
-    this.writes = run.then(() => {}, () => {})
-    return run
+  private async stop(): Promise<void> {
+    const child = this.child
+    if (child === undefined) return
+    const exited = new Promise<void>((resolve) => { child.once('exit', () => { resolve() }) })
+    child.stdin.end('{"cmd":"close"}\n')
+    await exited
+    this.child = undefined
   }
 }

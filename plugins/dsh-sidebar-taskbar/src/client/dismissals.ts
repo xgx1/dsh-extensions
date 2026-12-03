@@ -16,7 +16,7 @@
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { isSubagentSession } from './tasks.ts'
+import { isSubagentSession, runningRoots } from './tasks.ts'
 
 /** Finished-group state, JSON-shaped so the host can store it. */
 export interface DoneState {
@@ -49,7 +49,10 @@ const DONE_PATH = '/plugins/dsh-sidebar-taskbar/done'
  * official flag falling is deliberately ignored: that is the harness
  * acknowledging the completion by opening the session, and the row must outlive
  * it. A session that runs again leaves the finished group for the running one,
- * and one that leaves the Session list leaves both groups. Subagent-origin
+ * and one that leaves the Session list leaves both groups. A root also counts
+ * as running while any of its subagents still runs ({@link runningRoots}), so a
+ * turn whose delegated work outlives it announces its completion only once that
+ * work is done too. Subagent-origin
  * sessions are never bar rows, so an entry recorded before that rule existed
  * is dropped here rather than lingering until the user closes it.
  * @param state - state carried from the previous snapshot.
@@ -71,6 +74,9 @@ export function reduceDone(
   if (list.phase !== 'ready') return state
   const shown = new Set(state.shown)
   const announced = new Set(state.unread)
+  // A root whose descendants still run has not finished its round, so the
+  // completion signal waits for the whole subtree — the running group holds it.
+  const running = runningRoots(list, status)
   for (const id of [...seenRunning]) {
     if (list.byId[id] === undefined) seenRunning.delete(id)
   }
@@ -83,14 +89,14 @@ export function reduceDone(
       continue
     }
     const facts = status.get(id)
-    if (facts === undefined) continue
-    if (facts.running === true) {
+    if (running.has(id)) {
       // Running again: the last completion is spent, a new one will be owed.
       shown.delete(id)
       announced.delete(id)
       seenRunning.add(id)
       continue
     }
+    if (facts === undefined) continue
     // shortcut: a turn that ends while this page is closed leaves neither signal
     // here, so only the official flag can cover it.
     if (announced.has(id)) continue
