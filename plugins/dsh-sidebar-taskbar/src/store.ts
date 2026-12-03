@@ -45,6 +45,8 @@ function failed(reply: Reply): string | undefined {
  */
 export class DoneStore {
   private child: ChildProcessWithoutNullStreams | undefined
+  /** Why the last spawn failed; the next request reports it instead of a bare exit. */
+  private spawnError: Error | undefined
   /** Replies that arrived with no waiter left to take them. */
   private readonly replies: string[] = []
   /** Requests waiting for a reply, oldest first. */
@@ -130,10 +132,11 @@ export class DoneStore {
 
   /**
    * Start the sidecar unless one is already live.
-   * @returns the live child.
+   * @returns the child to write to; a spawn failure surfaces on its first use.
    */
   private ensureChild(): ChildProcessWithoutNullStreams {
     if (this.child !== undefined) return this.child
+    this.spawnError = undefined
     // The sidecar creates the directory too, but creating it here keeps its
     // stderr free of a first-run notice.
     void mkdir(dirname(this.path), { recursive: true, mode: 0o700 }).catch(() => {})
@@ -154,10 +157,16 @@ export class DoneStore {
     })
     const drop = (): void => {
       if (this.child === child) this.child = undefined
-      for (const waiter of this.pending.splice(0)) waiter.reject(new Error('taskbar: sidecar exited'))
+      const reason = this.spawnError?.message ?? 'taskbar: sidecar exited'
+      for (const waiter of this.pending.splice(0)) waiter.reject(new Error(reason))
     }
     child.once('exit', drop)
-    child.once('error', drop)
+    child.once('error', (error: Error) => {
+      // A missing binary is the usual cause; the caller's caller reports the
+      // path so the fix (build the sidecar) is in the message.
+      this.spawnError = new Error('taskbar: cannot start ' + this.core + ': ' + error.message)
+      drop()
+    })
     // A sidecar nobody reads would block on a full stderr pipe.
     child.stderr.resume()
     return child
