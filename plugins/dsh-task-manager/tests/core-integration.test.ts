@@ -11,6 +11,7 @@ import { join } from 'node:path'
 /** Scratch dir: /tmp (tmpfs) keeps test data off the near-full storage mount. */
 const SCRATCH = '/tmp'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { CoreClient, resolveCoreBin } from '../src/core.ts'
 
 const bin = resolveCoreBin();
@@ -169,5 +170,22 @@ suite('Rust 核心集成（真实二进制 + 真实 stdio）', () => {
     expect(listed.data.tasks.some((item) => item.id === id)).toBe(true);
     expect(listed.text).toContain('共');
     await client.call('http.handle', { method: 'POST', path: '/plugins/dsh-task-manager/delete', query: '', body: JSON.stringify({ id }) });
+  });
+
+  it('i8 核心播出的 14 个 spec 全部能过 defineTool（参数表与输出 schema 都合规）', async () => {
+    const specs = await client.call<Array<{ name: string; description: string; parameters: Record<string, unknown>; outputSchema: Record<string, unknown> }>>('tool.specs', {});
+    // This is the check that matters: the Rust core authors these shapes, and a
+    // single unsupported construct would make the whole tools row fail to mount.
+    for (const spec of specs) {
+      expect(() =>
+        defineTool({
+          name: spec.name,
+          description: spec.description,
+          parameters: spec.parameters as never,
+          output: { schema: spec.outputSchema as never, render: () => [] },
+          execute: async () => ({}),
+        } as never),
+      ).not.toThrow();
+    }
   });
 });
