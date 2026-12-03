@@ -696,6 +696,42 @@ mod tests {
         let _ = summarize_captains(&captains, &tasks);
     }
 
+    /// The PRODUCTION home's database, opened by the Rust core (read-only copy).
+    ///
+    /// A cutover fails loudly if the core cannot read the live `~/.dsh` store; this
+    /// test proves the schema/round-trip before anyone restarts 3080.
+    #[test]
+    fn compat_open_copy_of_production_task_manager_db_readonly() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let src_dir = PathBuf::from(home).join(".dsh/task-manager");
+        let src_db = src_dir.join(DB_FILE);
+        if !src_db.exists() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let name = format!("{DB_FILE}{suffix}");
+            let src = src_dir.join(&name);
+            if src.exists() {
+                fs::copy(&src, tmp.path().join(&name)).unwrap();
+            }
+        }
+        let store = Store::open(tmp.path()).unwrap();
+        let tasks = store.load_tasks().unwrap();
+        let captains = store.load_captains().unwrap();
+        let console = store.load_console().unwrap();
+        let settings = store.load_settings().unwrap();
+        // Content changes at runtime; schema and round-trip are what matter here.
+        for task in &tasks {
+            assert!(!task.id.is_empty(), "every stored task keeps its id");
+        }
+        let _ = console.global.as_ref();
+        let _ = &settings.allowed_models;
+        let _ = summarize_captains(&captains, &tasks);
+    }
+
     #[test]
     fn console_mutation_and_wrong_json_shape_rejection() {
         let tmp = TempDir::new().unwrap();

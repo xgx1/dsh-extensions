@@ -74,7 +74,7 @@ TS 侧提供的方法只有四个：`tool.specs`、`tool.call`、`http.handle`�
 ## 测试
 
 ```sh
-npm run check        # rust:test（82 项）+ typecheck + vitest（67 项），一条命令全绿才提交
+npm run check        # rust:test（83 项）+ typecheck + vitest（67 项），一条命令全绿才提交
 npm run rust:clippy  # -D warnings
 npm run rust:build   # release 二进制（插件启动前必须有）
 node --experimental-strip-types tools/tm-e2e.ts http://127.0.0.1:3081   # 运行中实例的端到端
@@ -82,7 +82,7 @@ node --experimental-strip-types tools/tm-e2e.ts http://127.0.0.1:3081   # 运行
 
 | 面 | 覆盖 |
 |---|---|
-| Rust 82 项 | 存储迁移/WAL、git worktree 与冲突、工作区解析、消毒 HTML、托管视图、RPC 协议、编排状态机（含并发单飞、终审钳制、身份校验、worktree 分配） |
+| Rust 83 项 | 存储迁移/WAL、git worktree 与冲突、工作区解析、消毒 HTML、托管视图、RPC 协议、编排状态机（含并发单飞、终审钳制、身份校验、worktree 分配） |
 | TS 67 项 | stdio 客户端失败模式、14 个 host 回调映射、进程级租约、工具注册与 `defineTool` 验收、宿主入口路由/转发/定时器、client 组件 |
 | e2e | 真实例 create → list → set-status(done) → delete |
 

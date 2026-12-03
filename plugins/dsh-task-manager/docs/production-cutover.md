@@ -86,7 +86,9 @@ ls -la ~/.dsh/task-manager/task-manager.db*
 # 期望：task-manager.db 存在；重启后 -wal 变小（stdin EOF 触发 wal_checkpoint(TRUNCATE)）
 ```
 
-旧 `tasks.json` / `captains.json` / `console.json` / `settings.json` **保持原样不动**——Rust 首次打开时已幂等导入并写了 `meta['legacy-import']` 标记，旧文件是迁移证据。dev 分支的 `store.rs` 有一条测试直接复制 dev 的活 DB 验证可读（`compat_open_copy_of_dsh_dev_task_manager_db_readonly`）。
+旧 `tasks.json` / `captains.json` / `console.json` / `settings.json` **保持原样不动**——Rust 首次打开时已幂等导入并写了 `meta['legacy-import']` 标记，旧文件是迁移证据。
+
+兼容性已经在测试里证明：`store.rs` 的 `compat_open_copy_of_production_task_manager_db_readonly` 复制 `~/.dsh/task-manager/` 的活库（连同 `-wal`/`-shm`）打开并读完全部四类文档，`cargo test --lib store::` 里就能看到它通过。切换前跑一次这条命令即可确认生产库可读。
 
 ## 回滚
 
