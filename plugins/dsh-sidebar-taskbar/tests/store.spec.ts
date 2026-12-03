@@ -70,3 +70,12 @@ describe.skipIf(!core)('DoneStore', () => {
     expect(sets(await store.read())).toEqual({ shown: ['b'], unread: ['b'] })
   })
 })
+describe('DoneStore without a sidecar', () => {
+  it('reports the binary it could not start', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'taskbar-'))
+    dirs.push(dir)
+    const broken = new DoneStore(join(dir, 'taskbar.db'), '/nonexistent/dsh-sidebar-taskbar-core')
+    stores.push(broken)
+    await expect(broken.read()).rejects.toThrow(/cannot start|sidecar exited/)
+  })
+})
