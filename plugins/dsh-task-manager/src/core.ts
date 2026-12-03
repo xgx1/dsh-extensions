@@ -34,6 +34,14 @@ export class CoreError extends Error {
   }
 }
 
+/**
+ * The one method both a private client and the host's `taskManager` service
+ * expose: a single request/response round trip to the core.
+ */
+export interface CoreCaller {
+  call<T>(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<T>;
+}
+
 /** Package root (this file sits in src/ at build time and lib/ after bundling). */
 function packageRoot(): string {
   return dirname(dirname(fileURLToPath(import.meta.url)))
@@ -235,4 +243,64 @@ export class CoreClient {
     }
     child.stdin.write(`${JSON.stringify(reply)}\n`);
   }
+}
+/**
+ * One process-wide core per (binary, state dir).
+ *
+ * Every cordis scope that wants the core (the host bundle, each preset row's
+ * tools entry) used to spawn its OWN child, so a web profile with three
+ * task-console presets ran four `dsh-task-manager-core` processes against one
+ * database. Leasing shares a single child and refcounts the owners: the child
+ * exits only when the last lease is released.
+ */
+export interface CoreLease {
+  /** The shared client (one round trip per call). */
+  client: CoreClient;
+  /**
+   * Attach the DSH callback surface. A `tools` owner never displaces the host
+   * bundle's handler; a `host` owner always takes it (it outlives session scopes).
+   */
+  hostRequest(handler: HostRequestHandler, owner?: 'host' | 'tools'): boolean;
+  /** Drop this owner's reference; the last release shuts the child down. */
+  release(): void;
+}
+
+interface SharedCore {
+  client: CoreClient;
+  refs: number;
+  handler: HostRequestHandler | undefined;
+  handlerOwner: 'host' | 'tools' | undefined;
+}
+
+const SHARED_CORES = new Map<string, SharedCore>();
+
+/** Lease the process-wide core for this binary + state dir (starting it lazily). */
+export function leaseCore(options: { bin?: string; stateDir?: string } = {}): CoreLease {
+  const bin = options.bin ?? resolveCoreBin() ?? '';
+  const key = `${bin}|${options.stateDir ?? ''}`;
+  let entry = SHARED_CORES.get(key);
+  if (entry === undefined) {
+    entry = { client: new CoreClient({ bin: options.bin, stateDir: options.stateDir }), refs: 0, handler: undefined, handlerOwner: undefined };
+    SHARED_CORES.set(key, entry);
+  }
+  entry.refs += 1;
+  const shared = entry;
+  return {
+    client: shared.client,
+    hostRequest(handler, owner = 'tools') {
+      // First tools row wins (its bridge sees that session's services); the host
+      // bundle may always take over, since it outlives every session scope.
+      if (shared.handler !== undefined && owner !== 'host') return false;
+      shared.handler = handler;
+      shared.handlerOwner = owner;
+      shared.client.onHostRequest(handler);
+      return true;
+    },
+    release() {
+      shared.refs -= 1;
+      if (shared.refs > 0) return;
+      SHARED_CORES.delete(key);
+      void shared.client.dispose();
+    },
+  };
 }

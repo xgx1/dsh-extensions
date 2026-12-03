@@ -22,14 +22,18 @@ afterAll(async () => {
 interface FakeCtx {
   tools: { register(definition: unknown): () => void };
   effect(factory: () => () => void, label?: string): () => void;
+  get(key: string): unknown;
 }
 
 /** A cordis-shaped ctx good enough for the entry: records effects and tools. */
-function fakeCtx(): { ctx: FakeCtx; registered: Array<{ name: string }>; effects: string[]; disposers: Array<() => void> } {
+function fakeCtx(host?: unknown): { ctx: FakeCtx; registered: Array<{ name: string }>; effects: string[]; disposers: Array<() => void> } {
   const registered: Array<{ name: string }> = [];
   const effects: string[] = [];
   const disposers: Array<() => void> = [];
   const ctx: FakeCtx = {
+    get(key) {
+      return key === 'taskManager' ? host : undefined;
+    },
     tools: {
       register(definition) {
         registered.push(definition as { name: string });
@@ -71,7 +75,7 @@ suite('task-manager/tools 入口挂载', () => {
 
     expect(registered).toHaveLength(14);
     // The core must be released with the session fiber, not leaked to process exit.
-    expect(effects[0]).toBe('task-manager: core client');
+    expect(effects[0]).toBe('task-manager: core lease');
     expect(state.unavailable).toBeUndefined();
     for (const definition of registered) expect(definition.name.startsWith('task_')).toBe(true);
 
@@ -82,6 +86,39 @@ suite('task-manager/tools 入口挂载', () => {
   it('m2 声明的注入面只有 tools（多写一个会让这行永远等不到、静默不注册）', () => {
     expect(inject).toEqual(['tools']);
     expect(name).toBe('dsh-task-manager/tools');
+  });
+
+  it('m4 宿主服务可用时复用它，不为本会话再起一个核心进程', async () => {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const specs = [{ name: 'task_shared', description: 'd', parameters: {}, outputSchema: { type: 'object', additionalProperties: false, properties: {} }, role: 'management' }];
+    const host = {
+      async call(method: string, params: Record<string, unknown>) {
+        calls.push({ method, params });
+        return method === 'tool.specs' ? specs : { data: {}, text: 'ok' };
+      },
+    };
+    const { ctx, registered, effects } = fakeCtx(host);
+    await apply(ctx as never, {});
+
+    // No private core: the effect list holds only the tool disposers, no core client.
+    expect(effects).not.toContain('task-manager: core client');
+    expect(state.core).toBe('host');
+    expect(registered.map((entry) => entry.name)).toEqual(['task_shared']);
+    // The specs came from the shared service, not from a fresh child process.
+    expect(calls[0]).toEqual({ method: 'tool.specs', params: {} });
+    delete state.core;
+  });
+
+  it('m5 宿主服务缺失时租用进程级核心（同一状态目录只起一个子进程）', async () => {
+    const stateDir = await mkdtemp(join('/tmp', 'task-manager-entry-priv-'));
+    scratch.push(stateDir);
+    const { ctx, registered, effects } = fakeCtx();
+    await apply(ctx as never, { stateDir });
+    expect(state.core).toBe('leased');
+    // The lease, not a private child: releasing it is what stops the process.
+    expect(effects[0]).toBe('task-manager: core lease');
+    expect(registered).toHaveLength(14);
+    delete state.core;
   });
 
   it('m3 核心不可用时降级而不抛错：stderr 留痕、state 记因、零注册', async () => {

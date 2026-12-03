@@ -15,7 +15,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
-import { CoreClient } from './core.ts'
+import { leaseCore, type CoreClient } from './core.ts'
 import { createHostBridge, type HostServices } from './host-bridge.ts'
 import { createTaskManagerProxy } from './service.ts'
 import { TASK_MANAGER_SERVICE, type TaskManagerService } from './service.ts'
@@ -84,7 +84,9 @@ function forwarder(core: CoreClient) {
 const RECONCILE_INTERVAL_MS = 180_000;
 
 export async function apply(ctx: Context, config?: Config): Promise<void> {
-  const core = new CoreClient({ stateDir: config?.stateDir });
+  // Lease the process-wide core: every preset row tools entry joins this child.
+  const lease = leaseCore({ stateDir: config?.stateDir });
+  const core = lease.client;
   const services: HostServices = {
     agents: () => ctx.get('agents') as never,
     sessions: () => ctx.get('sessions') as never,
@@ -94,13 +96,13 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
     workspaces: () => (ctx.get('workspaceRegistry') ?? ctx.get('workspace')) as never,
     storageDomain: () => ctx.get('storageDomain') as never,
   };
-  core.onHostRequest(createHostBridge(services));
+  lease.hostRequest(createHostBridge(services), 'host');
 
   // The service is a pure forwarder: the GUI keeps one stable `taskManager` face.
   ctx.provide(TASK_MANAGER_SERVICE, createTaskManagerProxy(core));
   ctx.effect(() => () => {
-    void core.dispose();
-  }, 'task-manager: core client');
+    lease.release();
+  }, 'task-manager: core lease');
 
   // The core advertises its own routes, so TS registration cannot drift from Rust.
   let routes: string[] = [];

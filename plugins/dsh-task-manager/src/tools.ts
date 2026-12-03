@@ -10,7 +10,7 @@
  * mounted by the `dsh-task-manager/tools` preset row — never by the host bundle.
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { CoreClient } from './core.ts'
+import type { CoreCaller } from './core.ts'
 
 /** Tool execution context slice: the calling agent's session id. */
 export interface ToolExec {
@@ -60,13 +60,13 @@ export const CAPTAIN_TOOL_FILTER = Object.freeze({
 /**
  * Register the 14 task tools into the caller-scoped tools registry.
  * @param registrar - the session's tools registry (`ctx.tools`).
- * @param core - live client for the Rust core.
+ * @param core - the host service or a private client; one `call` round trip each.
  * @param effect - cordis effect scope for the disposers.
  * @returns when every definition is registered.
  */
 export async function registerTaskTools(
   registrar: ToolsRegistrar,
-  core: CoreClient,
+  core: CoreCaller,
   effect: (factory: () => () => void, label?: string) => void,
 ): Promise<void> {
   const specs = await core.call<ToolSpec[]>('tool.specs', {});
