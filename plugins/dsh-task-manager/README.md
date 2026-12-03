@@ -92,6 +92,8 @@ node --experimental-strip-types tools/tm-e2e.ts http://127.0.0.1:3081   # 运行
 
 ## 安装
 
+生产切换的完整清单（含回滚与合并前必读）见 [docs/production-cutover.md](docs/production-cutover.md)。
+
 ```sh
 dsh plugin --profile web add link:/home/sx/projects/MyAI/dsh-extensions/plugins/dsh-task-manager
 cd rust && cargo build --release      # 二进制必须存在，否则插件报 CORE_MISSING 并提示路径
