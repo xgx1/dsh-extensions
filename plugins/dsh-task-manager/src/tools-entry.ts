@@ -1,48 +1,48 @@
 /**
  * dsh-task-manager — tools-only subpath entry (ADR-0004).
  *
- * The preset row (`dsh-task-manager/tools`) imports THIS entry, not the
- * package root: mounting the whole package from a preset collides with the
- * web profile's host-bundle instance (double `taskManager` service, double
- * routes — standingKeyFor rejects). This entry is isomorphic with tool-todo:
+ * The preset row (`dsh-task-manager/tools`) imports THIS entry, not the package
+ * root: mounting the whole package from a preset collides with the web profile's
+ * host-bundle instance. This entry registers the `task_*` tools into the
+ * CALLER-SCOPED tools registry and mounts no routes and no host service.
  *
- * - registers the twelve `task_*` tools into the CALLER-SCOPED tools registry
- *   (declared `tools` injection — session composition, not the host plane);
- * - consumes the host-plane `taskManager` service via `ctx.get` (read-only);
- * - provides NOTHING and registers NO HTTP routes.
+ * The definitions themselves come from the Rust core, so this entry starts one
+ * core process per session composition (same store directory; SQLite/WAL makes
+ * concurrent readers safe) and disposes it with the cordis effect.
  *
- * The host bundle (package root entry) keeps the service, routes, and stores;
- * per ADR-0004 the two sides must never both register the same tool names.
+ * A missing/broken core must NOT fail the session: a preset row that throws takes
+ * the whole session down. Degrade loudly instead — the session starts without
+ * task tools, and the reason is on stderr and in `state.unavailable`.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { CoreClient } from './core.ts'
 import { registerTaskTools } from './tools.ts'
-import type { TaskManagerService } from './orchestrator.ts'
 
 export const name = 'dsh-task-manager/tools'
 
-/**
- * Only `tools` is a declared injection. Declaring `taskManager` too would make
- * the row wait for a host-plane service inside the Session's own fiber and never
- * apply there (the tools then silently never reach the model's catalog).
- */
+/** Only `tools` is a declared injection: the session's own tool registry. */
 export const inject = ['tools']
 
-/** Register the seven task tools into the caller's tools scope. */
-export function apply(ctx: Context): void {
-  // Lazy host-service handle: resolved on first call, inside whatever fiber the
-  // tool executes in. `ctx.get` is the untyped read that works without inject.
-  const taskManager = new Proxy({} as TaskManagerService, {
-    get: (_target, property) => {
-      const service = ctx.get('taskManager') as TaskManagerService | undefined
-      if (service === undefined) {
-        throw new Error('dsh-task-manager/tools requires the taskManager service — mount the dsh-task-manager host bundle first (ADR-0004)')
-      }
-      return (service as unknown as Record<string | symbol, unknown>)[property]
-    },
-  })
-  registerTaskTools(
-    ctx.tools as unknown as { register(definition: unknown): () => void },
-    taskManager,
-    (factory, label) => ctx.effect(factory, label),
-  )
+/** Last mount failure, surfaced for diagnostics (undefined when the mount is healthy). */
+export const state: { unavailable?: string } = {}
+
+/** Register the 14 task tools into the caller's tools scope. */
+export async function apply(ctx: Context, config?: { stateDir?: string }): Promise<void> {
+  const core = new CoreClient({ stateDir: config?.stateDir });
+  // Dispose first: if the spec fetch fails below, the child still gets torn down.
+  ctx.effect(() => () => {
+    void core.dispose();
+  }, 'task-manager: core client');
+  try {
+    await registerTaskTools(
+      ctx.tools as unknown as { register(definition: unknown): () => void },
+      core,
+      (factory, label) => ctx.effect(factory, label),
+    );
+    delete state.unavailable;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    state.unavailable = message;
+    process.stderr.write(`[task-manager] task tools are unavailable in this session: ${message}\n`);
+  }
 }
