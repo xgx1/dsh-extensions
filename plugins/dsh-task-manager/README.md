@@ -29,7 +29,9 @@ TS 侧提供的方法只有四个：`tool.specs`、`tool.call`、`http.handle`�
 
 ### 为什么不用 napi-rs
 
-零 Node 原生 ABI 耦合：换 Node 大版本、DSH 热重载、进程被杀，都不需要重编译原生模块；核心进程在 stdin EOF 时 `wal_checkpoint(TRUNCATE)` 再退出，WAL 不会留下需要人工修复的半截日志。代价是每个入口各起一个自己的核心进程，它们共享同一个 `task-manager.db`（SQLite + WAL 支持多进程并发读，写入由 `BEGIN IMMEDIATE` 串行）。
+零 Node 原生 ABI 耦合：换 Node 大版本、DSH 热重载、进程被杀，都不需要重编译原生模块；核心进程在 stdin EOF 时 `wal_checkpoint(TRUNCATE)` 再退出，WAL 不会留下需要人工修复的半截日志。
+
+进程按**租约**共享（`leaseCore`）：宿主 bundle 与每个预设行的 `task-manager/tools` 行共用同一个子进程，最后一个租约释放才关停。回调面先到先得，宿主 bundle 随时可接管（它活得比任何会话作用域久）。实测一个 web profile 的全部会话只跑一个核心进程；多个 DSH home 指向同一状态目录时，SQLite 的 WAL + `BEGIN IMMEDIATE` 仍然保证写入串行。
 
 ## 二进制与状态目录
 
@@ -72,12 +74,19 @@ TS 侧提供的方法只有四个：`tool.specs`、`tool.call`、`http.handle`�
 ## 测试
 
 ```sh
-cd rust && cargo test              # 领域逻辑：存储/git/工作区/渲染/托管/编排/RPC
-cd rust && cargo clippy -- -D warnings
-nubx vitest run tests/             # TS 边界：RPC 客户端 + 14 个 host 回调映射
-nub run typecheck && nub run build
+npm run check        # rust:test（82 项）+ typecheck + vitest（67 项），一条命令全绿才提交
+npm run rust:clippy  # -D warnings
+npm run rust:build   # release 二进制（插件启动前必须有）
 node --experimental-strip-types tools/tm-e2e.ts http://127.0.0.1:3081   # 运行中实例的端到端
 ```
+
+| 面 | 覆盖 |
+|---|---|
+| Rust 82 项 | 存储迁移/WAL、git worktree 与冲突、工作区解析、消毒 HTML、托管视图、RPC 协议、编排状态机（含并发单飞、终审钳制、身份校验、worktree 分配） |
+| TS 67 项 | stdio 客户端失败模式、14 个 host 回调映射、进程级租约、工具注册与 `defineTool` 验收、宿主入口路由/转发/定时器、client 组件 |
+| e2e | 真实例 create → list → set-status(done) → delete |
+
+真实二进制的 stdio 集成测试（`tests/core-integration.test.ts`）会在没构建核心时自动跳过，所以先用 `rust:build`。
 
 `tools/tm-e2e.ts` 只碰自己建的卡，失败也会尽力删掉；token 默认读 `~/.dsh-dev/.web-token`。
 
