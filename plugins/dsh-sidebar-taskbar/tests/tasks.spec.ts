@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatus, SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { classifyTasks } from '../src/client/tasks.ts'
+import { classifyTasks, runningRoots } from '../src/client/tasks.ts'
 import { dismissDone, EMPTY_DONE, reduceDone, sameDone, type DoneState } from '../src/client/dismissals.ts'
 
 /** Brand a spec-local string literal as a Session identity. */
@@ -311,5 +311,84 @@ describe('dismissDone', () => {
   it('returns the same reference for a session that is not shown', () => {
     const state = { shown: [sid('a')] as SessionId[], unread: [sid('a')] as SessionId[] }
     expect(dismissDone(state, sid('z'))).toBe(state)
+  })
+})
+describe('subagent activity belongs to its root', () => {
+  it('keeps a root in the running group while its subagent runs', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'child', origin: 'subagent', parentId: sid('root'), updatedAt: 2 }),
+    ])
+    const groups = classifyTasks(state, statusOf({
+      root: { running: false },
+      child: { running: true },
+    }), new Set())
+    expect(groups.running.map((row) => row.id)).toEqual(['root'])
+    expect(groups.done).toEqual([])
+  })
+
+  it('reads a child row that is missing from ids but present in byId', () => {
+    const root = summary({ id: 'root', updatedAt: 1 })
+    const child = summary({ id: 'child', origin: 'subagent', parentId: sid('root'), updatedAt: 2 })
+    const state = list([root])
+    state.byId[child.id] = child
+    const rows = list([root, child])
+    expect(runningRoots(rows, statusOf({ child: { running: true } })).has(sid('root'))).toBe(true)
+    // The same row set without the host-list membership still promotes the root.
+    expect(runningRoots({ ...rows, ids: [sid('root')] }, statusOf({ child: { running: true } })).has(sid('root'))).toBe(true)
+  })
+
+  it('attributes a grandchild run to the outermost root', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'mid', origin: 'subagent', parentId: sid('root'), updatedAt: 2 }),
+      summary({ id: 'leaf', origin: 'subagent', parentId: sid('mid'), updatedAt: 3 }),
+    ])
+    expect([...runningRoots(state, statusOf({ leaf: { running: true } }))]).toEqual([sid('root')])
+  })
+
+  it('ignores a waiting descendant: the bar promotes running work only', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'child', origin: 'subagent', parentId: sid('root'), updatedAt: 2 }),
+    ])
+    const groups = classifyTasks(state, statusOf({
+      root: { completionUnread: true },
+      child: { pendingInteraction: pending('child') },
+    }), new Set([sid('root')]))
+    expect(groups.running).toEqual([])
+    expect(groups.done.map((row) => row.id)).toEqual(['root'])
+  })
+
+  it('drops a root whose parent link left the list', () => {
+    const state = list([summary({ id: 'orphan', origin: 'subagent', parentId: sid('gone'), updatedAt: 1 })])
+    expect(runningRoots(state, statusOf({ orphan: { running: true } })).size).toBe(0)
+  })
+
+  it('does not announce a completion while the subtree still runs', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'child', origin: 'subagent', parentId: sid('root'), updatedAt: 2 }),
+    ])
+    const seen = new Set([sid('root')])
+    const busy = statusOf({ root: { running: false }, child: { running: true } })
+    expect(reduceDone(EMPTY_DONE, state, busy, seen).shown).toEqual([])
+    const idle = statusOf({ root: { running: false }, child: { running: false } })
+    expect(reduceDone(reduceDone(EMPTY_DONE, state, busy, seen), state, idle, seen).shown).toEqual([sid('root')])
+  })
+
+  it('keeps a root out of the finished group an earlier fold announced', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'child', origin: 'subagent', parentId: sid('root'), updatedAt: 2 }),
+    ])
+    const finishedFirst = reduceDone(EMPTY_DONE, state, statusOf({ root: { running: false } }), new Set([sid('root')]))
+    expect(finishedFirst.shown).toEqual([sid('root')])
+    const next = reduceDone(finishedFirst, state, statusOf({
+      root: { running: false },
+      child: { running: true },
+    }))
+    expect(next.shown).toEqual([])
+    expect(next.unread).toEqual([])
   })
 })
