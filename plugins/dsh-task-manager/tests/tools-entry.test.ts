@@ -1,129 +1,144 @@
 /**
- * a1/a4 — the tools-only subpath entry (ADR-0004): applying it in a caller
- * scope registers exactly the seven task_* tools into the CALLER's tools
- * registry, provides no service, and mounts no HTTP routes.
+ * tools-entry mount test: boot the entry against the REAL core and a fake ctx.
+ *
+ * This seam decides whether a task-console preset session gets its tools at all.
+ * A throw here takes the whole session down, so the entry must degrade instead —
+ * and a healthy mount must register all 14 definitions.
  */
-import { describe, expect, it } from 'vitest'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply, inject, name } from '../src/tools-entry.ts'
-import { CAPTAIN_TOOL_FILTER, MANAGEMENT_TOOL_NAMES, createTaskManager } from '../src/orchestrator.ts'
-import { CaptainStore, TaskStore } from '../src/stores.ts'
-import { FakeAgents, FakeSubagents } from './fakes.ts'
-import type { Context } from '@deepseek-ai/cordis'
+import { afterAll, describe, expect, it } from 'vitest'
+import { resolveCoreBin } from '../src/core.ts'
+import { apply, inject, name, state } from '../src/tools-entry.ts'
 
-interface RegisteredDefinition {
-  name: string
+const bin = resolveCoreBin();
+const suite = bin === undefined ? describe.skip : describe;
+const scratch: string[] = [];
+
+afterAll(async () => {
+  for (const dir of scratch) await rm(dir, { recursive: true, force: true });
+});
+
+interface FakeCtx {
+  tools: { register(definition: unknown): () => void };
+  effect(factory: () => () => void, label?: string): () => void;
+  get(key: string): unknown;
 }
 
-/** Caller-scope fake: declared `tools` property, recording get/provide, effect runs inline. */
-function callerScope(options?: { taskManager?: unknown }) {
-  const defs = new Map<string, RegisteredDefinition>()
-  const provided: string[] = []
-  const asked: string[] = []
-  const effectLabels: string[] = []
-  const tools = {
-    register: (definition: unknown) => {
-      const def = definition as RegisteredDefinition
-      defs.set(def.name, def)
-      return () => undefined
+/** A cordis-shaped ctx good enough for the entry: records effects and tools. */
+function fakeCtx(host?: unknown): { ctx: FakeCtx; registered: Array<{ name: string }>; effects: string[]; disposers: Array<() => void> } {
+  const registered: Array<{ name: string }> = [];
+  const effects: string[] = [];
+  const disposers: Array<() => void> = [];
+  const ctx: FakeCtx = {
+    get(key) {
+      return key === 'taskManager' ? host : undefined;
     },
+    tools: {
+      register(definition) {
+        registered.push(definition as { name: string });
+        return () => undefined;
+      },
+    },
+    effect(factory, label) {
+      effects.push(label ?? '');
+      const disposer = factory();
+      disposers.push(disposer);
+      return disposer;
+    },
+  };
+  return { ctx, registered, effects, disposers };
+}
+
+/** Run `body` with stderr captured, so degradation diagnostics can be asserted. */
+async function withCapturedStderr(body: () => Promise<void>): Promise<string[]> {
+  const written: string[] = [];
+  const original = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: unknown) => {
+    written.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    await body();
+  } finally {
+    process.stderr.write = original;
   }
-  const ctx = {
-    tools,
-    effect(factory: () => () => void, label?: string) {
-      if (label !== undefined) effectLabels.push(label)
-      factory()
-    },
-    get(serviceName: string) {
-      asked.push(serviceName)
-      if (serviceName === 'taskManager') return options?.taskManager
-      return undefined
-    },
-    provide(serviceName: string) {
-      provided.push(serviceName)
-    },
-  } as unknown as Context & { tools: typeof tools }
-  return { ctx, defs, provided, asked, effectLabels, tools }
+  return written;
 }
 
-async function realService() {
-  const dir = await mkdtemp(join(tmpdir(), 'task-manager-entry-'))
-  const service = createTaskManager({
-    store: new TaskStore(dir),
-    captains: new CaptainStore(dir),
-    resolveRuntime: () => ({ subagents: new FakeSubagents(), agents: new FakeAgents() }),
-    now: () => 1_000,
-  })
-  return { dir, service }
-}
+suite('task-manager/tools 入口挂载', () => {
+  it('m1 健康核心下注册 14 个工具，并把 core 的销毁挂在 effect 首位', async () => {
+    const stateDir = await mkdtemp(join('/tmp', 'task-manager-entry-'));
+    scratch.push(stateDir);
+    const { ctx, registered, effects, disposers } = fakeCtx();
+    await apply(ctx as never, { stateDir });
 
-describe('tools-only 入口（dsh-task-manager/tools，ADR-0004）', () => {
-  it('模块元数据：name 与 inject 与 tool-todo 同构', () => {
-    expect(name).toBe('dsh-task-manager/tools')
-    expect(inject).toEqual(['tools'])
-  })
+    expect(registered).toHaveLength(14);
+    // The core must be released with the session fiber, not leaked to process exit.
+    expect(effects[0]).toBe('task-manager: core lease');
+    expect(state.unavailable).toBeUndefined();
+    for (const definition of registered) expect(definition.name.startsWith('task_')).toBe(true);
 
-  it('a1 apply 后恰好 14 个 task_* 工具：5+3+6', async () => {
-    const { dir, service } = await realService()
+    // Dispose the client exactly the way the fiber would, and let it exit cleanly.
+    await disposers[0]?.();
+  });
+
+  it('m2 声明的注入面只有 tools（多写一个会让这行永远等不到、静默不注册）', () => {
+    expect(inject).toEqual(['tools']);
+    expect(name).toBe('dsh-task-manager/tools');
+  });
+
+  it('m4 宿主服务可用时复用它，不为本会话再起一个核心进程', async () => {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const specs = [{ name: 'task_shared', description: 'd', parameters: {}, outputSchema: { type: 'object', additionalProperties: false, properties: {} }, role: 'management' }];
+    const host = {
+      async call(method: string, params: Record<string, unknown>) {
+        calls.push({ method, params });
+        return method === 'tool.specs' ? specs : { data: {}, text: 'ok' };
+      },
+    };
+    const { ctx, registered, effects } = fakeCtx(host);
+    await apply(ctx as never, {});
+
+    // No private core: the effect list holds only the tool disposers, no core client.
+    expect(effects).not.toContain('task-manager: core client');
+    expect(state.core).toBe('host');
+    expect(registered.map((entry) => entry.name)).toEqual(['task_shared']);
+    // The specs came from the shared service, not from a fresh child process.
+    expect(calls[0]).toEqual({ method: 'tool.specs', params: {} });
+    delete state.core;
+  });
+
+  it('m5 宿主服务缺失时租用进程级核心（同一状态目录只起一个子进程）', async () => {
+    const stateDir = await mkdtemp(join('/tmp', 'task-manager-entry-priv-'));
+    scratch.push(stateDir);
+    const { ctx, registered, effects } = fakeCtx();
+    await apply(ctx as never, { stateDir });
+    expect(state.core).toBe('leased');
+    // The lease, not a private child: releasing it is what stops the process.
+    expect(effects[0]).toBe('task-manager: core lease');
+    expect(registered).toHaveLength(14);
+    delete state.core;
+  });
+
+  it('m3 核心不可用时降级而不抛错：stderr 留痕、state 记因、零注册', async () => {
+    const stateDir = await mkdtemp(join('/tmp', 'task-manager-entry-bad-'));
+    scratch.push(stateDir);
+    const { ctx, registered } = fakeCtx();
+    const previous = process.env['DSH_TASK_MANAGER_CORE_BIN'];
+    process.env['DSH_TASK_MANAGER_CORE_BIN'] = '/nonexistent/dsh-task-manager-core';
     try {
-      const { ctx, defs, provided } = callerScope({ taskManager: service })
-      apply(ctx)
-      const names = [...defs.keys()].sort()
-      expect(names).toEqual([
-        ...MANAGEMENT_TOOL_NAMES,
-        'task_claim',
-        'task_report',
-        'task_test_doc',
-        'task_console_state',
-        'task_dispatch_project',
-        'task_project_sources',
-        'task_question',
-        'task_next_step',
-        'task_start_execution',
-      ].sort())
-      expect(names).toHaveLength(14)
-      // 无服务泄漏：入口绝不 provide（服务只属于 host bundle 主入口）
-      expect(provided).toEqual([])
-      // deny 的 5 个管理工具名字都真实存在（队长面 toolFilter 依赖）
-      for (const denied of CAPTAIN_TOOL_FILTER.deny) expect(defs.has(denied)).toBe(true)
+      const written = await withCapturedStderr(async () => {
+        // A missing binary must not reject: a preset row that throws kills the session.
+        await expect(apply(ctx as never, { stateDir })).resolves.toBeUndefined();
+      });
+      expect(written.join('')).toContain('task tools are unavailable');
     } finally {
-      await rm(dir, { recursive: true, force: true })
+      if (previous === undefined) delete process.env['DSH_TASK_MANAGER_CORE_BIN'];
+      else process.env['DSH_TASK_MANAGER_CORE_BIN'] = previous;
     }
-  })
-
-  it('a1 入口不挂任何 HTTP 路由：从不向 webServer/httpServer 发起解析', async () => {
-    const { dir, service } = await realService()
-    try {
-      const { ctx, asked } = callerScope({ taskManager: service })
-      apply(ctx)
-      // 唯一的跨面消费；绝不碰 web 服务。服务名现在按调用惰性解析，所以不再出现在加载期解析列表里。
-      expect(asked).toEqual([])
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-
-  it('a4 taskManager 缺席时首次调用响亮失败（错误点名 ADR-0004）', async () => {
-    const { ctx, defs } = callerScope({ taskManager: undefined })
-    apply(ctx)
-    const tool = defs.get('task_list')
-    expect(tool).toBeDefined()
-    await expect((tool as unknown as { execute: (args: unknown, exec: unknown) => Promise<unknown> }).execute({}, {})).rejects.toThrow(
-      /taskManager service.*ADR-0004/,
-    )
-  })
-
-  it('a4 注册经 ctx.effect（disposer 语义由 cordis 接管，标签可诊断）', async () => {
-    const { dir, service } = await realService()
-    try {
-      const { ctx, effectLabels } = callerScope({ taskManager: service })
-      apply(ctx)
-      expect(effectLabels).toHaveLength(14)
-      expect(effectLabels.every((label) => label.startsWith('task-manager: task_'))).toBe(true)
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-})
+    expect(registered).toHaveLength(0);
+    expect(state.unavailable).toBeTruthy();
+    delete state.unavailable;
+  });
+});

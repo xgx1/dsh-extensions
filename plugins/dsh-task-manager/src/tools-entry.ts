@@ -1,48 +1,74 @@
 /**
  * dsh-task-manager — tools-only subpath entry (ADR-0004).
  *
- * The preset row (`dsh-task-manager/tools`) imports THIS entry, not the
- * package root: mounting the whole package from a preset collides with the
- * web profile's host-bundle instance (double `taskManager` service, double
- * routes — standingKeyFor rejects). This entry is isomorphic with tool-todo:
+ * The preset row (`dsh-task-manager/tools`) imports THIS entry, not the package
+ * root: mounting the whole package from a preset collides with the web profile's
+ * host-bundle instance. This entry registers the `task_*` tools into the
+ * CALLER-SCOPED tools registry and mounts no routes and no host service.
  *
- * - registers the twelve `task_*` tools into the CALLER-SCOPED tools registry
- *   (declared `tools` injection — session composition, not the host plane);
- * - consumes the host-plane `taskManager` service via `ctx.get` (read-only);
- * - provides NOTHING and registers NO HTTP routes.
+ * The definitions live in the Rust core. Prefer the host bundle's `taskManager`
+ * service (one core process shared with the routes); when that is unreachable,
+ * fall back to a private core for this session's composition. The service must
+ * NOT go into `inject`: a declared dependency the session fiber cannot resolve
+ * leaves the row silently unactivated, so it is looked up lazily at runtime.
  *
- * The host bundle (package root entry) keeps the service, routes, and stores;
- * per ADR-0004 the two sides must never both register the same tool names.
+ * A missing/broken core must NOT fail the session: a preset row that throws takes
+ * the whole session down. Degrade loudly instead — the session starts without
+ * task tools, and the reason is on stderr and in `state.unavailable`.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { leaseCore, type CoreCaller } from './core.ts'
+import { createHostBridge, type HostServices } from './host-bridge.ts'
+import { TASK_MANAGER_SERVICE } from './service.ts'
 import { registerTaskTools } from './tools.ts'
-import type { TaskManagerService } from './orchestrator.ts'
 
 export const name = 'dsh-task-manager/tools'
 
-/**
- * Only `tools` is a declared injection. Declaring `taskManager` too would make
- * the row wait for a host-plane service inside the Session's own fiber and never
- * apply there (the tools then silently never reach the model's catalog).
- */
+/** Only `tools` is a declared injection: the session's own tool registry. */
 export const inject = ['tools']
 
-/** Register the seven task tools into the caller's tools scope. */
-export function apply(ctx: Context): void {
-  // Lazy host-service handle: resolved on first call, inside whatever fiber the
-  // tool executes in. `ctx.get` is the untyped read that works without inject.
-  const taskManager = new Proxy({} as TaskManagerService, {
-    get: (_target, property) => {
-      const service = ctx.get('taskManager') as TaskManagerService | undefined
-      if (service === undefined) {
-        throw new Error('dsh-task-manager/tools requires the taskManager service — mount the dsh-task-manager host bundle first (ADR-0004)')
-      }
-      return (service as unknown as Record<string | symbol, unknown>)[property]
-    },
-  })
-  registerTaskTools(
-    ctx.tools as unknown as { register(definition: unknown): () => void },
-    taskManager,
-    (factory, label) => ctx.effect(factory, label),
-  )
+/** Last mount failure, surfaced for diagnostics (undefined when the mount is healthy). */
+export const state: { unavailable?: string; core?: 'host' | 'leased' } = {}
+
+/** Register the 14 task tools into the caller's tools scope. */
+export async function apply(ctx: Context, config?: { stateDir?: string }): Promise<void> {
+  // Lazy lookup, never `inject`: an unresolvable dependency would silently drop the row.
+  const host = ctx.get(TASK_MANAGER_SERVICE) as CoreCaller | undefined;
+  let core: CoreCaller;
+  if (host === undefined) {
+    // No host bundle in this scope: lease the process-wide core ourselves and
+    // wire the DSH callbacks from the services THIS scope can see, so tool calls
+    // that need delivery still reach real sessions.
+    const lease = leaseCore({ stateDir: config?.stateDir });
+    const services: HostServices = {
+      agents: () => ctx.get('agents') as never,
+      sessions: () => ctx.get('sessions') as never,
+      sessionQuery: () => ctx.get('sessionQuery') as never,
+      sessionController: () => ctx.get('sessionController') as never,
+      subagents: () => ctx.get('subagents') as never,
+      workspaces: () => (ctx.get('workspaceRegistry') ?? ctx.get('workspace')) as never,
+      storageDomain: () => ctx.get('storageDomain') as never,
+    };
+    lease.hostRequest(createHostBridge(services), 'tools');
+    core = lease.client;
+    // Dispose first: if the spec fetch fails below, the lease still gets released.
+    ctx.effect(() => () => {
+      lease.release();
+    }, 'task-manager: core lease');
+  } else {
+    core = host;
+  }
+  state.core = host === undefined ? 'leased' : 'host';
+  try {
+    await registerTaskTools(
+      ctx.tools as unknown as { register(definition: unknown): () => void },
+      core,
+      (factory, label) => ctx.effect(factory, label),
+    );
+    delete state.unavailable;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    state.unavailable = message;
+    process.stderr.write(`[task-manager] task tools are unavailable in this session: ${message}\n`);
+  }
 }
