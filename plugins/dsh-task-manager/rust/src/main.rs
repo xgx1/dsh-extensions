@@ -23,25 +23,38 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var(key)
-        .ok()
+// A non-empty, trimmed environment value (blank counts as unset).
+fn env_var(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    env(key)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
 }
 
-fn state_dir() -> Result<PathBuf> {
-    if let Some(dir) = env_path("DSH_TASK_MANAGER_STATE_DIR") {
-        return Ok(dir);
+/// DSH home: `DSH_HOME`, else `$HOME/.dsh` — the harness default, NOT `$HOME`
+/// itself. The production launcher exports no `DSH_HOME`, so falling back to a
+/// bare `$HOME` silently pointed the store at `~/task-manager` and lost every task.
+fn dsh_home(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env_var(env, "DSH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env_var(env, "HOME").map(|home| PathBuf::from(home).join(".dsh")))
+}
+
+/// `DSH_TASK_MANAGER_STATE_DIR` → `<dsh home>/task-manager`.
+fn state_dir(env: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf> {
+    if let Some(dir) = env_var(env, "DSH_TASK_MANAGER_STATE_DIR") {
+        return Ok(PathBuf::from(dir));
     }
-    let home = env_path("DSH_HOME").or_else(|| env_path("HOME")).ok_or_else(|| {
+    let home = dsh_home(env).ok_or_else(|| {
         OrchestratorError::new(
             ErrorCode::InvalidInput,
             "set DSH_TASK_MANAGER_STATE_DIR (or DSH_HOME/HOME) so the store has a home",
         )
     })?;
     Ok(home.join("task-manager"))
+}
+
+fn process_env() -> impl Fn(&str) -> Option<String> {
+    |key: &str| std::env::var(key).ok()
 }
 
 async fn dispatch(engine: &TaskManagerEngine, method: &str, params: Value) -> Result<Value> {
@@ -93,12 +106,12 @@ fn build_handler(engine: Arc<TaskManagerEngine>) -> RequestHandler {
 }
 
 async fn run() -> std::result::Result<(), String> {
-    let dir = state_dir().map_err(|e| e.message)?;
+    let dir = state_dir(&process_env()).map_err(|e| e.message)?;
     let process_cwd = std::env::current_dir().map_err(|e| format!("cwd unavailable: {e}"))?;
     let store = Store::open(&dir).map_err(|e| e.message)?;
     let cfg = EngineConfig {
         process_cwd,
-        home_dir: env_path("DSH_HOME").or_else(|| env_path("HOME")),
+        home_dir: dsh_home(&process_env()),
     };
     let store = Arc::new(store);
     let state_dir_owned = store.state_dir().to_path_buf();
@@ -116,5 +129,46 @@ async fn main() {
     if let Err(err) = run().await {
         eprintln!("[core] fatal: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dsh_home, state_dir};
+    use std::collections::BTreeMap;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    }
+
+    #[test]
+    fn state_dir_defaults_to_dot_dsh_under_home() {
+        let dir = state_dir(&env(&[("HOME", "/home/u")])).unwrap();
+        assert_eq!(dir, std::path::PathBuf::from("/home/u/.dsh/task-manager"));
+    }
+
+    #[test]
+    fn state_dir_prefers_home_over_os_home() {
+        let dir = state_dir(&env(&[("HOME", "/home/u"), ("DSH_HOME", "/home/u/.dsh-dev")])).unwrap();
+        assert_eq!(dir, std::path::PathBuf::from("/home/u/.dsh-dev/task-manager"));
+        let home = dsh_home(&env(&[("HOME", "/home/u"), ("DSH_HOME", "/home/u/.dsh-dev")])).unwrap();
+        assert_eq!(home, std::path::PathBuf::from("/home/u/.dsh-dev"));
+    }
+
+    #[test]
+    fn explicit_state_dir_wins_and_blank_is_unset() {
+        let dir = state_dir(&env(&[("HOME", "/home/u"), ("DSH_TASK_MANAGER_STATE_DIR", "/srv/tm")])).unwrap();
+        assert_eq!(dir, std::path::PathBuf::from("/srv/tm"));
+        let dir = state_dir(&env(&[("HOME", "/home/u"), ("DSH_TASK_MANAGER_STATE_DIR", "  ")])).unwrap();
+        assert_eq!(dir, std::path::PathBuf::from("/home/u/.dsh/task-manager"));
+    }
+
+    #[test]
+    fn no_home_is_an_error_not_a_bare_relative_path() {
+        assert!(state_dir(&env(&[])).is_err());
     }
 }
