@@ -1,6 +1,6 @@
 {
   "name": "dsh-sidebar-taskbar",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "DSH web GUI sidebar task bar: main-conversation tasks only (subagent sessions folded into their root) — finished (green, closed only from the bar), running (red, while any subagent still runs), waiting-for-reply (amber) — listed above the workspace browser, click to jump; finished state persisted host-side by a Rust sidecar over SQLite; a pure profile-bundle overlay, zero dsh source changes",
   "type": "module",
   "main": "lib/index.js",
