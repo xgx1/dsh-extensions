@@ -7,8 +7,8 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use dsh_sidebar_taskbar_core::{
-    DoneState, LineRead, MAX_ID_CHARS, MAX_IDS_PER_SET, MAX_LINE_BYTES, Store, read_bounded_line,
-    step,
+    DoneState, HttpRequest, LineRead, MAX_BODY_BYTES, MAX_ID_CHARS, MAX_IDS_PER_SET,
+    MAX_LINE_BYTES, Store, handle_http, read_bounded_line, step,
 };
 use tempfile::tempdir;
 
@@ -262,4 +262,303 @@ fn binary_exits_nonzero_on_genuine_stdin_io_error() {
     assert_eq!(output.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn put_req(content_type: Option<&str>, body: impl Into<String>) -> HttpRequest {
+    HttpRequest {
+        method: "PUT".to_owned(),
+        content_type: content_type.map(str::to_owned),
+        body: body.into(),
+        body_too_large: false,
+    }
+}
+
+#[test]
+fn http_get_and_put_round_trip_trims_and_deduplicates() {
+    let dir = tempdir().expect("temp dir");
+    let mut store = Store::open(&dir.path().join("http.db")).expect("open");
+
+    let initial = handle_http(&mut store, &HttpRequest { method: "GET".to_owned(), ..Default::default() })
+        .expect("initial GET");
+    assert_eq!(initial.status, 200);
+    assert_eq!(header(&initial.headers, "content-type"), Some("application/json; charset=utf-8"));
+    assert_eq!(header(&initial.headers, "cache-control"), Some("no-store"));
+    assert_eq!(response(&initial.body), serde_json::json!({ "shown": [], "unread": [] }));
+
+    let put = handle_http(
+        &mut store,
+        &put_req(
+            Some("application/json; charset=utf-8"),
+            r#"{"shown":["  s1  ","s1","s2"],"unread":["s2"," s2 "]}"#, 
+        ),
+    )
+    .expect("PUT");
+    assert_eq!(put.status, 200);
+    assert_eq!(header(&put.headers, "cache-control"), Some("no-store"));
+    assert_eq!(response(&put.body), serde_json::json!({ "ok": true }));
+
+    let after = handle_http(&mut store, &HttpRequest { method: "GET".to_owned(), ..Default::default() })
+        .expect("after GET");
+    assert_eq!(after.status, 200);
+    let body = response(&after.body);
+    let shown: Vec<String> = serde_json::from_value(body["shown"].clone()).expect("shown");
+    let unread: Vec<String> = serde_json::from_value(body["unread"].clone()).expect("unread");
+    assert_eq!(sorted(shown), vec!["s1".to_owned(), "s2".to_owned()]);
+    assert_eq!(sorted(unread), vec!["s2".to_owned()]);
+
+    // Omitted, empty, uppercase, and +json content-types are all accepted on PUT.
+    for ct in [None, Some(""), Some("  "), Some("APPLICATION/JSON"), Some("application/merge-patch+json; charset=utf-8")] {
+        let res = handle_http(&mut store, &put_req(ct, r#"{"shown":["ok"],"unread":[]}"#))
+            .expect("valid ct PUT");
+        assert_eq!(res.status, 200, "expected 200 for content-type {ct:?}");
+    }
+}
+
+#[test]
+fn http_unsupported_methods_return_405_with_allow_header() {
+    let dir = tempdir().expect("temp dir");
+    let mut store = Store::open(&dir.path().join("http405.db")).expect("open");
+
+    for method in ["POST", "DELETE", "PATCH", "HEAD", ""] {
+        let res = handle_http(&mut store, &HttpRequest { method: method.to_owned(), ..Default::default() })
+            .expect("405");
+        assert_eq!(res.status, 405, "method={method}");
+        assert_eq!(header(&res.headers, "allow"), Some("GET, PUT"));
+        assert_eq!(header(&res.headers, "content-type"), Some("application/json; charset=utf-8"));
+        assert_eq!(header(&res.headers, "cache-control"), Some("no-store"));
+        assert_eq!(response(&res.body), serde_json::json!({ "error": "method not allowed" }));
+    }
+}
+
+#[test]
+fn http_put_non_json_content_type_returns_415() {
+    let dir = tempdir().expect("temp dir");
+    let mut store = Store::open(&dir.path().join("http415.db")).expect("open");
+    store.write(&state(&["kept"], &[])).expect("seed");
+
+    for ct in ["text/plain", "text/html; charset=utf-8", "text/plain; x=application/json", "+json", "application/+json"] {
+        let res = handle_http(&mut store, &put_req(Some(ct), r#"{"shown":["a"],"unread":[]}"#))
+            .expect("415");
+        assert_eq!(res.status, 415, "ct={ct}");
+        assert_eq!(header(&res.headers, "content-type"), Some("application/json; charset=utf-8"));
+        assert_eq!(header(&res.headers, "cache-control"), Some("no-store"));
+    }
+    assert_eq!(store.read().expect("read").shown, vec!["kept".to_owned()]);
+}
+
+#[test]
+fn http_put_invalid_json_schema_and_ids_return_400() {
+    let dir = tempdir().expect("temp dir");
+    let mut store = Store::open(&dir.path().join("http400.db")).expect("open");
+    store.write(&state(&["kept"], &["kept"])).expect("seed");
+
+    let too_long_ascii = "x".repeat(MAX_ID_CHARS + 1);
+    let too_long_unicode = "中".repeat(MAX_ID_CHARS + 1);
+    let too_many_unique: Vec<String> = (0..=MAX_IDS_PER_SET).map(|i| format!("id-{i}")).collect();
+    let too_many_dups: Vec<&str> = vec!["dup"; MAX_IDS_PER_SET + 1];
+
+    let bad_bodies = vec![
+        String::new(),
+        "   ".to_owned(),
+        "{not json".to_owned(),
+        "[]".to_owned(),
+        "null".to_owned(),
+        "123".to_owned(),
+        serde_json::json!({ "shown": [] }).to_string(),
+        serde_json::json!({ "unread": [] }).to_string(),
+        serde_json::json!({ "shown": "not-array", "unread": [] }).to_string(),
+        serde_json::json!({ "shown": [123], "unread": [] }).to_string(),
+        serde_json::json!({ "shown": [""], "unread": [] }).to_string(),
+        serde_json::json!({ "shown": ["   "], "unread": [] }).to_string(),
+        serde_json::json!({ "shown": ["bad\nid"], "unread": [] }).to_string(),
+        serde_json::json!({ "shown": ["\ns1"], "unread": [] }).to_string(),
+        serde_json::json!({ "shown": ["bad\0id"], "unread": [] }).to_string(),
+        serde_json::json!({ "shown": [], "unread": ["bad\tid"] }).to_string(),
+        serde_json::json!({ "shown": [too_long_ascii], "unread": [] }).to_string(),
+        serde_json::json!({ "shown": [too_long_unicode], "unread": [] }).to_string(),
+        serde_json::json!({ "shown": too_many_unique, "unread": [] }).to_string(),
+        serde_json::json!({ "shown": too_many_dups, "unread": [] }).to_string(),
+    ];
+
+    for body in bad_bodies {
+        let res = handle_http(&mut store, &put_req(Some("application/json"), &body)).expect("400");
+        assert_eq!(res.status, 400, "expected 400 for {body}");
+        assert!(response(&res.body)["error"].is_string());
+    }
+    // Store state must be untouched by rejected requests.
+    assert_eq!(store.read().expect("read"), state(&["kept"], &["kept"]));
+
+    // Exact boundary: 256 Unicode scalar values (even with surrounding spaces) and 500 IDs succeed.
+    let max_unicode = format!("  {}  ", "中".repeat(MAX_ID_CHARS));
+    let ok_ids: Vec<String> = (0..MAX_IDS_PER_SET).map(|i| format!("ok-{i}")).collect();
+    let ok_body = serde_json::json!({ "shown": ok_ids, "unread": [max_unicode] }).to_string();
+    let ok = handle_http(&mut store, &put_req(Some("application/json"), ok_body)).expect("boundary 200");
+    assert_eq!(ok.status, 200);
+}
+
+#[test]
+fn http_put_body_too_large_returns_413() {
+    let dir = tempdir().expect("temp dir");
+    let mut store = Store::open(&dir.path().join("http413.db")).expect("open");
+
+    let flagged = handle_http(
+        &mut store,
+        &HttpRequest {
+            method: "PUT".to_owned(),
+            content_type: Some("application/json".to_owned()),
+            body: String::new(),
+            body_too_large: true,
+        },
+    )
+    .expect("413 flagged");
+    assert_eq!(flagged.status, 413);
+    assert_eq!(header(&flagged.headers, "cache-control"), Some("no-store"));
+
+    // Defense-in-depth: Rust also enforces MAX_BODY_BYTES directly.
+    let huge = format!("{{\"shown\":[\"{}\"],\"unread\":[]}}", "a".repeat(MAX_BODY_BYTES));
+    let direct = handle_http(&mut store, &put_req(Some("application/json"), huge)).expect("413 direct");
+    assert_eq!(direct.status, 413);
+}
+
+#[test]
+fn step_http_and_legacy_ops_coexist() {
+    let dir = tempdir().expect("temp dir");
+    let mut store = Store::open(&dir.path().join("coexist.db")).expect("open");
+
+    let put = step(
+        &mut store,
+        r#"{"cmd":"http","method":"PUT","contentType":"application/json","body":"{\"shown\":[\" s1 \",\"s1\"],\"unread\":[\"s1\"]}","bodyTooLarge":false}"#,
+    );
+    assert!(!put.exit);
+    let put_json = response(&put.response);
+    assert_eq!(put_json["ok"], true);
+    assert_eq!(put_json["status"], 200);
+
+    let read = step(&mut store, r#"{"cmd":"read"}"#);
+    let read_json = response(&read.response);
+    assert_eq!(read_json["ok"], true);
+    assert_eq!(read_json["shown"], serde_json::json!(["s1"]));
+    assert_eq!(read_json["unread"], serde_json::json!(["s1"]));
+
+    let write = step(&mut store, r#"{"cmd":"write","shown":["s2"],"unread":[]}"#);
+    assert_eq!(response(&write.response)["ok"], true);
+
+    let get = step(&mut store, r#"{"cmd":"http","method":"GET"}"#);
+    let get_json = response(&get.response);
+    assert_eq!(get_json["ok"], true);
+    assert_eq!(get_json["status"], 200);
+    let body_str = get_json["body"].as_str().expect("body string");
+    assert_eq!(response(body_str), serde_json::json!({ "shown": ["s2"], "unread": [] }));
+}
+
+#[test]
+fn binary_http_op_end_to_end() {
+    let dir = tempdir().expect("temp dir");
+    let db = dir.path().join("http-ipc.db");
+    let mut child = Command::new(BIN)
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn binary");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let reqs = [
+        serde_json::json!({ "cmd": "http", "method": "GET" }),
+        serde_json::json!({
+            "cmd": "http",
+            "method": "PUT",
+            "contentType": "application/json; charset=utf-8",
+            "body": r#"{"shown":["  a  ","a","b"],"unread":["b"," b "]}"#,
+            "bodyTooLarge": false
+        }),
+        serde_json::json!({ "cmd": "http", "method": "GET" }),
+        serde_json::json!({ "cmd": "http", "method": "POST" }),
+        serde_json::json!({
+            "cmd": "http",
+            "method": "PUT",
+            "contentType": "text/plain",
+            "body": r#"{"shown":[],"unread":[]}"#,
+            "bodyTooLarge": false
+        }),
+        serde_json::json!({
+            "cmd": "http",
+            "method": "PUT",
+            "contentType": "application/json",
+            "body": r#"{"shown":["bad\nid"],"unread":[]}"#,
+            "bodyTooLarge": false
+        }),
+        serde_json::json!({
+            "cmd": "http",
+            "method": "PUT",
+            "contentType": "application/json",
+            "body": "",
+            "bodyTooLarge": true
+        }),
+        serde_json::json!({ "cmd": "read" }),
+        serde_json::json!({ "cmd": "close" }),
+    ];
+    for req in &reqs {
+        writeln!(stdin, "{req}").expect("write req");
+    }
+    drop(stdin);
+
+    let output = child.wait_with_output().expect("wait binary");
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stderr.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let lines: Vec<serde_json::Value> = stdout.lines().map(response).collect();
+    assert_eq!(lines.len(), reqs.len(), "lines: {lines:?}");
+
+    // 0: initial GET -> 200 empty
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["status"], 200);
+    assert_eq!(response(lines[0]["body"].as_str().unwrap()), serde_json::json!({ "shown": [], "unread": [] }));
+
+    // 1: PUT trim+dedup -> 200 ok
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[1]["status"], 200);
+    assert_eq!(response(lines[1]["body"].as_str().unwrap()), serde_json::json!({ "ok": true }));
+
+    // 2: GET -> 200 trimmed+deduped
+    assert_eq!(lines[2]["ok"], true);
+    assert_eq!(lines[2]["status"], 200);
+    let after = response(lines[2]["body"].as_str().unwrap());
+    let shown: Vec<String> = serde_json::from_value(after["shown"].clone()).unwrap();
+    let unread: Vec<String> = serde_json::from_value(after["unread"].clone()).unwrap();
+    assert_eq!(sorted(shown), vec!["a".to_owned(), "b".to_owned()]);
+    assert_eq!(sorted(unread), vec!["b".to_owned()]);
+
+    // 3: POST -> 405 + Allow: GET, PUT
+    assert_eq!(lines[3]["ok"], true);
+    assert_eq!(lines[3]["status"], 405);
+    assert!(lines[3]["headers"].as_array().unwrap().contains(&serde_json::json!(["allow", "GET, PUT"])));
+
+    // 4: text/plain -> 415
+    assert_eq!(lines[4]["ok"], true);
+    assert_eq!(lines[4]["status"], 415);
+
+    // 5: bad ID -> 400
+    assert_eq!(lines[5]["ok"], true);
+    assert_eq!(lines[5]["status"], 400);
+
+    // 6: bodyTooLarge -> 413
+    assert_eq!(lines[6]["ok"], true);
+    assert_eq!(lines[6]["status"], 413);
+
+    // 7: read op confirms rejected writes did not alter stored rows
+    assert_eq!(lines[7]["ok"], true);
+    let persisted_shown: Vec<String> = serde_json::from_value(lines[7]["shown"].clone()).unwrap();
+    assert_eq!(sorted(persisted_shown), vec!["a".to_owned(), "b".to_owned()]);
+
+    // 8: close
+    assert_eq!(lines[8]["ok"], true);
 }

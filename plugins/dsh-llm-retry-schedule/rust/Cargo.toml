@@ -1,0 +1,25 @@
+[package]
+name = "dsh-llm-retry-schedule-core"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Rust core engine for dsh-llm-retry-schedule (tiered retry schedule validation, delay math, and per-session/per-provider retry state machine over stdio NDJSON)."
+publish = false
+
+[lib]
+name = "dsh_llm_retry_schedule_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dsh-llm-retry-schedule-core"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = "thin"
+strip = true

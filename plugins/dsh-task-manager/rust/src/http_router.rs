@@ -1,6 +1,5 @@
 //! HTTP route layer: the 18 `/plugins/dsh-task-manager/*` routes as a pure function of
 //! (request) -> (response); the TS glue only forwards bytes.
-#![allow(dead_code)]
 
 use crate::models::*;
 use crate::orchestrator::*;
@@ -8,12 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Plugin route prefix (fixed by the host mount point).
-pub const BASE: &str = "/plugins/dsh-task-manager";
+pub(crate) const BASE: &str = "/plugins/dsh-task-manager";
 /// Mirrors the legacy `readJsonBody` cap (1 MB).
-pub const MAX_BODY_BYTES: usize = 1_000_000;
+const MAX_BODY_BYTES: usize = 1_000_000;
 
 /// The exact route suffixes this router answers (the TS side prepends BASE).
-pub const ROUTE_SUFFIXES: [&str; 18] = [
+pub(crate) const ROUTE_SUFFIXES: [&str; 18] = [
     "/context",
     "/state",
     "/console",
@@ -66,7 +65,7 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
-    pub fn json(status: u16, value: Value) -> Self {
+    fn json(status: u16, value: Value) -> Self {
         Self {
             status,
             content_type: "application/json; charset=utf-8".to_string(),
@@ -75,7 +74,7 @@ impl HttpResponse {
         }
     }
 
-    pub fn raw(status: u16, content_type: &str, body: String) -> Self {
+    fn raw(status: u16, content_type: &str, body: String) -> Self {
         Self {
             status,
             content_type: content_type.to_string(),

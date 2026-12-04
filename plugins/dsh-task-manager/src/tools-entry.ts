@@ -18,7 +18,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { leaseCore, type CoreCaller } from './core.ts'
-import { createHostBridge, type HostServices } from './host-bridge.ts'
+import { createHostBridge, hostServicesFromContext } from './host-bridge.ts'
 import { TASK_MANAGER_SERVICE } from './service.ts'
 import { registerTaskTools } from './tools.ts'
 
@@ -40,16 +40,7 @@ export async function apply(ctx: Context, config?: { stateDir?: string }): Promi
     // wire the DSH callbacks from the services THIS scope can see, so tool calls
     // that need delivery still reach real sessions.
     const lease = leaseCore({ stateDir: config?.stateDir });
-    const services: HostServices = {
-      agents: () => ctx.get('agents') as never,
-      sessions: () => ctx.get('sessions') as never,
-      sessionQuery: () => ctx.get('sessionQuery') as never,
-      sessionController: () => ctx.get('sessionController') as never,
-      subagents: () => ctx.get('subagents') as never,
-      workspaces: () => (ctx.get('workspaceRegistry') ?? ctx.get('workspace')) as never,
-      storageDomain: () => ctx.get('storageDomain') as never,
-    };
-    lease.hostRequest(createHostBridge(services), 'tools');
+    lease.hostRequest(createHostBridge(hostServicesFromContext(ctx as never)), 'tools');
     core = lease.client;
     // Dispose first: if the spec fetch fails below, the lease still gets released.
     ctx.effect(() => () => {

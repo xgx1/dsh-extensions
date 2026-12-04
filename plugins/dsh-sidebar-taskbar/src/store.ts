@@ -1,10 +1,10 @@
 /**
- * Host-side store for the finished group of the sidebar task bar: one
- * `taskbar.db` under the Harness home, one row per session the bar still
- * owes a look at. The Rust sidecar (`rust/`) owns the database; this module
+ * Host-side store client for the sidebar task bar: one `taskbar.db` under the
+ * Harness home, one row per session the bar still owes a look at. The Rust
+ * sidecar (`rust/`) owns the database and HTTP routing/validation; this module
  * only speaks its line-delimited JSON protocol over stdio. Classification and
- * dismissal rules stay in the client, so this owns durability alone — which
- * browser-local storage cannot give across browsers and host restarts.
+ * dismissal rules stay in the client, so the host owns durability alone —
+ * which browser-local storage cannot give across browsers and host restarts.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -19,6 +19,21 @@ export interface DoneState {
   readonly unread: readonly string[]
 }
 
+/** One HTTP request forwarded to the Rust sidecar for routing and validation. */
+export interface HttpRequest {
+  readonly method: string
+  readonly contentType?: string
+  readonly body: string
+  readonly bodyTooLarge: boolean
+}
+
+/** One HTTP response returned by the Rust sidecar to write verbatim. */
+export interface HttpResponse {
+  readonly status: number
+  readonly headers: ReadonlyArray<readonly [string, string]>
+  readonly body: string
+}
+
 /** Optional timeouts for the sidecar client. */
 export interface DoneStoreOptions {
   /** Per-request reply deadline in milliseconds (default: 5000). */
@@ -29,7 +44,14 @@ export interface DoneStoreOptions {
 
 /** One sidecar reply; `ok` decides which of the two bodies applies. */
 type Reply =
-  | { ok: true; shown?: string[]; unread?: string[] }
+  | {
+    ok: true
+    shown?: string[]
+    unread?: string[]
+    status?: number
+    headers?: Array<[string, string]>
+    body?: string
+  }
   | { ok: false; error: string }
 
 /** One request waiting for its reply line. */
@@ -106,6 +128,23 @@ export class DoneStore {
     const reply = await this.request({ cmd: 'write', shown: state.shown, unread: state.unread })
     const error = failed(reply)
     if (error !== undefined) throw new Error('taskbar: write failed: ' + error)
+  }
+
+  /** Route and validate one host HTTP request inside the Rust sidecar. */
+  async handleHttp(req: HttpRequest): Promise<HttpResponse> {
+    const reply = await this.request({
+      cmd: 'http',
+      method: req.method,
+      contentType: req.contentType,
+      body: req.body,
+      bodyTooLarge: req.bodyTooLarge,
+    })
+    const error = failed(reply)
+    if (error !== undefined) throw new Error('taskbar: http failed: ' + error)
+    if (!reply.ok || typeof reply.status !== 'number' || !Array.isArray(reply.headers) || typeof reply.body !== 'string') {
+      throw new Error('taskbar: invalid http reply from sidecar')
+    }
+    return { status: reply.status, headers: reply.headers, body: reply.body }
   }
 
   /** Stop the sidecar. Idempotent; prevents any subsequent respawn. */

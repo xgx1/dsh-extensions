@@ -1,7 +1,7 @@
 {
   "name": "dsh-llm-retry-schedule",
   "version": "0.1.0",
-  "description": "DSH host plugin: a configurable tiered retry budget (count + per-retry waits) for model-request failures, prepended over the shipped llm-retry policy — pure profile-bundle overlay, zero dsh source changes",
+  "description": "DSH host plugin: a configurable tiered retry budget (count + per-retry waits) backed by a Rust stdio NDJSON core, prepended over the shipped llm-retry policy — pure profile-bundle overlay, zero dsh source changes",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
@@ -16,6 +16,9 @@
   "files": [
     "lib",
     "src",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "rust/src",
     "cordis.patch.yml",
     "README.md"
   ],
@@ -42,9 +45,12 @@
     "vitest": "^4.1.8"
   },
   "scripts": {
-    "build": "tsdown",
+    "build": "tsdown && cargo build --release --manifest-path rust/Cargo.toml",
     "typecheck": "tsc --noEmit --pretty false",
-    "test": "vitest run"
+    "test": "vitest run",
+    "rust:build": "cargo build --release --manifest-path rust/Cargo.toml",
+    "rust:test": "cargo test --manifest-path rust/Cargo.toml",
+    "rust:clippy": "cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings"
   },
   "devEngines": {
     "packageManager": {

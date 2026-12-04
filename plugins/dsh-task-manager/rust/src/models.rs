@@ -1,12 +1,11 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use thiserror::Error;
 
 /// Maximum valid JS Date epoch ms (+/- 8.64e15).
 pub const MAX_EPOCH_MS: i64 = 8_640_000_000_000_000;
-pub const MIN_EPOCH_MS: i64 = -8_640_000_000_000_000;
 
 /// Mandatory test skills for waiting-check manual verification.
 pub const TEST_SKILLS: [&str; 2] = [
@@ -34,14 +33,8 @@ pub const MANAGEMENT_TOOL_NAMES: [&str; 11] = [
     "task_start_execution",
 ];
 
-/// Captain/execution-side tools.
-pub const EXEC_TOOL_NAMES: [&str; 3] = [
-    "task_claim",
-    "task_report",
-    "task_test_doc",
-];
-
-pub const ALL_TOOL_NAMES: [&str; 14] = [
+#[cfg(test)]
+pub(crate) const ALL_TOOL_NAMES: [&str; 14] = [
     "task_console_state",
     "task_dispatch_project",
     "task_project_sources",
@@ -79,15 +72,6 @@ pub enum Status {
 }
 
 impl Status {
-    pub const ALL: [Status; 6] = [
-        Status::NotStarted,
-        Status::InProgress,
-        Status::WaitingReply,
-        Status::Problem,
-        Status::WaitingCheck,
-        Status::Done,
-    ];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Status::NotStarted => "not-started",
@@ -129,14 +113,6 @@ pub enum RunMode {
 }
 
 impl RunMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RunMode::Cwd => "cwd",
-            RunMode::NewWorktree => "new-worktree",
-            RunMode::ExistingWorktree => "existing-worktree",
-        }
-    }
-
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "cwd" => Some(RunMode::Cwd),
@@ -971,14 +947,6 @@ pub fn apply_report_to_task_with_clamp(
     (effective, clamped)
 }
 
-/// Find the first unanswered question on a task.
-pub fn first_open_question(task: &TaskRecord) -> Option<&TaskQuestion> {
-    task.questions
-        .as_deref()?
-        .iter()
-        .find(|q| q.answer.is_none())
-}
-
 /// Answer one open question on a task; omitted/blank question_id targets first open question (fixes C4).
 pub fn apply_answer_to_task(
     task: &mut TaskRecord,
@@ -1071,15 +1039,4 @@ pub fn summarize_projects(tasks: &[TaskRecord]) -> Vec<ProjectSummary> {
             .then_with(|| a.project.cmp(&b.project))
     });
     rows
-}
-
-/// Helper to parse a JSON map cleanly.
-pub fn json_object(v: Value) -> Result<Map<String, Value>> {
-    match v {
-        Value::Object(m) => Ok(m),
-        _ => Err(OrchestratorError::new(
-            ErrorCode::InvalidInput,
-            "body must be a JSON object",
-        )),
-    }
 }

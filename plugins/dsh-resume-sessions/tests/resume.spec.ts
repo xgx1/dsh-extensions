@@ -1,19 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, rm } from 'node:fs/promises'
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ActiveStore } from '../src/store.ts'
 import {
+  ResumeCoreClient,
   apply,
-  goalBlocksResume,
   inject,
-  interruptedByShutdown,
-  isWriterHeldError,
   name,
   resolveConfig,
+  resolveDefaultCore,
   resumeOne,
   scheduleSweep,
-  selectResumes,
   sweep,
   type Config,
   type PersistenceSnapshot,
@@ -21,11 +19,12 @@ import {
   type SessionControllerSlice,
 } from '../src/index.ts'
 
+const DEFAULT_PROMPT = 'Continue interrupted work.'
 const dirs: string[] = []
-const stores: ActiveStore[] = []
+const clients: ResumeCoreClient[] = []
 
 afterEach(async () => {
-  await Promise.all(stores.splice(0).map(store => store.close().catch(() => {})))
+  await Promise.all(clients.splice(0).map(client => client.close().catch(() => {})))
   await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })))
 })
 
@@ -35,12 +34,24 @@ async function makeTempDir(): Promise<string> {
   return dir
 }
 
-async function openStore(): Promise<{ store: ActiveStore; dbPath: string }> {
+async function openCore(): Promise<{ core: ResumeCoreClient; dbPath: string }> {
   const dir = await makeTempDir()
   const dbPath = join(dir, 'resume.db')
-  const store = new ActiveStore(dbPath)
-  stores.push(store)
-  return { store, dbPath }
+  const core = new ResumeCoreClient(dbPath, resolveDefaultCore())
+  clients.push(core)
+  return { core, dbPath }
+}
+
+function inspectChild(client: ResumeCoreClient): ChildProcessWithoutNullStreams | undefined {
+  return (client as unknown as { child?: ChildProcessWithoutNullStreams }).child
+}
+
+async function makeFakeSidecar(scriptBody: string): Promise<{ dbPath: string; binPath: string }> {
+  const dir = await makeTempDir()
+  const binPath = join(dir, 'fake-core.mjs')
+  await writeFile(binPath, `#!/usr/bin/env node\n${scriptBody}\n`, 'utf8')
+  await chmod(binPath, 0o755)
+  return { dbPath: join(dir, 'resume.db'), binPath }
 }
 
 interface FakeCtxOptions {
@@ -93,77 +104,104 @@ function makeFakeCtx(options: FakeCtxOptions = {}) {
   }
 }
 
-describe('metadata and predicates', () => {
+describe('metadata and Rust policy RPC', () => {
   it('exposes expected plugin metadata', () => {
     expect(name).toBe('resume-sessions')
     expect(inject).toEqual(['sessions'])
   })
 
-  it('keeps only the host stop in interruptedByShutdown', () => {
-    expect(interruptedByShutdown({ kind: 'aborted', reason: { kind: 'disposed' } })).toBe(true)
-    expect(interruptedByShutdown({ kind: 'aborted', reason: { kind: 'user' } })).toBe(false)
-    expect(interruptedByShutdown({ kind: 'completed' })).toBe(false)
-    expect(interruptedByShutdown({ kind: 'interrupted' })).toBe(false)
+  it('keeps only the host stop in interruptedByShutdown', async () => {
+    const { core } = await openCore()
+    expect(await core.interruptedByShutdown({ kind: 'aborted', reason: { kind: 'disposed' } })).toBe(true)
+    expect(await core.interruptedByShutdown({ kind: 'aborted', reason: { kind: 'user' } })).toBe(false)
+    expect(await core.interruptedByShutdown({ kind: 'completed' })).toBe(false)
+    expect(await core.interruptedByShutdown({ kind: 'interrupted' })).toBe(false)
+    expect(await core.interruptedByShutdown(undefined)).toBe(false)
   })
 
-  it('blocks only a goal that holds the work, not one that finished', () => {
-    expect(goalBlocksResume(undefined)).toBe(false)
-    expect(goalBlocksResume('active')).toBe(false)
-    expect(goalBlocksResume('complete')).toBe(false)
-    expect(goalBlocksResume('paused')).toBe(true)
-    expect(goalBlocksResume('blocked')).toBe(true)
+  it('blocks only a goal that holds the work, not one that finished', async () => {
+    const { core } = await openCore()
+    expect(await core.goalBlocksResume(undefined)).toBe(false)
+    expect(await core.goalBlocksResume('active')).toBe(false)
+    expect(await core.goalBlocksResume('complete')).toBe(false)
+    expect(await core.goalBlocksResume('paused')).toBe(true)
+    expect(await core.goalBlocksResume('blocked')).toBe(true)
   })
 
-  it('detects session/writer-held and SessionAlreadyOwnedError', () => {
-    expect(isWriterHeldError({ code: 'session/writer-held' })).toBe(true)
+  it('detects session/writer-held and SessionAlreadyOwnedError', async () => {
+    const { core } = await openCore()
+    expect(await core.isWriterHeldError({ code: 'session/writer-held' })).toBe(true)
     const owned = new Error('locked')
     owned.name = 'SessionAlreadyOwnedError'
-    expect(isWriterHeldError(owned)).toBe(true)
-    expect(isWriterHeldError({ code: 'session/not-found' })).toBe(false)
-    expect(isWriterHeldError(null)).toBe(false)
-    expect(isWriterHeldError('session/writer-held')).toBe(false)
+    expect(await core.isWriterHeldError(owned)).toBe(true)
+    expect(await core.isWriterHeldError(new Error('session/writer-held: busy'))).toBe(true)
+    expect(await core.isWriterHeldError({ code: 'session/not-found' })).toBe(false)
+    expect(await core.isWriterHeldError(null)).toBe(false)
+    expect(await core.isWriterHeldError('session/writer-held')).toBe(false)
   })
-})
 
-describe('selectResumes', () => {
-  it('drops vanished, subagent, side, any non-root origin, and archived sessions', () => {
-    const headers = new Map([
-      ['root', {}],
-      ['sub', { origin: 'subagent' }],
-      ['side', { origin: 'side' }],
-      ['other-origin', { origin: 'custom' }],
-      ['archived', {}],
-    ])
-    const selected = selectResumes(
-      ['root', 'sub', 'side', 'other-origin', 'archived', 'gone'],
-      headers,
-      new Set(['archived']),
-    )
+  it('partitions tracked rows into resume, drop, and live in selectResumes', async () => {
+    const { core } = await openCore()
+    for (const id of ['root', 'live', 'sub', 'side', 'other-origin', 'archived', 'gone']) {
+      await core.keep(id)
+    }
+    const selected = await core.selectResumes({
+      headers: [
+        { id: 'root' },
+        { id: 'live' },
+        { id: 'sub', origin: 'subagent' },
+        { id: 'side', origin: 'side' },
+        { id: 'other-origin', origin: 'custom' },
+        { id: 'archived' },
+      ],
+      archivedIds: ['archived'],
+      liveIds: ['live'],
+    })
     expect(selected.resume).toEqual(['root'])
+    expect(selected.live).toEqual(['live'])
     expect(selected.drop).toEqual(['sub', 'side', 'other-origin', 'archived', 'gone'])
   })
 })
 
-describe('resolveConfig', () => {
-  it('defaults on and accepts valid config', () => {
-    expect(resolveConfig()).toEqual({ enabled: true, delayMs: 2000 })
-    expect(resolveConfig({})).toEqual({ enabled: true, delayMs: 2000 })
-    expect(resolveConfig({ enabled: false, delayMs: 0 })).toEqual({ enabled: false, delayMs: 0 })
-    expect(resolveConfig({ enabled: true, delayMs: 60_000 })).toEqual({ enabled: true, delayMs: 60_000 })
+describe('resolveConfig (real Rust binary)', () => {
+  it('defaults on and accepts valid config including prompt and dbPath', () => {
+    const def = resolveConfig()
+    expect(def.enabled).toBe(true)
+    expect(def.delayMs).toBe(2000)
+    expect(def.prompt).toContain('The Harness stopped while this turn was running')
+    expect(def.dbPath).toBeUndefined()
+
+    expect(resolveConfig({})).toEqual(def)
+    expect(resolveConfig({ enabled: undefined, delayMs: undefined })).toEqual(def)
+    expect(resolveConfig({ enabled: false, delayMs: 0, prompt: 'Resume now.', dbPath: '/tmp/r.db' })).toEqual({
+      enabled: false,
+      delayMs: 0,
+      prompt: 'Resume now.',
+      dbPath: '/tmp/r.db',
+    })
+    expect(resolveConfig({ enabled: true, delayMs: 60_000 }).delayMs).toBe(60_000)
   })
 
   it.each([
     ['null config', null],
     ['array config', []],
     ['Date config', new Date()],
+    ['Map config', new Map()],
     ['string config', 'enabled'],
     ['unknown key', { extra: 1 }],
+    ['unknown undefined key', { extra: undefined }],
     ['string enabled', { enabled: 'false' }],
     ['numeric enabled', { enabled: 0 }],
+    ['null enabled', { enabled: null }],
     ['negative delayMs', { delayMs: -1 }],
     ['delayMs above max', { delayMs: 60_001 }],
     ['fractional delayMs', { delayMs: 1.5 }],
+    ['NaN delayMs', { delayMs: Number.NaN }],
     ['string delayMs', { delayMs: '2000' }],
+    ['empty prompt', { prompt: '' }],
+    ['whitespace prompt', { prompt: '   ' }],
+    ['empty dbPath', { dbPath: '' }],
+    ['control-char dbPath', { dbPath: '/tmp/bad\n.db' }],
   ])('rejects %s', (_label, invalid) => {
     expect(() => resolveConfig(invalid as Config)).toThrow()
   })
@@ -229,43 +267,50 @@ describe('scheduleSweep', () => {
 
 describe('resumeOne', () => {
   it('preserves row and skips resolveAgent when session is already live (HMR safety)', async () => {
-    const { store } = await openStore()
-    await store.keep('s-live')
+    const { core } = await openCore()
+    await core.keep('s-live')
     const resolveAgent = vi.fn()
     const f = makeFakeCtx({
       services: { agents: { get: (id: string) => (id === 's-live' ? {} : undefined) } },
     })
 
-    await resumeOne(f.ctx as never, store, { resolveAgent }, 's-live', new AbortController().signal)
+    await resumeOne(f.ctx as never, core, { resolveAgent }, 's-live', DEFAULT_PROMPT, new AbortController().signal)
 
     expect(resolveAgent).not.toHaveBeenCalled()
-    expect(await store.list()).toEqual(['s-live'])
+    expect(await core.list()).toEqual(['s-live'])
   })
 
-  it('preserves row on session/writer-held return or throw', async () => {
-    const { store } = await openStore()
-    await store.keep('s-held-ret')
-    await store.keep('s-held-throw')
+  it('preserves row on session/writer-held return or throw and SessionAlreadyOwnedError', async () => {
+    const { core } = await openCore()
+    await core.keep('s-held-ret')
+    await core.keep('s-held-throw')
+    await core.keep('s-owned-throw')
     const f = makeFakeCtx()
 
     const controller: SessionControllerSlice = {
       resolveAgent: async (id) => {
         if (id === 's-held-ret') return { error: { code: 'session/writer-held', message: 'held' } }
+        if (id === 's-owned-throw') {
+          const err = new Error('locked')
+          err.name = 'SessionAlreadyOwnedError'
+          throw err
+        }
         throw Object.assign(new Error('held'), { code: 'session/writer-held' })
       },
     }
 
-    await resumeOne(f.ctx as never, store, controller, 's-held-ret', new AbortController().signal)
-    await resumeOne(f.ctx as never, store, controller, 's-held-throw', new AbortController().signal)
+    await resumeOne(f.ctx as never, core, controller, 's-held-ret', DEFAULT_PROMPT, new AbortController().signal)
+    await resumeOne(f.ctx as never, core, controller, 's-held-throw', DEFAULT_PROMPT, new AbortController().signal)
+    await resumeOne(f.ctx as never, core, controller, 's-owned-throw', DEFAULT_PROMPT, new AbortController().signal)
 
-    expect((await store.list()).sort()).toEqual(['s-held-ret', 's-held-throw'])
-    expect(f.warn).toHaveBeenCalledTimes(2)
+    expect((await core.list()).sort()).toEqual(['s-held-ret', 's-held-throw', 's-owned-throw'])
+    expect(f.warn).toHaveBeenCalledTimes(3)
   })
 
   it('retires row on permanent resolveAgent failure or non-writer-held throw', async () => {
-    const { store } = await openStore()
-    await store.keep('s-missing')
-    await store.keep('s-boom')
+    const { core } = await openCore()
+    await core.keep('s-missing')
+    await core.keep('s-boom')
     const f = makeFakeCtx()
 
     const controller: SessionControllerSlice = {
@@ -275,10 +320,10 @@ describe('resumeOne', () => {
       },
     }
 
-    await resumeOne(f.ctx as never, store, controller, 's-missing', new AbortController().signal)
-    await resumeOne(f.ctx as never, store, controller, 's-boom', new AbortController().signal)
+    await resumeOne(f.ctx as never, core, controller, 's-missing', DEFAULT_PROMPT, new AbortController().signal)
+    await resumeOne(f.ctx as never, core, controller, 's-boom', DEFAULT_PROMPT, new AbortController().signal)
 
-    expect(await store.list()).toEqual([])
+    expect(await core.list()).toEqual([])
     expect(f.warn).toHaveBeenCalledTimes(2)
   })
 
@@ -292,10 +337,10 @@ describe('resumeOne', () => {
       { id: 'g-throw', phase: 'THROW', shouldFollowup: false },
     ]
 
-    const { store } = await openStore()
+    const { core } = await openCore()
     const agents = new Map<string, { followup: ReturnType<typeof vi.fn<(message: unknown) => void>>; phase: string | undefined | 'THROW' }>()
     for (const item of phases) {
-      await store.keep(item.id)
+      await core.keep(item.id)
       agents.set(item.id, { followup: vi.fn(), phase: item.phase })
     }
 
@@ -315,15 +360,17 @@ describe('resumeOne', () => {
     }
 
     for (const item of phases) {
-      await resumeOne(f.ctx as never, store, controller, item.id, new AbortController().signal)
+      await resumeOne(f.ctx as never, core, controller, item.id, DEFAULT_PROMPT, new AbortController().signal)
       expect(agents.get(item.id)!.followup).toHaveBeenCalledTimes(item.shouldFollowup ? 1 : 0)
     }
-    expect(await store.list()).toEqual([])
+    const delivered = agents.get('g-active')!.followup.mock.calls[0]![0] as { content: Array<{ text: string }> }
+    expect(delivered.content[0]!.text).toBe(DEFAULT_PROMPT)
+    expect(await core.list()).toEqual([])
   })
 
   it('preserves row and skips followup if aborted while resolveAgent is in flight', async () => {
-    const { store } = await openStore()
-    await store.keep('s-abort')
+    const { core } = await openCore()
+    await core.keep('s-abort')
     const f = makeFakeCtx()
     const ac = new AbortController()
     const followup = vi.fn()
@@ -335,25 +382,48 @@ describe('resumeOne', () => {
       },
     }
 
-    await resumeOne(f.ctx as never, store, controller, 's-abort', ac.signal)
+    await resumeOne(f.ctx as never, core, controller, 's-abort', DEFAULT_PROMPT, ac.signal)
     expect(followup).not.toHaveBeenCalled()
-    expect(await store.list()).toEqual(['s-abort'])
+    expect(await core.list()).toEqual(['s-abort'])
+  })
+
+  it('restores row if aborted between retire and followup delivery', async () => {
+    const { core } = await openCore()
+    await core.keep('s-race')
+    const f = makeFakeCtx()
+    const ac = new AbortController()
+    const followup = vi.fn()
+    const origDrop = core.drop.bind(core)
+    vi.spyOn(core, 'drop').mockImplementation(async (id: string) => {
+      await origDrop(id)
+      ac.abort()
+    })
+
+    const controller: SessionControllerSlice = {
+      resolveAgent: async () => ({ agent: { followup } }),
+    }
+
+    await resumeOne(f.ctx as never, core, controller, 's-race', DEFAULT_PROMPT, ac.signal)
+    expect(followup).not.toHaveBeenCalled()
+    expect(await core.list()).toEqual(['s-race'])
   })
 })
 
 describe('sweep', () => {
   it('proceeds when workspaceRegistry.archivedSessionIds throws, and preserves rows opened during delayMs', async () => {
-    const { store } = await openStore()
-    await store.keep('s1')
-    await store.keep('s2')
-    await store.keep('s-side')
+    const { core } = await openCore()
+    await core.keep('s1')
+    await core.keep('s2')
+    await core.keep('s-side')
+    await core.keep('s-pre-live')
 
-    const liveAgents = new Set<string>()
+    const liveAgents = new Set<string>(['s-pre-live'])
     const resumed: string[] = []
     const snapshots: PersistenceSnapshot[] = [
       { header: { id: 's1' } },
       { header: { id: 's2' } },
       { header: { id: 's-side', origin: 'side' } },
+      { header: { id: 's-pre-live' } },
     ]
     const f = makeFakeCtx({
       services: {
@@ -378,26 +448,32 @@ describe('sweep', () => {
       },
     })
 
-    await sweep(f.ctx as never, store, 10, new AbortController().signal)
+    await sweep(f.ctx as never, core, 10, DEFAULT_PROMPT, new AbortController().signal)
 
     expect(resumed).toEqual(['s1'])
     expect(f.warn).toHaveBeenCalledTimes(1)
-    // s-side was dropped; s1 was retired; s2 became live during delayMs so its row stays preserved!
-    expect(await store.list()).toEqual(['s2'])
+    // s-side was dropped; s1 was retired; s-pre-live and s2 stay preserved.
+    expect((await core.list()).sort()).toEqual(['s-pre-live', 's2'])
   })
 
   it('keeps tracked rows untouched when sessionPersistence or sessionController is absent', async () => {
-    const { store } = await openStore()
-    await store.keep('s1')
+    const { core } = await openCore()
+    await core.keep('s1')
     const f = makeFakeCtx()
 
-    await sweep(f.ctx as never, store, 0, new AbortController().signal)
+    await sweep(f.ctx as never, core, 0, DEFAULT_PROMPT, new AbortController().signal)
     expect(f.warn).toHaveBeenCalledTimes(1)
-    expect(await store.list()).toEqual(['s1'])
+    expect(await core.list()).toEqual(['s1'])
   })
 })
 
 describe('apply', () => {
+  it('rejects invalid config synchronously without registering listeners', () => {
+    const f = makeFakeCtx()
+    expect(() => apply(f.ctx as never, { bogus: true } as Config)).toThrow(/unknown config key/)
+    expect(f.listeners.size).toBe(0)
+  })
+
   it('tracks root turns, skips subagent and side turns, and keeps row only on disposed shutdown', async () => {
     const dir = await makeTempDir()
     const f = makeFakeCtx({
@@ -413,14 +489,14 @@ describe('apply', () => {
     f.emitSessionEvent({ id: 'side-1', header: { origin: 'side' } }, { type: 'turn/start' })
 
     await f.dispose()
-    const verify = new ActiveStore(join(dir, 'resume.db'))
-    stores.push(verify)
+    const verify = new ResumeCoreClient(join(dir, 'resume.db'))
+    clients.push(verify)
     expect(await verify.list()).toEqual(['root-stop'])
   })
 
   it('with enabled: false tracks events without scheduling or running boot sweep', async () => {
     const dir = await makeTempDir()
-    const seed = new ActiveStore(join(dir, 'resume.db'))
+    const seed = new ResumeCoreClient(join(dir, 'resume.db'))
     await seed.keep('pre-existing')
     await seed.close()
 
@@ -441,21 +517,53 @@ describe('apply', () => {
 
     expect(onReady).not.toHaveBeenCalled()
     expect(resolveAgent).not.toHaveBeenCalled()
-    const verify = new ActiveStore(join(dir, 'resume.db'))
-    stores.push(verify)
+    const verify = new ResumeCoreClient(join(dir, 'resume.db'))
+    clients.push(verify)
     expect((await verify.list()).sort()).toEqual(['new-turn', 'pre-existing'])
   })
 
-  it('warns and returns cleanly when dshHomePath is missing', () => {
+  it('honors custom dbPath and prompt even without dshHomePath', async () => {
+    const dir = await makeTempDir()
+    const customDb = join(dir, 'custom', 'resume.db')
+    const seed = new ResumeCoreClient(customDb)
+    await seed.keep('custom-s1')
+    await seed.close()
+
+    let triggerReady!: () => void
+    let delivered!: (msg: unknown) => void
+    const done = new Promise<unknown>(r => { delivered = r })
+    const f = makeFakeCtx({
+      services: {
+        appReady: {
+          onReady: (cb: () => void) => {
+            triggerReady = cb
+            return () => {}
+          },
+        },
+        sessionPersistence: { list: async () => [{ header: { id: 'custom-s1' } }] },
+        sessionController: {
+          resolveAgent: async () => ({ agent: { followup: (msg: unknown) => delivered(msg) } }),
+        },
+      },
+    })
+
+    apply(f.ctx as never, { dbPath: customDb, prompt: 'Custom resume prompt', delayMs: 0 })
+    triggerReady()
+    const msg = await done as { content: Array<{ text: string }> }
+    expect(msg.content[0]!.text).toBe('Custom resume prompt')
+    await f.dispose()
+  })
+
+  it('warns and returns cleanly when dshHomePath and dbPath are missing', () => {
     const f = makeFakeCtx()
     apply(f.ctx as never, {})
     expect(f.warn).toHaveBeenCalledTimes(1)
     expect(f.listeners.size).toBe(0)
   })
 
-  it('disposes in strict order: cancel -> abort -> await started -> disposeEvents -> close store', async () => {
+  it('disposes in strict order: cancel -> abort -> await started -> disposeEvents -> close core', async () => {
     const dir = await makeTempDir()
-    const seed = new ActiveStore(join(dir, 'resume.db'))
+    const seed = new ResumeCoreClient(join(dir, 'resume.db'))
     await seed.keep('s1')
     await seed.keep('s2')
     await seed.close()
@@ -494,7 +602,6 @@ describe('apply', () => {
     triggerReady()
     await entered
 
-    // Begin disposal while resolveAgent is in flight.
     const disposePromise = f.dispose()
     await Promise.resolve()
     // Events listener must NOT be disposed before sweep finishes.
@@ -508,60 +615,127 @@ describe('apply', () => {
     expect(f.eventLog).toEqual(['dispose:session/event'])
     expect(followup).not.toHaveBeenCalled()
 
-    // Both rows remain persisted because teardown aborted before delivery.
-    const verify = new ActiveStore(join(dir, 'resume.db'))
-    stores.push(verify)
+    const verify = new ResumeCoreClient(join(dir, 'resume.db'))
+    clients.push(verify)
     expect((await verify.list()).sort()).toEqual(['s1', 's2'])
   })
 })
 
-describe('ActiveStore', () => {
-  it('tracks rows individually and survives a reopen, as after a restart', async () => {
-    const { store, dbPath } = await openStore()
-    expect(await store.list()).toEqual([])
-    await store.keep('a')
-    await store.keep('a')
-    await store.keep('b')
-    expect((await store.list()).sort()).toEqual(['a', 'b'])
-    await store.drop('a')
-    expect(await store.list()).toEqual(['b'])
-    await store.dropAll(['b', 'c'])
-    expect(await store.list()).toEqual([])
-    await store.keep('d')
-    await store.close()
-    const reopened = new ActiveStore(dbPath)
-    stores.push(reopened)
+describe('ResumeCoreClient persistence and hardening', () => {
+  it('tracks rows individually in order and survives close + reopen', async () => {
+    const { core, dbPath } = await openCore()
+    expect(await core.list()).toEqual([])
+    await core.keep('a')
+    await core.keep('a')
+    await core.keep('b')
+    expect(await core.list()).toEqual(['a', 'b'])
+    await core.drop('a')
+    expect(await core.list()).toEqual(['b'])
+    await core.dropAll(['b', 'c'])
+    expect(await core.list()).toEqual([])
+    await core.keep('d')
+    await core.close()
+    const reopened = new ResumeCoreClient(dbPath)
+    clients.push(reopened)
     expect(await reopened.list()).toEqual(['d'])
   })
 
   it('serializes list() behind queued keep/drop operations', async () => {
-    const { store } = await openStore()
-    const p1 = store.keep('first')
-    const p2 = store.keep('second')
-    const p3 = store.drop('first')
-    const listed = store.list()
+    const { core } = await openCore()
+    const p1 = core.keep('first')
+    const p2 = core.keep('second')
+    const p3 = core.drop('first')
+    const listed = core.list()
     const [, , , result] = await Promise.all([p1, p2, p3, listed])
     expect(result).toEqual(['second'])
   })
 
   it('drains writes queued before close() and rejects operations submitted after close()', async () => {
-    const { store, dbPath } = await openStore()
-    const queuedBeforeClose = store.keep('must-survive')
-    const close1 = store.close()
-    const close2 = store.close()
+    const { core, dbPath } = await openCore()
+    const queuedBeforeClose = core.keep('must-survive')
+    const close1 = core.close()
+    const close2 = core.close()
 
-    // Operations submitted after close() starts must reject immediately.
-    await expect(store.keep('too-late')).rejects.toThrow('closed')
-    await expect(store.drop('must-survive')).rejects.toThrow('closed')
-    await expect(store.dropAll(['must-survive'])).rejects.toThrow('closed')
-    await expect(store.dropAll([])).rejects.toThrow('closed')
-    await expect(store.list()).rejects.toThrow('closed')
+    await expect(core.keep('too-late')).rejects.toThrow('closed')
+    await expect(core.drop('must-survive')).rejects.toThrow('closed')
+    await expect(core.dropAll(['must-survive'])).rejects.toThrow('closed')
+    await expect(core.dropAll([])).rejects.toThrow('closed')
+    await expect(core.list()).rejects.toThrow('closed')
 
     await queuedBeforeClose
     await Promise.all([close1, close2])
 
-    const reopened = new ActiveStore(dbPath)
-    stores.push(reopened)
+    const reopened = new ResumeCoreClient(dbPath)
+    clients.push(reopened)
     expect(await reopened.list()).toEqual(['must-survive'])
+  })
+
+  it('keeps a single stdin error listener across many requests and respawns after crash', async () => {
+    const { core } = await openCore()
+    for (let i = 0; i < 20; i += 1) {
+      await core.keep(`s-${i}`)
+      await core.drop(`s-${i}`)
+    }
+    const firstChild = inspectChild(core)
+    expect(firstChild).toBeDefined()
+    expect(firstChild!.stdin.listenerCount('error')).toBeLessThanOrEqual(2)
+
+    await core.keep('survives-crash')
+    const exited = new Promise<void>(resolve => { firstChild!.once('exit', () => resolve()) })
+    firstChild!.kill('SIGKILL')
+    await exited
+
+    expect(await core.list()).toEqual(['survives-crash'])
+    expect(inspectChild(core)?.pid).not.toBe(firstChild?.pid)
+  })
+
+  it('reports missing binary and immediate close() never hangs on ENOENT', async () => {
+    const dir = await makeTempDir()
+    const broken = new ResumeCoreClient(join(dir, 'resume.db'), '/nonexistent/dsh-resume-sessions-core')
+    clients.push(broken)
+    await expect(broken.list()).rejects.toThrow(/cannot start|sidecar exited/)
+    await broken.close()
+
+    const immediate = new ResumeCoreClient(join(dir, 'resume2.db'), '/nonexistent/dsh-resume-sessions-core')
+    clients.push(immediate)
+    const pending = immediate.list().catch(() => {})
+    await immediate.close()
+    await pending
+  })
+
+  it('times out hung requests, rejects unsolicited stdout, and escalates SIGTERM->SIGKILL on close()', async () => {
+    const hung = await makeFakeSidecar('process.stdin.resume()')
+    const hungClient = new ResumeCoreClient(hung.dbPath, hung.binPath, { requestTimeoutMs: 120, stopTimeoutMs: 120 })
+    clients.push(hungClient)
+    await expect(hungClient.list()).rejects.toThrow(/timed out/)
+    expect(inspectChild(hungClient)).toBeUndefined()
+
+    const noisy = await makeFakeSidecar([
+      "import { createInterface } from 'node:readline'",
+      'const rl = createInterface({ input: process.stdin })',
+      'rl.on("line", () => {',
+      '  process.stdout.write(JSON.stringify({ ok: true, sessions: ["real"] }) + "\\n")',
+      '  process.stdout.write(JSON.stringify({ ok: true, sessions: ["poison"] }) + "\\n")',
+      '})',
+    ].join('\n'))
+    const noisyClient = new ResumeCoreClient(noisy.dbPath, noisy.binPath, { requestTimeoutMs: 500, stopTimeoutMs: 200 })
+    clients.push(noisyClient)
+    expect(await noisyClient.list()).toEqual(['real'])
+    await new Promise(resolve => setTimeout(resolve, 40))
+    expect(inspectChild(noisyClient)).toBeUndefined()
+    expect(await noisyClient.list()).toEqual(['real'])
+
+    const stubborn = await makeFakeSidecar([
+      'process.on("SIGTERM", () => {})',
+      'process.stdin.resume()',
+      'setInterval(() => {}, 1000)',
+    ].join('\n'))
+    const stubbornClient = new ResumeCoreClient(stubborn.dbPath, stubborn.binPath, { requestTimeoutMs: 2000, stopTimeoutMs: 100 })
+    clients.push(stubbornClient)
+    const inFlight = stubbornClient.list().catch(() => {})
+    const started = Date.now()
+    await stubbornClient.close()
+    await inFlight
+    expect(Date.now() - started).toBeLessThan(1500)
   })
 })

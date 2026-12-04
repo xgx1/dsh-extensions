@@ -170,18 +170,21 @@ impl RpcClient {
     }
 
     /// Return a handle sharing the same transport with a custom callback timeout.
-    pub fn with_timeout(&self, timeout: Duration) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_timeout(&self, timeout: Duration) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
             timeout,
         }
     }
 
-    pub fn timeout(&self) -> Duration {
+    #[cfg(test)]
+    pub(crate) fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    pub fn pending_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize {
         self.inner
             .state
             .lock()
@@ -329,12 +332,8 @@ pub struct RpcHostBridge {
 }
 
 impl RpcHostBridge {
-    pub fn new(client: RpcClient) -> Self {
+    pub(crate) fn new(client: RpcClient) -> Self {
         Self { client }
-    }
-
-    pub fn client(&self) -> &RpcClient {
-        &self.client
     }
 }
 

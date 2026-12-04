@@ -1,5 +1,4 @@
 //! Model-facing tool layer: the 14 `task_*` specs + dispatcher onto TaskManagerEngine.
-#![allow(dead_code)]
 
 use crate::bridge::DeliveryTransport;
 use crate::models::*;
@@ -7,13 +6,13 @@ use crate::orchestrator::*;
 use serde::Serialize;
 use serde_json::Value;
 
-pub const STATUS_VALUES: [&str; 6] = [
+const STATUS_VALUES: [&str; 6] = [
     "not-started", "in-progress", "waiting-reply", "problem", "waiting-check", "done",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ToolRole {
+pub(crate) enum ToolRole {
     Management,
     Exec,
 }
@@ -22,22 +21,31 @@ pub enum ToolRole {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolSpec {
-    pub name: String,
-    pub description: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
     /// DSH defineTool `parameters` object.
-    pub parameters: Value,
+    pub(crate) parameters: Value,
     /// DSH defineTool `output.schema` object.
-    pub output_schema: Value,
-    pub role: ToolRole,
+    pub(crate) output_schema: Value,
+    pub(crate) role: ToolRole,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolOutput {
-    /// JSON value validated against output_schema (additionalProperties:false!).
-    pub data: Value,
+    /// Canonical JSON object validated against output_schema (includes required `text`).
+    pub(crate) data: Value,
     /// Human-readable text (port of the old TS `output.render`).
-    pub text: String,
+    pub(crate) text: String,
+}
+
+impl ToolOutput {
+    fn new(mut data: Value, text: String) -> Self {
+        if let Some(map) = data.as_object_mut() {
+            map.insert("text".into(), Value::String(text.clone()));
+        }
+        Self { data, text }
+    }
 }
 
 fn p_text(desc: &str) -> Value {
@@ -311,7 +319,7 @@ pub async fn call_tool(
             })
             .unwrap_or_default()
     };
-    match name {
+    let out = match name {
         "task_console_state" => {
             let state = engine.console_state()?;
             let mut open_counts: std::collections::BTreeMap<String, usize> = Default::default();
@@ -613,5 +621,6 @@ pub async fn call_tool(
             Ok(ToolOutput { data, text })
         }
         other => Err(OrchestratorError::new(ErrorCode::InvalidInput, format!("unknown task tool {other}"))),
-    }
+    }?;
+    Ok(ToolOutput::new(out.data, out.text))
 }

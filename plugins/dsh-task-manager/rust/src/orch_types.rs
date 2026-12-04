@@ -1,14 +1,12 @@
 //! Orchestration contract types (frozen: http_router / tools_api / main compile against these).
-#![allow(dead_code)]
 
 use crate::bridge::{DeliveryTransport, ModelCatalogEntry};
-use crate::managed::ManagedView;
 use crate::models::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateTaskInput {
+pub(crate) struct CreateTaskInput {
     #[serde(default)]
     pub title: Option<String>,
     pub content: String,
@@ -27,21 +25,21 @@ pub struct CreateTaskInput {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StateSnapshot {
+pub(crate) struct StateSnapshot {
     pub tasks: Vec<TaskRecord>,
     pub projects: Vec<ProjectSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ConsoleDispatchResult {
+pub(crate) struct ConsoleDispatchResult {
     pub manager_session_id: String,
     pub delivered: DeliveryTransport,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DispatchProjectInput {
+pub(crate) struct DispatchProjectInput {
     pub text: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -55,7 +53,7 @@ pub struct DispatchProjectInput {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProjectDispatchResult {
+pub(crate) struct ProjectDispatchResult {
     pub task_id: String,
     pub project: String,
     pub manager_session_id: String,
@@ -65,14 +63,14 @@ pub struct ProjectDispatchResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProjectSourcesResult {
+pub(crate) struct ProjectSourcesResult {
     pub project: String,
     pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AnswerResult {
+pub(crate) struct AnswerResult {
     pub task: TaskRecord,
     pub question: TaskQuestion,
     /// "live" | "resumed" | "none"
@@ -81,7 +79,7 @@ pub struct AnswerResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StartExecutionResult {
+pub(crate) struct StartExecutionResult {
     pub task_id: String,
     pub session_id: String,
     pub status: Status,
@@ -93,7 +91,7 @@ pub struct StartExecutionResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AssignResult {
+pub(crate) struct AssignResult {
     pub task_id: String,
     pub category: String,
     pub captain_session_id: String,
@@ -104,14 +102,14 @@ pub struct AssignResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NudgeResult {
+pub(crate) struct NudgeResult {
     pub task_id: String,
     pub last_nudge_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ReplyResult {
+pub(crate) struct ReplyResult {
     pub task_id: String,
     pub delivery: DeliveryTransport,
     pub at: i64,
@@ -119,7 +117,7 @@ pub struct ReplyResult {
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ReconcileReport {
+pub(crate) struct ReconcileReport {
     /// true when another reconcile was already running (single-flight).
     pub skipped: bool,
     pub examined: usize,
@@ -131,17 +129,14 @@ pub struct ReconcileReport {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SettingsResponse {
+pub(crate) struct SettingsResponse {
     pub settings: TaskSettings,
     pub models: Vec<ModelCatalogEntry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ManagedReplyResult {
+pub(crate) struct ManagedReplyResult {
     pub manager_session_id: String,
     pub transport: DeliveryTransport,
 }
-
-/// Re-exported so callers can reach the managed view type through one module.
-pub type ManagedViewModel = ManagedView;

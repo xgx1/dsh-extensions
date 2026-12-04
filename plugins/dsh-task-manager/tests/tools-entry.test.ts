@@ -90,11 +90,11 @@ suite('task-manager/tools 入口挂载', () => {
 
   it('m4 宿主服务可用时复用它，不为本会话再起一个核心进程', async () => {
     const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
-    const specs = [{ name: 'task_shared', description: 'd', parameters: {}, outputSchema: { type: 'object', additionalProperties: false, properties: {} }, role: 'management' }];
+    const specs = [{ name: 'task_shared', description: 'd', parameters: {}, outputSchema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string', required: true } } }, role: 'management' }];
     const host = {
       async call(method: string, params: Record<string, unknown>) {
         calls.push({ method, params });
-        return method === 'tool.specs' ? specs : { data: {}, text: 'ok' };
+        return method === 'tool.specs' ? specs : { data: { text: 'ok' }, text: 'ok' };
       },
     };
     const { ctx, registered, effects } = fakeCtx(host);

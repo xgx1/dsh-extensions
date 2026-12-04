@@ -5,16 +5,31 @@ Harness stopped is cold-resumed once after the next boot and handed one
 follow-up message, so the model continues the interrupted work instead of the
 log simply ending with an `interrupted` closer.
 
-Zero `deepseek-harness` source changes: it observes `session/event`, keeps the
-in-progress set in a Turso database under the Harness home, and drives the
-shipped `sessionController.resolveAgent` cold-resume seam after startup.
+Zero `deepseek-harness` source changes and zero runtime npm dependencies: all
+non-DSH business logic (config validation, turn-event policy, sweep selection,
+goal/writer-held classification, and SQLite `resume.db` persistence) runs in
+the bundled Rust core (`rust/`, crate `dsh-resume-sessions-core`) over a
+bounded line-delimited JSON stdio protocol. TypeScript (`src/index.ts` and
+`src/core.ts`) keeps only the thin DSH Cordis service boundary and sidecar
+process management.
+
+## Architecture
+
+- **Rust core (`rust/`)**:
+  - `src/config.rs`: strict plain-object config validation (`enabled`, `delayMs`, `prompt`, `dbPath`), rejecting unknown keys and out-of-range values.
+  - `src/policy.rs`: `interrupted_by_shutdown`, `goal_blocks_resume`, `is_writer_held_error`, `decide_session_event`, and `partition_resumes`.
+  - `src/store.rs`: bundled `rusqlite` SQLite store keeping 100% schema compatibility with `active(session_id TEXT PRIMARY KEY) STRICT` in `<DSH_HOME>/resume.db` (WAL mode, `busy_timeout = 5s`, `PRAGMA synchronous = NORMAL`, `0700` parent dir on Unix, `PRAGMA wal_checkpoint(TRUNCATE)` on EOF/`close`).
+  - `src/lib.rs` & `src/main.rs`: bounded 1 MiB NDJSON stdin reader, persistent stdio server (`dsh-resume-sessions-core <db path>`), and one-shot `--resolve-config` validator. Startup and fatal I/O errors write strictly to `stderr`.
+- **TypeScript DSH boundary (`src/`)**:
+  - `src/core.ts`: hardened stdio NDJSON client (`ResumeCoreClient`) with single `stdin.once('error')` per child, child-identity guards, request timeouts, `CARGO_TARGET_DIR`/`.exe` resolution, drain-before-close, and `SIGTERM` -> `SIGKILL` escalation.
+  - `src/index.ts`: Cordis `apply(ctx, config)` + DSH service hooks (`session/event`, `appReady`, `loader`, `sessionPersistence`, `sessionController`, `agents`, `goals`, `workspaceRegistry`, `dshHomePath`) with strict ordered teardown (`cancel` -> `abort` -> `await started` -> `disposeEvents` -> `core.close()`).
 
 ## What it does
 
-- `turn/start` → the session id enters `<DSH_HOME>/resume.db` (non-root sessions
+- `turn/start` -> the session id enters `<DSH_HOME>/resume.db` (non-root sessions
   with `header.origin !== undefined`, such as `subagent` and `side`, are never
   tracked).
-- `turn/end` → the row leaves, except for a host stop: `aborted` with reason
+- `turn/end` -> the row leaves, except for a host stop: `aborted` with reason
   `disposed` (that is what the loop appends when the process is torn down
   mid-turn). A completion, a failure, and a human cancel all drop the row.
 - Once the launcher reports successful startup (`appReady`, or Loader
@@ -45,11 +60,23 @@ boot:
   config:
     enabled: true   # false: keep tracking, resume nothing
     delayMs: 2000   # 0..60000, spacing between two resumed conversations
+    # prompt: '...' # optional custom follow-up prompt text
+    # dbPath: '...' # optional custom SQLite path (defaults to <DSH_HOME>/resume.db)
 ```
 
 Default is **on** (`enabled: true`). Turning it off is a product decision the
 deployment owns, not a bug: with `false` the plugin still tracks turn
 boundaries and simply never sweeps.
+
+## Build & Test
+
+```bash
+nub run build        # tsdown + cargo build --release
+nub run rust:test    # cargo test
+nub run rust:clippy  # cargo clippy --all-targets -- -D warnings
+nub run typecheck    # tsc --noEmit
+nub run test         # vitest run (against compiled Rust binary)
+```
 
 ## Known Limits and Deferred Work
 

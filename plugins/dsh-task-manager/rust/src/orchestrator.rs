@@ -1,7 +1,6 @@
 //! Task-manager orchestration engine, Part A: contract types, engine struct, keyed locks,
 //! CRUD / status / console / Q&A / report / settings / managed view.
 //! Part B lives in orch_exec.rs (start_execution, assign, nudge, reply, reconcile).
-#![allow(dead_code)]
 
 use crate::bridge::{
     CreateSessionRequest, DeliverMessageRequest, DeliveryTransport, EnsureWorkspaceSeatRequest,
@@ -10,7 +9,7 @@ use crate::bridge::{
 use crate::git;
 use crate::managed::{self, ManagedView};
 use crate::models::*;
-pub use crate::orch_types::*;
+pub(crate) use crate::orch_types::*;
 use crate::render;
 use crate::store::Store;
 use serde_json::Value;
@@ -20,12 +19,12 @@ use std::sync::{Arc, Weak};
 
 /// Per-key async mutex map; entries are Weak so idle keys never leak (fixes I6).
 #[derive(Default)]
-pub struct KeyedLocks {
+pub(crate) struct KeyedLocks {
     map: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl KeyedLocks {
-    pub async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let m = {
             let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
             map.retain(|_, w| w.strong_count() > 0);
@@ -76,11 +75,6 @@ impl TaskManagerEngine {
             worktree_lock: tokio::sync::Mutex::new(()),
             reconcile_lock: tokio::sync::Mutex::new(()),
         }
-    }
-
-    /// Process-local config (cwd + home) as the engine sees it.
-    pub fn config(&self) -> &EngineConfig {
-        &self.cfg
     }
 
     /// Canonical state directory (the store's db lives here).
@@ -267,13 +261,13 @@ impl TaskManagerEngine {
         })
     }
 
-    pub fn list(&self) -> Result<Vec<TaskRecord>> {
+    pub(crate) fn list(&self) -> Result<Vec<TaskRecord>> {
         let mut tasks = self.store.load_tasks()?;
         tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         Ok(tasks)
     }
 
-    pub async fn state_snapshot(&self) -> Result<StateSnapshot> {
+    pub(crate) async fn state_snapshot(&self) -> Result<StateSnapshot> {
         let mut tasks = self.store.load_tasks()?;
         let sessions = self.bridge.list_sessions().await.unwrap_or_default();
         for task in tasks.iter_mut() {
@@ -285,7 +279,7 @@ impl TaskManagerEngine {
         Ok(StateSnapshot { tasks, projects })
     }
 
-    pub async fn context_info(&self, session_id: Option<&str>) -> Result<ContextInfo> {
+    pub(crate) async fn context_info(&self, session_id: Option<&str>) -> Result<ContextInfo> {
         let session_cwd = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(sid) => self.bridge.get_session_cwd(sid.to_string()).await?,
             None => None,
@@ -354,7 +348,7 @@ impl TaskManagerEngine {
         }
     }
 
-    pub async fn create_task(&self, input: CreateTaskInput) -> Result<TaskRecord> {
+    pub(crate) async fn create_task(&self, input: CreateTaskInput) -> Result<TaskRecord> {
         let content = input.content.trim();
         if content.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "task content is required"));
@@ -459,7 +453,7 @@ impl TaskManagerEngine {
         }
     }
 
-    pub async fn delete_task(&self, task_id: &str) -> Result<String> {
+    pub(crate) async fn delete_task(&self, task_id: &str) -> Result<String> {
         let _guard = self.task_locks.lock(task_id).await;
         let id = task_id.to_string();
         self.store.mutate_tasks(|tasks| {
@@ -494,7 +488,7 @@ impl TaskManagerEngine {
         git::merge_task_branch(project.as_deref(), Path::new(&task.directory), branch).await
     }
 
-    pub async fn set_status(
+    pub(crate) async fn set_status(
         &self,
         task_id: &str,
         status: Status,
@@ -539,7 +533,7 @@ impl TaskManagerEngine {
         Ok(task)
     }
 
-    pub async fn set_test_doc(&self, caller_session_id: &str, task_id: &str, text: &str) -> Result<TaskRecord> {
+    pub(crate) async fn set_test_doc(&self, caller_session_id: &str, task_id: &str, text: &str) -> Result<TaskRecord> {
         let caller = caller_session_id.trim();
         if caller.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::NotCaptain, "test doc requires a sessionId"));
@@ -600,10 +594,10 @@ impl TaskManagerEngine {
         Ok(updated)
     }
 
-    pub fn console_state(&self) -> Result<ConsoleState> {
+    pub(crate) fn console_state(&self) -> Result<ConsoleState> {
         self.store.load_console()
     }
-    pub async fn assign_to_console(
+    pub(crate) async fn assign_to_console(
         &self,
         text: &str,
         cwd: Option<&str>,
@@ -641,7 +635,7 @@ impl TaskManagerEngine {
         })
     }
 
-    pub async fn dispatch_to_project(&self, input: DispatchProjectInput) -> Result<ProjectDispatchResult> {
+    pub(crate) async fn dispatch_to_project(&self, input: DispatchProjectInput) -> Result<ProjectDispatchResult> {
         let body = input.text.trim();
         if body.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "a task description is required"));
@@ -726,7 +720,7 @@ impl TaskManagerEngine {
         })
     }
 
-    pub fn set_project_sources(&self, project: &str, sources: Vec<String>) -> Result<ProjectSourcesResult> {
+    pub(crate) fn set_project_sources(&self, project: &str, sources: Vec<String>) -> Result<ProjectSourcesResult> {
         let key = project.trim();
         if key.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "a project is required"));
@@ -761,7 +755,7 @@ impl TaskManagerEngine {
             sources: wanted,
         })
     }
-    pub async fn add_question(&self, task_id: &str, text: &str, recommendation: Option<&str>) -> Result<TaskQuestion> {
+    pub(crate) async fn add_question(&self, task_id: &str, text: &str, recommendation: Option<&str>) -> Result<TaskQuestion> {
         let body = text.trim();
         if body.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "question text is required"));
@@ -792,7 +786,7 @@ impl TaskManagerEngine {
         Ok(question)
     }
 
-    pub fn add_next_step(&self, task_id: &str, text: &str, decided_by: DecidedBy) -> Result<TaskNextStep> {
+    pub(crate) fn add_next_step(&self, task_id: &str, text: &str, decided_by: DecidedBy) -> Result<TaskNextStep> {
         let body = text.trim();
         if body.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "next step text is required"));
@@ -811,7 +805,7 @@ impl TaskManagerEngine {
         Ok(step)
     }
 
-    pub async fn answer_question(
+    pub(crate) async fn answer_question(
         &self,
         task_id: &str,
         question_id: Option<&str>,
@@ -861,7 +855,7 @@ impl TaskManagerEngine {
         })
     }
 
-    pub async fn report(
+    pub(crate) async fn report(
         &self,
         caller_session_id: &str,
         task_id: &str,
@@ -927,7 +921,7 @@ impl TaskManagerEngine {
         Ok(task)
     }
 
-    pub async fn apply_report_human(
+    pub(crate) async fn apply_report_human(
         &self,
         task_id: &str,
         status: Status,
@@ -972,7 +966,7 @@ impl TaskManagerEngine {
         Ok(task)
     }
 
-    pub fn list_mine(&self, caller_session_id: &str) -> Result<Vec<TaskRecord>> {
+    pub(crate) fn list_mine(&self, caller_session_id: &str) -> Result<Vec<TaskRecord>> {
         let mut tasks: Vec<TaskRecord> = self
             .store
             .load_tasks()?
@@ -983,13 +977,13 @@ impl TaskManagerEngine {
         Ok(tasks)
     }
 
-    pub fn captains(&self) -> Result<Vec<CaptainSummary>> {
+    pub(crate) fn captains(&self) -> Result<Vec<CaptainSummary>> {
         let registry = self.store.load_captains()?;
         let tasks = self.store.load_tasks()?;
         Ok(crate::store::summarize_captains(&registry, &tasks))
     }
 
-    pub fn set_charter(&self, category: &str, charter: &str) -> Result<CaptainRecord> {
+    pub(crate) fn set_charter(&self, category: &str, charter: &str) -> Result<CaptainRecord> {
         let key = category.trim();
         if key.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "category must be a non-empty string"));
@@ -1015,21 +1009,17 @@ impl TaskManagerEngine {
         })
     }
 
-    pub fn get_settings(&self) -> Result<TaskSettings> {
-        self.store.load_settings()
-    }
-
-    pub fn save_settings(&self, raw: &Value) -> Result<TaskSettings> {
+    pub(crate) fn save_settings(&self, raw: &Value) -> Result<TaskSettings> {
         let settings = normalize_settings(raw);
         self.store.save_settings(&settings)
     }
 
-    pub async fn settings_with_catalog(&self) -> Result<SettingsResponse> {
+    pub(crate) async fn settings_with_catalog(&self) -> Result<SettingsResponse> {
         let settings = self.store.load_settings()?;
         let models = self.bridge.list_model_catalog().await.unwrap_or_default();
         Ok(SettingsResponse { settings, models })
     }
-    pub async fn managed_view(&self) -> Result<ManagedView> {
+    pub(crate) async fn managed_view(&self) -> Result<ManagedView> {
         let snapshot = self.bridge.read_managed_snapshot().await?;
         let mut view = managed::read_managed_view(snapshot.as_ref());
         let mut managers: Vec<String> = view.cards.iter().map(|c| c.manager_id.clone()).collect();
@@ -1045,7 +1035,7 @@ impl TaskManagerEngine {
         Ok(view)
     }
 
-    pub async fn managed_reply(&self, manager_session_id: &str, text: &str) -> Result<ManagedReplyResult> {
+    pub(crate) async fn managed_reply(&self, manager_session_id: &str, text: &str) -> Result<ManagedReplyResult> {
         let body = text.trim();
         if body.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "a reply is required"));
@@ -1060,7 +1050,7 @@ impl TaskManagerEngine {
         })
     }
 
-    pub async fn managed_report(
+    pub(crate) async fn managed_report(
         &self,
         manager_session_id: &str,
         worker_session_id: &str,

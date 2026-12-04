@@ -1,6 +1,5 @@
 //! Orchestration engine Part B: execution sessions, worktree reuse, captain assign /
 //! nudge / reply, and the reconcile sweeper.
-#![allow(dead_code)]
 
 use crate::bridge::{
     CreateSessionRequest, EnsureWorkspaceSeatRequest, SelectModelRequest, SubagentStartRequest,
@@ -218,7 +217,7 @@ impl TaskManagerEngine {
         Some(route)
     }
 
-    pub async fn start_execution(
+    pub(crate) async fn start_execution(
         &self,
         task_id: &str,
         agent_preset: Option<&str>,
@@ -441,7 +440,7 @@ impl TaskManagerEngine {
             reused_session: false,
         })
     }
-    pub async fn assign(
+    pub(crate) async fn assign(
         &self,
         task_id: &str,
         category: &str,
@@ -608,7 +607,7 @@ impl TaskManagerEngine {
         });
     }
 
-    pub async fn nudge(&self, task_id: &str, manager_session_id: Option<&str>) -> Result<NudgeResult> {
+    pub(crate) async fn nudge(&self, task_id: &str, manager_session_id: Option<&str>) -> Result<NudgeResult> {
         let task = self.load_task(task_id)?;
         let Some(captain) = task
             .captain_session_id
@@ -634,7 +633,7 @@ impl TaskManagerEngine {
         })
     }
 
-    pub async fn reply(
+    pub(crate) async fn reply(
         &self,
         task_id: &str,
         text: &str,
@@ -674,7 +673,7 @@ impl TaskManagerEngine {
     }
     /// Sweep `in-progress` cards whose session is gone: promote work that exists, retry once,
     /// then mark `problem`. Single-flight, never scans session directories (fixes C1/C2/C7/I2).
-    pub async fn reconcile(&self, idle_ms: Option<i64>, limit: Option<usize>) -> Result<ReconcileReport> {
+    pub(crate) async fn reconcile(&self, idle_ms: Option<i64>, limit: Option<usize>) -> Result<ReconcileReport> {
         let Ok(_single) = self.reconcile_lock.try_lock() else {
             return Ok(ReconcileReport {
                 skipped: true,

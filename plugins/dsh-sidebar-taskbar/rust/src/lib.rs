@@ -6,11 +6,16 @@ use std::io::{self, BufRead};
 use std::path::Path;
 use std::time::Duration;
 
+pub mod http;
+
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::Deserialize;
 
-/// Maximum accepted NDJSON request line length in bytes (1 MiB).
-pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+pub use http::{HttpRequest, HttpResponse, MAX_BODY_BYTES, handle_http};
+
+/// Maximum accepted NDJSON request line length in bytes (4 MiB — fits a 512 KiB
+/// HTTP body even under worst-case JSON string escaping).
+pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum number of session IDs accepted in either `shown` or `unread`.
 pub const MAX_IDS_PER_SET: usize = 500;
@@ -233,12 +238,14 @@ impl Store {
 }
 
 /// The request grammar: `{"cmd":"read"}`, `{"cmd":"write","shown":[…],"unread":[…]}`,
+/// `{"cmd":"http","method":…,"contentType":…,"body":…,"bodyTooLarge":…}`,
 /// `{"cmd":"close"}`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "lowercase")]
 enum Request {
     Read,
     Write { shown: Vec<String>, unread: Vec<String> },
+    Http(http::HttpRequest),
     Close,
 }
 
@@ -303,6 +310,19 @@ pub fn step(store: &mut Store, line: &str) -> Step {
                 Err(error) => failure(&error),
             }
         }
+        Request::Http(http_req) => match http::handle_http(store, &http_req) {
+            Ok(resp) => Step {
+                response: serde_json::json!({
+                    "ok": true,
+                    "status": resp.status,
+                    "headers": resp.headers,
+                    "body": resp.body,
+                })
+                .to_string(),
+                exit: false,
+            },
+            Err(error) => failure(&error),
+        },
         Request::Close => Step {
             response: serde_json::json!({ "ok": true }).to_string(),
             exit: true,

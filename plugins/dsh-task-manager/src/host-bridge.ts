@@ -28,12 +28,8 @@ interface SessionLike {
   header?: SessionHeaderLike;
 }
 
-interface SessionRecordLike {
-  header?: SessionHeaderLike;
-}
-
 interface SessionQueryLike {
-  listSessions?(signal?: AbortSignal): Promise<SessionRecordLike[]>;
+  listSessions?(signal?: AbortSignal): Promise<SessionLike[]>;
   readSession?(sessionId: string): Promise<{ events?: readonly unknown[] }>;
   getListMetadata?(session: unknown): { lastPromptAt?: number | null };
 }
@@ -87,6 +83,19 @@ export interface HostServices {
   subagents?(): SubagentsLike | undefined;
   workspaces?(): WorkspaceRegistryLike | undefined;
   storageDomain?(): StorageDomainLike | undefined;
+}
+
+/** Bind lazy Cordis lookups from any host or session Context. */
+export function hostServicesFromContext(ctx: { get(key: string): unknown }): HostServices {
+  return {
+    agents: () => ctx.get('agents') as never,
+    sessions: () => ctx.get('sessions') as never,
+    sessionQuery: () => ctx.get('sessionQuery') as never,
+    sessionController: () => ctx.get('sessionController') as never,
+    subagents: () => ctx.get('subagents') as never,
+    workspaces: () => (ctx.get('workspaceRegistry') ?? ctx.get('workspace')) as never,
+    storageDomain: () => ctx.get('storageDomain') as never,
+  };
 }
 
 /** Raised when a callback's DSH dependency is missing or refused the work. */
@@ -166,15 +175,10 @@ export function createHostBridge(services: HostServices): (method: string, param
       case 'probeSession': {
         // Liveness comes from the live agent registry; recency from the session log.
         const id = String(p['sessionId'] ?? '');
-        const agent = services.agents?.()?.get(id);
-        const live = agent !== undefined;
-        let lastActivityMs: number | undefined;
-        const sessions = services.sessions?.();
-        const sessionQuery = services.sessionQuery?.();
-        const session = sessions?.get(id);
-        const meta = session !== undefined ? sessionQuery?.getListMetadata?.(session).lastPromptAt : undefined;
-        if (typeof meta === 'number') lastActivityMs = meta;
-        return live ? { live, lastActivityMs: lastActivityMs ?? null } : { live: false, lastActivityMs: lastActivityMs ?? null };
+        const live = services.agents?.()?.get(id) !== undefined;
+        const session = services.sessions?.()?.get(id);
+        const meta = session !== undefined ? services.sessionQuery?.()?.getListMetadata?.(session).lastPromptAt : undefined;
+        return { live, lastActivityMs: typeof meta === 'number' ? meta : null };
       }
       case 'selectModel': {
         const controller = services.sessionController?.();

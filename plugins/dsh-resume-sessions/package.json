@@ -1,7 +1,7 @@
 {
   "name": "dsh-resume-sessions",
   "version": "0.1.0",
-  "description": "DSH host plugin: a session whose turn was still open when the Harness stopped is cold-resumed once after the next boot and handed one follow-up message, so the model continues the interrupted work — serial, with subagent/archive/goal/manual-cancel boundaries; a pure profile-bundle overlay, zero dsh source changes",
+  "description": "DSH host plugin: a session whose turn was still open when the Harness stopped is cold-resumed once after the next boot and handed one follow-up message, backed by a Rust core over SQLite (zero runtime npm deps); a pure profile-bundle overlay, zero dsh source changes",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
@@ -16,6 +16,9 @@
   "files": [
     "lib",
     "src",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "rust/src",
     "cordis.patch.yml",
     "README.md"
   ],
@@ -25,9 +28,7 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "dependencies": {
-    "@tursodatabase/database": "^0.8.4"
-  },
+  "dependencies": {},
   "devDependencies": {
     "@deepseek-ai/cordis": "link:../../../deepseek-harness-dev/vendor/cordis",
     "@deepseek-ai/dsh-session": "link:../../../deepseek-harness-dev/packages/core/session",
@@ -37,7 +38,10 @@
     "vitest": "^4.1.8"
   },
   "scripts": {
-    "build": "tsdown",
+    "build": "tsdown && cargo build --release --manifest-path rust/Cargo.toml",
+    "rust:build": "cargo build --release --manifest-path rust/Cargo.toml",
+    "rust:test": "cargo test --manifest-path rust/Cargo.toml",
+    "rust:clippy": "cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings",
     "typecheck": "tsc --noEmit --pretty false",
     "test": "vitest run"
   },

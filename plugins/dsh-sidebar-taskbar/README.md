@@ -25,9 +25,9 @@ systemctl --user restart dsh-web
 | `src/client/TaskBar.tsx` | `useSyncExternalStore` 订阅官方 sessions 快照与统一 UI 状态快照；三组分类渲染；点击 `uiWorkspace.openSession(id)` 跳转；ResizeObserver 检测侧边栏折叠（宽度 < 100px 隐藏）。每个行按钮与关闭按钮都带 `data-session-id`（同名会话也能按 id 区分），行 `title` 用完整标题 |
 | `src/client/tasks.ts` | 纯函数分类：`runningRoots` 沿 `parentId` 把「自己或任一后代在跑」的根会话算作运行中；等待回复优先于运行中，运行中优先于绿色结束态；结束组按 `updatedAt` 最新在前，运行/等待组最旧在前；`origin === 'subagent'` 的会话三组全排除 |
 | `src/client/dismissals.ts` | 「运行结束」组的确认态：官方 `completionUnread` 上升**或**会话的 `running` 由真变假（本浏览器见过它运行）时入列、点 ✕ 出列，另在会话重新运行或离开列表时出列；子树还在跑时（`runningRoots`）暂不入列。持久化走宿主路由（`GET` / `PUT` 同一路径） |
-| `src/index.ts` | 宿主侧：提供 `/plugins/dsh-sidebar-taskbar/done` 路由（`GET` 读、`PUT` 写，写前校验 body），背后是 `store.ts` |
-| `src/store.ts` | 侧车客户端：spawn `rust/target/release/dsh-sidebar-taskbar-core`，按行发 JSON、按行收答复（并发请求按发送顺序配对），进程死了下次请求自动重启 |
-| `rust/` | 侧车本体（Rust crate `dsh-sidebar-taskbar-core`）：NDJSON over stdio + rusqlite(bundled) 管 `<DSH_HOME>/taskbar.db` 的 `done` 表，一行一个会话（`shown` / `unread` 两个标志），每次写入单事务整表替换 |
+| `src/index.ts` | 宿主侧薄胶水：仅注册 `/plugins/dsh-sidebar-taskbar/done` 路由、按 512 KiB 上限读原始 body 并透传给 `store.handleHttp()`，以及管理 Cordis 释放周期与 500 脱敏日志 |
+| `src/store.ts` | 侧车客户端：spawn `rust/target/release/dsh-sidebar-taskbar-core`，暴露 `handleHttp` / `read` / `write` / `close`，按行发 JSON、按行收答复（并发请求按发送顺序配对），进程死了下次请求自动重启 |
+| `rust/` | 侧车本体（Rust crate `dsh-sidebar-taskbar-core`）：NDJSON over stdio + `http.rs`（HTTP 方法分发、Content-Type / 体积 / JSON / 会话 ID 校验与 trim+去重）+ rusqlite(bundled) 管 `<DSH_HOME>/taskbar.db` 的 `done` 表，每次写入单事务整表替换 |
 
 ### 状态语义
 
@@ -67,7 +67,7 @@ systemctl --user restart dsh-web
 - 页面加载时先 `GET` 拿到上一次的集合；拿到之前不折叠、也不回写——否则空集合会把库里已有的状态覆盖成空。
 - 之后集合每次变化都 `PUT` 整份状态；侧车在一个 `BEGIN IMMEDIATE` 事务里整表替换，库里不会留下条目不认识的会话行。
 - 宿主路由没起来（例如插件更新后没重启 dsh-web）时，任务栏仍按官方快照分类显示，只是记不住已关掉的行。
-- 协议（stdin 一行一个请求，stdout 一行一个答复）：`{"cmd":"read"}` → `{"ok":true,"shown":[…],"unread":[…]}`；`{"cmd":"write","shown":[…],"unread":[…]}` → `{"ok":true}`；`{"cmd":"close"}` → `{"ok":true}` 后退出 0；坏行/未知命令 → `{"ok":false,"error":…}` 且进程不退出。
+- 协议（stdin 一行一个请求，stdout 一行一个答复）：`{"cmd":"http","method":…,"contentType":…,"body":…,"bodyTooLarge":…}` → `{"ok":true,"status":…,"headers":[[k,v],…],"body":…}`（负责 GET/PUT 分发、405/413/415/400 校验与 trim+去重）；`{"cmd":"read"}` → `{"ok":true,"shown":[…],"unread":[…]}`；`{"cmd":"write","shown":[…],"unread":[…]}` → `{"ok":true}`；`{"cmd":"close"}` → `{"ok":true}` 后退出 0；坏行/未知命令 → `{"ok":false,"error":…}` 且进程不退出。
 - 副作用：数据库目录与文件由侧车自己建（目录 `0700`），WAL 会留下 `taskbar.db-wal` / `taskbar.db-shm` 旁文件，属正常。
 
 ```sh

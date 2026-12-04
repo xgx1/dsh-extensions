@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { apply as hostApply } from '../lib/index.js';
+import * as generatedTokens from '../lib/tokens.generated.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(HERE, "..");
@@ -164,7 +166,17 @@ test("host entry and client module metadata are intact", () => {
   assert.equal(spec.id, "dsh-dracula-theme");
   assert.deepEqual(exported.inject, ["theme"]);
   assert.equal(typeof exported.apply, "function");
-  assert.ok(Object.keys(TOKENS).length > 120);
+  assert.equal(Object.keys(TOKENS).length, 167);
+  // DSH client-modules concatenates lib/client.js into classic <script> combo bundles (no ESM import/export).
+  const clientSource = readFileSync(join(PKG_ROOT, "lib/client.js"), "utf8");
+  assert.doesNotThrow(
+    () => new vm.Script(clientSource, { filename: "lib/client.js" }),
+    "lib/client.js must parse as a classic <script> with zero top-level ESM syntax",
+  );
+  assert.deepEqual(PALETTE, generatedTokens.PALETTE);
+  assert.deepEqual(TOKENS, generatedTokens.TOKENS);
+  assert.deepEqual(OVERRIDES, generatedTokens.OVERRIDES);
+  assert.equal(SURFACE_STYLE, generatedTokens.SURFACE_STYLE);
 });
 
 test("overrideTokens path registers mode-paired overrides, injects dark surface style, supports HMR and clean dispose", () => {

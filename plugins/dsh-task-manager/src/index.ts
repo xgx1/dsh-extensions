@@ -16,9 +16,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import { leaseCore, type CoreClient } from './core.ts'
-import { createHostBridge, type HostServices } from './host-bridge.ts'
-import { createTaskManagerProxy } from './service.ts'
-import { TASK_MANAGER_SERVICE, type TaskManagerService } from './service.ts'
+import { createHostBridge, hostServicesFromContext } from './host-bridge.ts'
+import { createTaskManagerProxy, TASK_MANAGER_SERVICE } from './service.ts'
 
 export const name = 'dsh-task-manager'
 
@@ -56,6 +55,11 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks, total).toString('utf8');
 }
 
+function writeJson(res: ServerResponse, status: number, payload: Record<string, unknown>): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(payload));
+}
+
 /** Register one forwarder: TS collects the request bytes, the core answers them. */
 function forwarder(core: CoreClient) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -65,12 +69,10 @@ function forwarder(core: CoreClient) {
       body = await readBody(req);
     } catch (error) {
       if (error instanceof BodyTooLargeError) {
-        res.writeHead(413, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-        res.end(JSON.stringify({ error: 'request body is too large', code: 'PAYLOAD_TOO_LARGE' }));
+        writeJson(res, 413, { error: 'request body is too large', code: 'PAYLOAD_TOO_LARGE' });
         return;
       }
-      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(JSON.stringify({ error: 'failed to read request body', code: 'INVALID_INPUT' }));
+      writeJson(res, 400, { error: 'failed to read request body', code: 'INVALID_INPUT' });
       return;
     }
     const accept = typeof req.headers['accept'] === 'string' ? req.headers['accept'] : undefined;
@@ -94,8 +96,7 @@ function forwarder(core: CoreClient) {
       const status = typeof shaped.status === 'number' ? shaped.status : 500;
       const code = typeof shaped.code === 'string' ? shaped.code : 'INTERNAL';
       const message = error instanceof Error ? error.message : String(error);
-      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(JSON.stringify({ error: message, code }));
+      writeJson(res, status, { error: message, code });
     }
   };
 }
@@ -107,16 +108,7 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
   // Lease the process-wide core: every preset row tools entry joins this child.
   const lease = leaseCore({ stateDir: config?.stateDir });
   const core = lease.client;
-  const services: HostServices = {
-    agents: () => ctx.get('agents') as never,
-    sessions: () => ctx.get('sessions') as never,
-    sessionQuery: () => ctx.get('sessionQuery') as never,
-    sessionController: () => ctx.get('sessionController') as never,
-    subagents: () => ctx.get('subagents') as never,
-    workspaces: () => (ctx.get('workspaceRegistry') ?? ctx.get('workspace')) as never,
-    storageDomain: () => ctx.get('storageDomain') as never,
-  };
-  lease.hostRequest(createHostBridge(services), 'host');
+  lease.hostRequest(createHostBridge(hostServicesFromContext(ctx as never)), 'host');
 
   // The service is a pure forwarder: the GUI keeps one stable `taskManager` face.
   ctx.provide(TASK_MANAGER_SERVICE, createTaskManagerProxy(core));

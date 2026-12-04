@@ -12,13 +12,11 @@
 //!   tool.call    -> { data, text }    (params: name, args, callerSessionId?)
 //!   http.handle  -> HttpResponse      (params: HttpRequest)
 
-use dsh_task_manager_core::bridge::{BoxFuture, HostBridge};
-use dsh_task_manager_core::http_router::{handle_http, HttpRequest};
-use dsh_task_manager_core::models::{ErrorCode, OrchestratorError, Result};
-use dsh_task_manager_core::orchestrator::{EngineConfig, TaskManagerEngine};
-use dsh_task_manager_core::rpc::{serve_stdio, RequestHandler};
-use dsh_task_manager_core::store::Store;
-use dsh_task_manager_core::tools_api::{call_tool, tool_specs};
+use dsh_task_manager_core::{
+    call_tool, handle_http, route_paths, serve_stdio, tool_specs, BoxFuture, EngineConfig,
+    ErrorCode, HostBridge, HttpRequest, OrchestratorError, RequestHandler, Result, Store,
+    TaskManagerEngine,
+};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -83,7 +81,7 @@ async fn dispatch(engine: &TaskManagerEngine, method: &str, params: Value) -> Re
             let out = call_tool(engine, name, args, caller).await?;
             serde_json::to_value(out).map_err(internal)
         }
-        "http.routes" => serde_json::to_value(dsh_task_manager_core::http_router::route_paths()).map_err(internal),
+        "http.routes" => serde_json::to_value(route_paths()).map_err(internal),
         "http.handle" => {
             let req: HttpRequest = serde_json::from_value(params).map_err(|e| {
                 OrchestratorError::new(ErrorCode::InvalidInput, format!("bad HttpRequest: {e}"))

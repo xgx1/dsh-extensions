@@ -57,7 +57,7 @@ Rust 核心暴露的 RPC 方法共五个：`engine.ping`、`tool.specs`、`tool.
 | `tools_api.rs` | 14 个 `task_*` 工具的 schema/校验/执行/文案 |
 | `http_router.rs` | 18 条 `/plugins/dsh-task-manager/*` 路由，状态码与响应体在 Rust 定型 |
 
-## 工具（14 个，名字与 `CAPTAIN_TOOL_FILTER` 逐字绑定）
+## 工具（14 个，角色由 Rust 核心 `MANAGEMENT_TOOL_NAMES` / `tool.specs` 单一定义）
 
 管理面（11，队长的 per-child `toolFilter` 按名 deny）：`task_console_state`、`task_dispatch_project`、`task_project_sources`、`task_question`、`task_next_step`、`task_start_execution`、`task_assign`、`task_create`、`task_set_status`、`task_list`、`task_nudge`。
 

@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { CoreClient, resolveCoreBin } from '../src/core.ts'
-import { CAPTAIN_TOOL_FILTER, MANAGEMENT_TOOL_NAMES, registerTaskTools } from '../src/tools.ts'
+import { registerTaskTools } from '../src/tools.ts'
 
 interface Captured {
   name: string;
@@ -30,7 +30,10 @@ function fakeCore(specs: Array<Record<string, unknown>>): {
     async call(method, params) {
       calls.push({ method, params });
       if (method === 'tool.specs') return specs;
-      if (method === 'tool.call') return { data: { echoed: params['name'] }, text: `ran ${String(params['name'])}` };
+      if (method === 'tool.call') {
+        const text = `ran ${String(params['name'])}`;
+        return { data: { echoed: params['name'], text }, text };
+      }
       throw new Error(`unexpected method ${method}`);
     },
   };
@@ -44,7 +47,14 @@ function spec(name: string, role: 'management' | 'exec' = 'management', paramete
     parameters,
     // The harness value-schema DSL takes requiredness PER PROPERTY; a root
     // `required: [...]` array is rejected outright by defineTool.
-    outputSchema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true } } },
+    outputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        ok: { type: 'boolean', required: true },
+        text: { type: 'string', required: true },
+      },
+    },
     role,
   };
 }
@@ -84,7 +94,7 @@ describe('task 工具注册（唯一注册点，ADR-0004）', () => {
     expect(blocks).toEqual([{ type: 'text', text: '  共 2 个任务  ' }]);
   });
 
-  it('t3 execute 转发 callerSessionId（身份校验线的输入）并合入 text 字段，缺省时不伪造', async () => {
+  it('t3 execute 转发 callerSessionId（身份校验线的输入）并透传核心规范 data（含 text），缺省时不伪造', async () => {
     const core = fakeCore([spec('task_report', 'exec')]);
     const registered: Captured[] = [];
     await registerTaskTools({ register: (d) => { registered.push(d as Captured); return () => undefined; } }, core as never, (factory) => { factory(); });
@@ -121,23 +131,33 @@ describe('task 工具注册（唯一注册点，ADR-0004）', () => {
   });
 });
 
-describe('队长工具面（ADR-0003 的 deny 清单）', () => {
-  it('d1 管理面 11 个名字齐全且互不重复', () => {
-    expect(MANAGEMENT_TOOL_NAMES).toHaveLength(11);
-    expect(new Set(MANAGEMENT_TOOL_NAMES).size).toBe(11);
-    for (const name of MANAGEMENT_TOOL_NAMES) expect(name.startsWith('task_')).toBe(true);
-  });
+const realBin = resolveCoreBin();
+const e2eSuite = realBin === undefined ? describe.skip : describe;
 
-  it('d2 队长 filter 逐字 deny 全部管理工具，且不含执行面工具', () => {
-    expect(CAPTAIN_TOOL_FILTER.deny).toEqual([...MANAGEMENT_TOOL_NAMES]);
-    for (const exec of ['task_claim', 'task_report', 'task_test_doc']) {
-      expect(CAPTAIN_TOOL_FILTER.deny).not.toContain(exec);
+e2eSuite('队长工具面（ADR-0003：由 Rust tool.specs 的 role 单一定义）', () => {
+  it('d1 核心播出的 14 个工具按 role 严格切分为 11 个 management 与 3 个 exec，且每个 outputSchema 自带必填 text', async () => {
+    const tmp = await mkdtemp(join('/tmp', 'task-manager-roles-'));
+    e2eScratch.push(tmp);
+    const client = new CoreClient({ bin: realBin, stateDir: join(tmp, 'state') });
+    try {
+      const specs = await client.call<Array<{ name: string; role: string; outputSchema: { properties?: Record<string, { type?: string; required?: boolean }> } }>>('tool.specs', {});
+      expect(specs).toHaveLength(14);
+      const mgmt = specs.filter((s) => s.role === 'management').map((s) => s.name);
+      const exec = specs.filter((s) => s.role === 'exec').map((s) => s.name);
+      expect(mgmt).toHaveLength(11);
+      expect(new Set(mgmt).size).toBe(11);
+      for (const name of mgmt) expect(name.startsWith('task_')).toBe(true);
+      expect(exec).toEqual(['task_claim', 'task_report', 'task_test_doc']);
+      for (const name of exec) expect(mgmt).not.toContain(name);
+      for (const item of specs) {
+        expect(item.outputSchema.properties?.['text']?.type).toBe('string');
+        expect(item.outputSchema.properties?.['text']?.required).toBe(true);
+      }
+    } finally {
+      await client.dispose();
     }
   });
 });
-
-const realBin = resolveCoreBin();
-const e2eSuite = realBin === undefined ? describe.skip : describe;
 const e2eScratch: string[] = [];
 
 afterAll(async () => {

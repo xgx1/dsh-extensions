@@ -1,0 +1,23 @@
+[package]
+name = "dsh-dracula-theme-core"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Official Dracula dark-mode design system, WCAG 2.1 contrast engine, DSH CSS coverage auditor, and deterministic JS emitter for dsh-dracula-theme."
+
+[lib]
+name = "dsh_dracula_theme_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dsh-dracula-theme-core"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+strip = true

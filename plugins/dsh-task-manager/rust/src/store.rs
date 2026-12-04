@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRI
 
 pub struct Store {
     state_dir: PathBuf,
+    #[cfg(test)]
     db_path: PathBuf,
     conn: Mutex<Connection>,
 }
@@ -60,6 +61,7 @@ impl Store {
         import_legacy(&mut conn, &canonical_dir)?;
         Ok(Self {
             state_dir: canonical_dir,
+            #[cfg(test)]
             db_path,
             conn: Mutex::new(conn),
         })
@@ -69,58 +71,59 @@ impl Store {
         &self.state_dir
     }
 
-    pub fn db_path(&self) -> &Path {
+    #[cfg(test)]
+    pub(crate) fn db_path(&self) -> &Path {
         &self.db_path
     }
 
-    pub fn checkpoint(&self) {
+    fn checkpoint(&self) {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
     }
 
-    pub fn load_tasks(&self) -> Result<Vec<TaskRecord>> {
+    pub(crate) fn load_tasks(&self) -> Result<Vec<TaskRecord>> {
         let raw = self.read_doc("tasks")?;
         parse_tasks_doc(raw.as_deref())
     }
 
-    pub fn mutate_tasks<R, F>(&self, f: F) -> Result<R>
+    pub(crate) fn mutate_tasks<R, F>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Vec<TaskRecord>) -> Result<R>,
     {
         self.mutate_doc("tasks", parse_tasks_doc, f)
     }
 
-    pub fn load_captains(&self) -> Result<CaptainRegistryData> {
+    pub(crate) fn load_captains(&self) -> Result<CaptainRegistryData> {
         let raw = self.read_doc("captains")?;
         parse_captains_doc(raw.as_deref())
     }
 
-    pub fn mutate_captains<R, F>(&self, f: F) -> Result<R>
+    pub(crate) fn mutate_captains<R, F>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut CaptainRegistryData) -> Result<R>,
     {
         self.mutate_doc("captains", parse_captains_doc, f)
     }
 
-    pub fn load_console(&self) -> Result<ConsoleState> {
+    pub(crate) fn load_console(&self) -> Result<ConsoleState> {
         let raw = self.read_doc("console")?;
         parse_console_doc(raw.as_deref())
     }
 
-    pub fn mutate_console<R, F>(&self, f: F) -> Result<R>
+    pub(crate) fn mutate_console<R, F>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut ConsoleState) -> Result<R>,
     {
         self.mutate_doc("console", parse_console_doc, f)
     }
 
-    pub fn load_settings(&self) -> Result<TaskSettings> {
+    pub(crate) fn load_settings(&self) -> Result<TaskSettings> {
         let raw = self.read_doc("settings")?;
         parse_settings_doc(raw.as_deref())
     }
 
-    pub fn save_settings(&self, settings: &TaskSettings) -> Result<TaskSettings> {
+    pub(crate) fn save_settings(&self, settings: &TaskSettings) -> Result<TaskSettings> {
         let normalized = canonicalize_settings(settings)?;
         with_blocking(|| {
             let mut conn = self.lock_conn()?;
@@ -133,7 +136,8 @@ impl Store {
         })
     }
 
-    pub fn mutate_settings<R, F>(&self, f: F) -> Result<R>
+    #[cfg(test)]
+    pub(crate) fn mutate_settings<R, F>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut TaskSettings) -> Result<R>,
     {
@@ -192,7 +196,7 @@ impl Drop for Store {
     }
 }
 
-pub fn summarize_captains(
+pub(crate) fn summarize_captains(
     captains: &CaptainRegistryData,
     tasks: &[TaskRecord],
 ) -> Vec<CaptainSummary> {

@@ -1,10 +1,12 @@
 /**
  * dsh-task-manager — model-facing task tools, driven by the Rust core.
  *
- * The 14 definitions (name/description/parameters/output schema) come from the
- * core at mount time, so the model sees exactly what the Rust dispatcher
- * validates. Executing a tool is one `tool.call` round trip; the core decides
- * identity checks, final-review clamping and delivery.
+ * The 14 definitions (name/description/parameters/output schema/role) come from
+ * the Rust core at mount time (including the required top-level `text` output
+ * field), so the model sees exactly what the Rust dispatcher validates and
+ * returns. Executing a tool is one `tool.call` round trip; the core owns
+ * ADR-0003 management/exec partitioning, identity checks, final-review clamping
+ * and delivery.
  *
  * ADR-0004: this module is the ONLY place that registers task tools, and it is
  * mounted by the `dsh-task-manager/tools` preset row — never by the host bundle.
@@ -31,31 +33,11 @@ interface ToolSpec {
   role: 'management' | 'exec';
 }
 
-/** One executed call: validated canonical data + the model-facing text. */
+/** One executed call: canonical schema-valid data (including `text`) + rendered text. */
 interface ToolOutput {
   data: Record<string, unknown>;
   text: string;
 }
-
-/** Management tools a captain/execution session must never hold (ADR-0003). */
-export const MANAGEMENT_TOOL_NAMES = [
-  'task_assign',
-  'task_create',
-  'task_set_status',
-  'task_list',
-  'task_nudge',
-  'task_console_state',
-  'task_dispatch_project',
-  'task_project_sources',
-  'task_question',
-  'task_next_step',
-  'task_start_execution',
-] as const;
-
-/** The per-child toolFilter expressing the captain face (denies every management tool). */
-export const CAPTAIN_TOOL_FILTER = Object.freeze({
-  deny: Object.freeze([...MANAGEMENT_TOOL_NAMES]),
-});
 
 /**
  * Register the 14 task tools into the caller-scoped tools registry.
@@ -64,19 +46,6 @@ export const CAPTAIN_TOOL_FILTER = Object.freeze({
  * @param effect - cordis effect scope for the disposers.
  * @returns when every definition is registered.
  */
-/** Ensure top-level output.schema declares the required model-facing `text` string. */
-function withTextOutputSchema(schema: Record<string, unknown>): Record<string, unknown> {
-  const props = (schema['properties'] ?? {}) as Record<string, unknown>;
-  if (Object.hasOwn(props, 'text')) return schema;
-  return {
-    ...schema,
-    properties: {
-      ...props,
-      text: { type: 'string', required: true },
-    },
-  };
-}
-
 export async function registerTaskTools(
   registrar: ToolsRegistrar,
   core: CoreCaller,
@@ -89,7 +58,7 @@ export async function registerTaskTools(
       description: spec.description,
       parameters: spec.parameters as never,
       output: {
-        schema: withTextOutputSchema(spec.outputSchema) as never,
+        schema: spec.outputSchema as never,
         render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: (value as { text: string }).text }],
       },
       execute: async (args: unknown, exec: unknown): Promise<Record<string, unknown>> => {
@@ -99,7 +68,7 @@ export async function registerTaskTools(
           args: args ?? {},
           ...(caller === undefined ? {} : { callerSessionId: caller }),
         });
-        return { ...out.data, text: out.text };
+        return out.data;
       },
     } as never);
     effect(() => registrar.register(definition), `task-manager: ${spec.name} tool`);

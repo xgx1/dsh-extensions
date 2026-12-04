@@ -1,7 +1,7 @@
 {
   "name": "dsh-dracula-theme",
   "version": "0.2.0",
-  "description": "Official WCAG-verified Dracula dark-mode design system for the DSH web GUI via ctx.theme.overrideTokens (with legacy register fallback) — pure profile-bundle overlay, zero dsh source changes",
+  "description": "Official WCAG-verified Dracula dark-mode design system for the DSH web GUI via ctx.theme.overrideTokens (with legacy register fallback) — Rust core (palette, WCAG 2.1, DSH CSS coverage, deterministic JS emitter) + thin browser runtime boundary, zero dsh source changes",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -26,11 +26,19 @@
   },
   "files": [
     "lib",
+    "src",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "rust/src",
     "cordis.patch.yml",
     "README.md"
   ],
   "license": "Apache-2.0",
   "scripts": {
-    "test": "node --test tests/"
+    "build": "cargo run --manifest-path rust/Cargo.toml --release -- emit lib/tokens.generated.js --client-src src/client.js --client-out lib/client.js",
+    "rust:build": "cargo build --manifest-path rust/Cargo.toml --release",
+    "rust:test": "cargo test --manifest-path rust/Cargo.toml",
+    "rust:clippy": "cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings",
+    "test": "cargo test --manifest-path rust/Cargo.toml && node --test tests/"
   }
 }

@@ -71,13 +71,9 @@ async function harness(
   await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
   if (shipped) {
-    await ctx.plugin(Object.assign((inner: Context) => {
-      shippedRetry.apply(inner, {}, { random: () => 0.5 })
-    }, { inject: shippedRetry.inject }))
+    await ctx.plugin(Object.assign((inner: Context) => shippedRetry.apply(inner, {}, { random: () => 0.5 }), { inject: shippedRetry.inject }))
   }
-  await ctx.plugin(Object.assign((inner: Context) => {
-    apply(inner, config, internals)
-  }, { inject }))
+  await ctx.plugin(Object.assign((inner: Context) => apply(inner, config, internals), { inject }))
   await ctx.plugin(AgentLoop, { agents: [] })
   ctx.llm.registerAdapter(['mock'], adapter)
   return ctx
@@ -277,5 +273,20 @@ describe('llm-retry-schedule on the real agent loop', () => {
     expect(new Set(events.map(event => event.data.policyKey)).size).toBe(1)
     expect(agent.session.snapshotEvents().filter(event => event.type === 'llm/retry')).toHaveLength(2)
     expect(adapter.requests).toHaveLength(3)
+  })
+
+  it('fails loud when mounting with an invalid config on Cordis', async () => {
+    const ctx = new Context()
+    context = ctx
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
+    await ctx.plugin(AgentRegistry)
+    await expect(
+      ctx.plugin(Object.assign((inner: Context) => apply(inner, { maxRetries: -1 }), { inject })),
+    ).rejects.toThrow(/maxRetries/)
   })
 })

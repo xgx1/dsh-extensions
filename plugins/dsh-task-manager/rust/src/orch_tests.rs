@@ -1,6 +1,5 @@
 //! Orchestrator engine tests: MockHostBridge + temp state dirs + throwaway git repos.
 //! Each test asserts the post-fix behaviour of reconcile / dispatch / status / delivery paths.
-#![allow(dead_code)]
 
 use crate::bridge::*;
 use crate::git;
@@ -20,33 +19,27 @@ fn path_str(p: &Path) -> String {
 
 /// Configurable fake host: every DSH boundary call is recorded and can be failed.
 #[derive(Debug)]
-pub struct MockState {
-    pub live: bool,
-    pub last_activity_ms: Option<i64>,
-    pub session_cwd: Option<String>,
-    pub sessions: Vec<RawSessionRow>,
-    pub workspaces: Vec<RawWorkspaceRow>,
-    pub deliver_ok: bool,
-    pub deliver_transport: DeliveryTransport,
-    pub followup_ok: bool,
-    pub create_session_ok: bool,
-    pub next_session_seq: usize,
-    pub model_catalog: Vec<ModelCatalogEntry>,
+struct MockState {
+    live: bool,
+    last_activity_ms: Option<i64>,
+    session_cwd: Option<String>,
+    deliver_ok: bool,
+    deliver_transport: DeliveryTransport,
+    followup_ok: bool,
+    next_session_seq: usize,
     /// When set, probe_session waits on this permit before answering (concurrency tests).
-    pub probe_gate: Option<Arc<tokio::sync::Semaphore>>,
-    pub probe_err: bool,
-    pub subagent_start_override_id: Option<String>,
-    pub subagent_start_err_code: Option<ErrorCode>,
-    pub managed_snapshot: Option<Value>,
-    pub session_events: Vec<Value>,
-    pub read_session_events_calls: Vec<String>,
-    pub deliver_calls: Vec<DeliverMessageRequest>,
-    pub create_session_calls: Vec<CreateSessionRequest>,
-    pub followup_calls: Vec<SubagentFollowupRequest>,
-    pub probe_calls: Vec<String>,
-    pub subagent_starts: Vec<SubagentStartRequest>,
-    pub seat_requests: Vec<EnsureWorkspaceSeatRequest>,
-    pub select_model_calls: Vec<SelectModelRequest>,
+    probe_gate: Option<Arc<tokio::sync::Semaphore>>,
+    probe_err: bool,
+    subagent_start_override_id: Option<String>,
+    subagent_start_err_code: Option<ErrorCode>,
+    managed_snapshot: Option<Value>,
+    session_events: Vec<Value>,
+    read_session_events_calls: Vec<String>,
+    deliver_calls: Vec<DeliverMessageRequest>,
+    create_session_calls: Vec<CreateSessionRequest>,
+    followup_calls: Vec<SubagentFollowupRequest>,
+    probe_calls: Vec<String>,
+    subagent_starts: Vec<SubagentStartRequest>,
 }
 
 impl Default for MockState {
@@ -55,14 +48,10 @@ impl Default for MockState {
             live: false,
             last_activity_ms: None,
             session_cwd: None,
-            sessions: Vec::new(),
-            workspaces: Vec::new(),
             deliver_ok: true,
             deliver_transport: DeliveryTransport::Live,
             followup_ok: true,
-            create_session_ok: true,
             next_session_seq: 1,
-            model_catalog: Vec::new(),
             probe_gate: None,
             probe_err: false,
             subagent_start_override_id: None,
@@ -75,18 +64,16 @@ impl Default for MockState {
             followup_calls: Vec::new(),
             probe_calls: Vec::new(),
             subagent_starts: Vec::new(),
-            seat_requests: Vec::new(),
-            select_model_calls: Vec::new(),
         }
     }
 }
 
-pub struct MockBridge {
+struct MockBridge {
     st: Mutex<MockState>,
 }
 
 impl MockBridge {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self { st: Mutex::new(MockState::default()) }
     }
 
@@ -94,31 +81,25 @@ impl MockBridge {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn config<R>(&self, f: impl FnOnce(&mut MockState) -> R) -> R {
+    fn config<R>(&self, f: impl FnOnce(&mut MockState) -> R) -> R {
         let mut guard = self.st();
         f(&mut guard)
     }
 
-    pub fn delivers(&self) -> Vec<DeliverMessageRequest> {
+    fn delivers(&self) -> Vec<DeliverMessageRequest> {
         self.st().deliver_calls.clone()
     }
 
-    pub fn creates(&self) -> Vec<CreateSessionRequest> {
+    fn creates(&self) -> Vec<CreateSessionRequest> {
         self.st().create_session_calls.clone()
     }
 
-    pub fn followups(&self) -> Vec<SubagentFollowupRequest> {
+    fn followups(&self) -> Vec<SubagentFollowupRequest> {
         self.st().followup_calls.clone()
     }
 
-    pub fn probes(&self) -> Vec<String> {
+    fn probes(&self) -> Vec<String> {
         self.st().probe_calls.clone()
-    }
-}
-
-impl Default for MockBridge {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -133,12 +114,6 @@ impl HostBridge for MockBridge {
     ) -> BoxFuture<'_, Result<CreateSessionResponse>> {
         Box::pin(async move {
             let mut st = self.st();
-            if !st.create_session_ok {
-                return Err(OrchestratorError::new(
-                    ErrorCode::CreationFailed,
-                    "mock create_session failed",
-                ));
-            }
             st.create_session_calls.push(req.clone());
             let session_id = match req.session_id.clone() {
                 Some(prev) => prev,
@@ -188,30 +163,24 @@ impl HostBridge for MockBridge {
         })
     }
 
-    fn select_model(&self, req: SelectModelRequest) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            self.st().select_model_calls.push(req);
-            Ok(())
-        })
+    fn select_model(&self, _req: SelectModelRequest) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn list_model_catalog(&self) -> BoxFuture<'_, Result<Vec<ModelCatalogEntry>>> {
-        Box::pin(async move { Ok(self.st().model_catalog.clone()) })
+        Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn ensure_workspace_seat(&self, req: EnsureWorkspaceSeatRequest) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            self.st().seat_requests.push(req);
-            Ok(())
-        })
+    fn ensure_workspace_seat(&self, _req: EnsureWorkspaceSeatRequest) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn list_workspaces(&self) -> BoxFuture<'_, Result<Vec<RawWorkspaceRow>>> {
-        Box::pin(async move { Ok(self.st().workspaces.clone()) })
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn list_sessions(&self) -> BoxFuture<'_, Result<Vec<RawSessionRow>>> {
-        Box::pin(async move { Ok(self.st().sessions.clone()) })
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn get_session_cwd(&self, _session_id: String) -> BoxFuture<'_, Result<Option<String>>> {
@@ -1483,7 +1452,13 @@ async fn tools_api_specs_and_route_contract() {
         );
         assert!(!spec.description.trim().is_empty(), "{} needs a description", spec.name);
     }
-    // Roles partition the 14 names into 11 management + 3 exec.
+    // Roles partition the 14 names into 11 management (matching MANAGEMENT_TOOL_NAMES) + 3 exec.
+    let mgmt: std::collections::BTreeSet<&str> = specs
+        .iter()
+        .filter(|s| s.role == crate::tools_api::ToolRole::Management)
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(mgmt, MANAGEMENT_TOOL_NAMES.into_iter().collect());
     assert_eq!(
         specs.iter().filter(|s| s.role == crate::tools_api::ToolRole::Exec).count(),
         3
@@ -2369,5 +2344,10 @@ async fn call_tool_exercises_all_14_tools_and_validates_task_list_contract() {
     .await
     .unwrap();
     assert_eq!(r14.data["status"], "done");
+
+    // Every tool's canonical data includes `text` matching out_obj()'s output_schema.
+    for out in [&r1, &r2, &r3, &r4, &r5, &r6, &r7, &r8, &r9, &r10, &r11, &r12, &r13, &r14] {
+        assert_eq!(out.data["text"].as_str(), Some(out.text.as_str()));
+    }
 }
 
