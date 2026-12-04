@@ -292,12 +292,13 @@ export function createHostBridge(services: HostServices): (method: string, param
           throw new HostError('MANAGER_AGENT_REQUIRED', 'the manager session must be live to parent a captain session');
         }
         const persona = String(p['persona'] ?? '');
+        const prompt = nonEmpty(p['prompt']) ?? persona;
         const denyTools = Array.isArray(p['denyTools']) ? p['denyTools'] : [];
         const spec: Record<string, unknown> = {
           provider: 'spawn',
           label: nonEmpty(p['label']) ?? 'task-manager captain',
           request: {
-            prompt: [{ type: 'text', text: persona }],
+            prompt: [{ type: 'text', text: prompt }],
             parent,
             signal: new AbortController().signal,
             persona,
@@ -305,8 +306,6 @@ export function createHostBridge(services: HostServices): (method: string, param
           },
           signal: new AbortController().signal,
         };
-        const personaLabel = nonEmpty(p['label']);
-        if (personaLabel !== undefined) spec.label = personaLabel;
         const childId = nonEmpty(p['childId']);
         if (childId !== undefined) spec.childId = childId;
         const started = (await subagents.startContinuable(spec)) as { childId?: unknown };
@@ -348,12 +347,4 @@ export function createHostBridge(services: HostServices): (method: string, param
   };
 }
 
-/** Read the session_manager global state other plugins own (managed views). */
-export function readManagedState(services: HostServices): unknown {
-  try {
-    return services.storageDomain?.()?.get('session_manager')?.global.get();
-  } catch {
-    return undefined;
-  }
-}
 

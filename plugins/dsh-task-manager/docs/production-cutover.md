@@ -1,6 +1,6 @@
 # 生产切换清单：dsh-task-manager Rust 核心
 
-状态：dev 分支已验证完（3081 实例 + e2e）；**生产（3080）尚未动**。以下每一步都在生产检出 `dsh-extensions/` 与 `~/.dsh` 上执行，逐条可验证。
+状态：Rust 核心生产切换已于 2026-12-04 在生产（3080）完成；保留本清单作为后续升级、重装或新机部署的核对步骤。以下每一步都在生产检出 `dsh-extensions/` 与 `~/.dsh` 上执行，逐条可验证。
 
 ## 前置：确认要切什么
 
@@ -30,7 +30,7 @@ git merge --ff-only origin/dev      # 已确认 main 是 dev 的祖先，纯快�
 git push origin main
 ```
 
-验证：`git log --oneline -1` 应为 `b4673c0`（或其后），且 `ls plugins/dsh-task-manager/rust/src` 有 14 个 .rs 文件。
+验证：`git log --oneline -1` 应为 `b4673c0`（或其后），且 `ls plugins/dsh-task-manager/rust/src` 有 16 个 .rs 文件。
 
 ## 步骤 2 — 构建 Rust 核心（生产检出里必须有这个二进制）
 

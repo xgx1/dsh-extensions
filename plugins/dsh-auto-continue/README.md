@@ -1,15 +1,31 @@
 # dsh-auto-continue
 
-Clicks the DSH web GUI's turn-tail "branch / continue" button automatically after an assistant turn is cut off at the output-token cap, so the model keeps writing until it finishes.
+Host-side DSH plugin: when a root session's turn ends at the output-token ceiling (`turn/end` with `reason.kind === 'max-tokens'`), automatically enqueues a follow-up user message via `agent.followup` so the model continues writing.
 
-## What it does
+## Behavior
 
-A browser-half client plugin (like `dsh-perf-mode`) observes the chat DOM. Whenever a turn tail shows a clickable continue/branch button, it clicks it once per turn; the Host forks at that message and the model resumes writing. If the resume is capped again, the new tail is clicked too — so a long answer resumes automatically across caps.
+- Listens to `session/event`, `agent/status`, and `session/disposed` inside a single `ctx.effect` (deferring follow-up delivery to `agent/status` -> `'idle'` while the agent is still in its running phase, avoiding reentrant `session.append` and skipping continuation if another turn starts first).
+- Ignores non-root sessions (`session.header.origin !== undefined`, including `'subagent'` and `'side'`).
+- Tracks consecutive `max-tokens` continuations per session and stops at `maxContinues` to prevent runaway loops.
+- Resets a session's consecutive counter on any non-`max-tokens` `turn/end` (`completed`, `aborted`, `error`, etc.), removes it on `session/disposed`, and clears all state on plugin disposal.
+- No browser/DOM client half.
 
-## Known limit
+## Configuration
 
-The DOM does not mark whether a tail ended because of max-tokens, so **any** clickable continue button is auto-clicked, not only truncation tails. There is no off switch short of unloading the plugin; an unresponsive model loop will keep consuming output tokens until it stops on its own.
+```yaml
+- id: auto-continue
+  name: 'dsh-auto-continue'
+  config:
+    enabled: true        # boolean, default true
+    maxContinues: 5      # integer 0..50, default 5
+    prompt: 'Continue'   # non-empty string, default 'Continue'
+```
 
-## Install
+Invalid or unknown configuration keys throw at load time.
 
-Add the package to a profile's `dependencies` and its name to `dsh.profile.bundles`, then run `nub install` in the profile directory. The bundle patch inserts the roster row.
+## Development & Verification
+
+```bash
+nub install --prefer-offline
+nub run typecheck && nub run build && nub run test
+```

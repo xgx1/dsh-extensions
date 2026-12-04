@@ -7,8 +7,8 @@
  * browser-local storage cannot give across browsers and host restarts.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { mkdir } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** The persisted finished-group state: the two sets the client folds. */
@@ -17,6 +17,14 @@ export interface DoneState {
   readonly shown: readonly string[]
   /** Sessions whose current completion the bar already announced. */
   readonly unread: readonly string[]
+}
+
+/** Optional timeouts for the sidecar client. */
+export interface DoneStoreOptions {
+  /** Per-request reply deadline in milliseconds (default: 5000). */
+  readonly requestTimeoutMs?: number
+  /** Grace period before SIGTERM/SIGKILL during close (default: 2000). */
+  readonly stopTimeoutMs?: number
 }
 
 /** One sidecar reply; `ok` decides which of the two bodies applies. */
@@ -30,8 +38,24 @@ interface Waiter {
   reject(error: Error): void
 }
 
-/** The built sidecar binary, resolved next to this module's package. */
-const DEFAULT_CORE = fileURLToPath(new URL('../rust/target/release/dsh-sidebar-taskbar-core', import.meta.url))
+const DEFAULT_REQUEST_TIMEOUT_MS = 5000
+const DEFAULT_STOP_TIMEOUT_MS = 2000
+const SIGKILL_GRACE_MS = 500
+const MAX_STDERR_TAIL = 2048
+
+/** Resolve the sidecar binary path, honoring win32 `.exe` and `CARGO_TARGET_DIR`. */
+export function resolveDefaultCore(): string {
+  const binName = process.platform === 'win32'
+    ? 'dsh-sidebar-taskbar-core.exe'
+    : 'dsh-sidebar-taskbar-core'
+  const local = fileURLToPath(new URL(`../rust/target/release/${binName}`, import.meta.url))
+  const cargoTargetDir = process.env['CARGO_TARGET_DIR']?.trim()
+  if (cargoTargetDir !== undefined && cargoTargetDir !== '') {
+    const fromEnv = join(cargoTargetDir, 'release', binName)
+    if (existsSync(fromEnv) || !existsSync(local)) return fromEnv
+  }
+  return local
+}
 
 /** Whether one reply body reports success. */
 function failed(reply: Reply): string | undefined {
@@ -39,30 +63,36 @@ function failed(reply: Reply): string | undefined {
 }
 
 /**
- * The Rust sidecar's stdio client. Requests are answered in the order they are
- * sent, so one queue of waiters pairs each reply with its request. A sidecar
- * that died is respawned by the next request; the database keeps its state.
+ * The Rust sidecar's stdio client. Requests are answered strictly in order,
+ * so one FIFO queue of waiters pairs each reply with its request. Any
+ * unsolicited output, timeout, or crash kills/detaches the child and fails
+ * in-flight requests; the next request respawns a clean sidecar.
  */
 export class DoneStore {
   private child: ChildProcessWithoutNullStreams | undefined
-  /** Why the last spawn failed; the next request reports it instead of a bare exit. */
-  private spawnError: Error | undefined
-  /** Replies that arrived with no waiter left to take them. */
-  private readonly replies: string[] = []
   /** Requests waiting for a reply, oldest first. */
   private readonly pending: Waiter[] = []
   private closing: Promise<void> | undefined
+  private readonly core: string
+  private readonly requestTimeoutMs: number
+  private readonly stopTimeoutMs: number
 
   /**
    * @param path - the database file the sidecar keeps the finished group in.
    * @param core - the sidecar binary; defaults to the built one in this package.
+   * @param options - optional request/stop timeout overrides.
    */
-  constructor(private readonly path: string, private readonly core: string = DEFAULT_CORE) {}
+  constructor(
+    private readonly path: string,
+    core: string = resolveDefaultCore(),
+    options: DoneStoreOptions = {},
+  ) {
+    this.core = core
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+    this.stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS
+  }
 
-  /**
-   * Read every stored session.
-   * @returns the two sets, in no promised order.
-   */
+  /** Read every stored session. */
   async read(): Promise<DoneState> {
     const reply = await this.request({ cmd: 'read' })
     const error = failed(reply)
@@ -71,117 +101,203 @@ export class DoneStore {
     return { shown: reply.shown ?? [], unread: reply.unread ?? [] }
   }
 
-  /**
-   * Replace the stored sets with this state in one transaction.
-   * @param state - the sets to keep; every other stored row is dropped.
-   */
+  /** Replace the stored sets with this state in one transaction. */
   async write(state: DoneState): Promise<void> {
     const reply = await this.request({ cmd: 'write', shown: state.shown, unread: state.unread })
     const error = failed(reply)
     if (error !== undefined) throw new Error('taskbar: write failed: ' + error)
   }
 
-  /**
-   * Stop the sidecar. Idempotent; the database is left openable by a restart.
-   * @returns resolution after the process is gone or never started.
-   */
+  /** Stop the sidecar. Idempotent; prevents any subsequent respawn. */
   async close(): Promise<void> {
     this.closing ??= this.stop()
     await this.closing
   }
 
-  /**
-   * Send one request and await its reply.
-   *
-   * A sidecar that died while the request was in flight cannot answer it, so
-   * that request fails and the next one starts a fresh sidecar; the host route
-   * reports the failure rather than the bar silently persisting nothing.
-   * @param body - the request payload.
-   * @returns the sidecar's reply for that request.
-   */
   private async request(body: Record<string, unknown>): Promise<Reply> {
+    if (this.closing !== undefined) {
+      throw new Error('taskbar: store is closed')
+    }
     const child = this.ensureChild()
     const line = await this.exchange(child, JSON.stringify(body))
-    return JSON.parse(line) as Reply
+    try {
+      return JSON.parse(line) as Reply
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error)
+      const failure = new Error('taskbar: invalid sidecar JSON: ' + msg)
+      this.failChild(child, failure, true)
+      throw failure
+    }
   }
 
-  /**
-   * Write one request line and read the reply line that answers it.
-   * @param child - the live sidecar.
-   * @param line - the serialized request.
-   * @returns the serialized reply.
-   */
   private exchange(child: ChildProcessWithoutNullStreams, line: string): Promise<string> {
-    const ready = this.replies.shift()
-    if (ready !== undefined) return Promise.resolve(ready)
     return new Promise<string>((resolve, reject) => {
-      const waiter: Waiter = { resolve, reject }
-      // A reply that arrives after the sidecar died cannot be trusted to
-      // answer this request, so a failed write removes the waiter instead of
-      // leaving it to take the next process's reply.
-      const dropWaiter = (): void => {
-        const at = this.pending.indexOf(waiter)
-        if (at !== -1) this.pending.splice(at, 1)
-        reject(new Error('taskbar: sidecar stdin closed'))
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        const timeoutError = new Error(`taskbar: sidecar request timed out after ${this.requestTimeoutMs}ms`)
+        this.removeWaiter(waiter)
+        waiter.reject(timeoutError)
+        // Kill the wedged child so a late reply cannot desync future requests.
+        this.failChild(child, timeoutError, true)
+      }, this.requestTimeoutMs)
+
+      const waiter: Waiter = {
+        resolve: (replyLine: string) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolve(replyLine)
+        },
+        reject: (error: Error) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          reject(error)
+        },
       }
-      child.stdin.once('error', dropWaiter)
+
       this.pending.push(waiter)
-      child.stdin.write(line + '\n')
+      try {
+        child.stdin.write(line + '\n')
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : String(error)
+        this.removeWaiter(waiter)
+        const writeErr = new Error('taskbar: sidecar stdin write failed: ' + msg)
+        waiter.reject(writeErr)
+        this.failChild(child, writeErr, true)
+      }
     })
   }
 
-  /**
-   * Start the sidecar unless one is already live.
-   * @returns the child to write to; a spawn failure surfaces on its first use.
-   */
+  private removeWaiter(waiter: Waiter): void {
+    const idx = this.pending.indexOf(waiter)
+    if (idx !== -1) this.pending.splice(idx, 1)
+  }
+
+  private failChild(child: ChildProcessWithoutNullStreams, reason: Error, kill: boolean): void {
+    if (this.child === child) {
+      this.child = undefined
+      for (const waiter of this.pending.splice(0)) waiter.reject(reason)
+    }
+    if (kill && child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGKILL') } catch {}
+    }
+  }
+
   private ensureChild(): ChildProcessWithoutNullStreams {
+    if (this.closing !== undefined) {
+      throw new Error('taskbar: store is closed')
+    }
     if (this.child !== undefined) return this.child
-    this.spawnError = undefined
-    // The sidecar creates the directory too, but creating it here keeps its
-    // stderr free of a first-run notice.
-    void mkdir(dirname(this.path), { recursive: true, mode: 0o700 }).catch(() => {})
     const child = spawn(this.core, [this.path], { stdio: ['pipe', 'pipe', 'pipe'] })
     this.child = child
     let buffered = ''
+    let stderrTail = ''
+    let spawnError: Error | undefined
+
+    const formatReason = (base: string): Error => {
+      const detail = stderrTail.trim()
+      return new Error(detail === '' ? base : `${base}: ${detail}`)
+    }
+
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
+      if (this.child !== child) return
       buffered += chunk
       const lines = buffered.split('\n')
       buffered = lines.pop() ?? ''
       for (const line of lines) {
         if (line === '') continue
         const waiter = this.pending.shift()
-        if (waiter === undefined) this.replies.push(line)
-        else waiter.resolve(line)
+        if (waiter === undefined) {
+          // Unsolicited stdout line breaks request/reply framing: kill & restart on next request.
+          this.failChild(child, formatReason('taskbar: unsolicited sidecar output'), true)
+          return
+        }
+        waiter.resolve(line)
       }
     })
-    const drop = (): void => {
-      if (this.child === child) this.child = undefined
-      const reason = this.spawnError?.message ?? 'taskbar: sidecar exited'
-      for (const waiter of this.pending.splice(0)) waiter.reject(new Error(reason))
-    }
-    child.once('exit', drop)
-    child.once('error', (error: Error) => {
-      // A missing binary is the usual cause; the caller's caller reports the
-      // path so the fix (build the sidecar) is in the message.
-      this.spawnError = new Error('taskbar: cannot start ' + this.core + ': ' + error.message)
-      drop()
+
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => {
+      if (this.child !== child) return
+      stderrTail = (stderrTail + chunk).slice(-MAX_STDERR_TAIL)
     })
-    // A sidecar nobody reads would block on a full stderr pipe.
-    child.stderr.resume()
+
+    // Single error handler per child prevents listener accumulation across requests.
+    child.stdin.once('error', (error: Error) => {
+      // When spawn failed (pid === undefined), let child's 'error' report ENOENT.
+      if (this.child !== child || child.pid === undefined) return
+      this.failChild(child, formatReason('taskbar: sidecar stdin error: ' + error.message), true)
+    })
+
+    child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this.child !== child) return
+      const reason = spawnError
+        ?? formatReason(`taskbar: sidecar exited (code=${String(code)}, signal=${String(signal)})`)
+      this.failChild(child, reason, false)
+    })
+
+    child.once('error', (error: Error) => {
+      if (this.child !== child) return
+      spawnError = new Error('taskbar: cannot start ' + this.core + ': ' + error.message)
+      this.failChild(child, spawnError, false)
+    })
+
     return child
   }
 
-  /**
-   * Ask the sidecar to exit and wait for it.
-   * @returns resolution once the process is gone.
-   */
   private async stop(): Promise<void> {
     const child = this.child
-    if (child === undefined) return
-    const exited = new Promise<void>((resolve) => { child.once('exit', () => { resolve() }) })
-    child.stdin.end('{"cmd":"close"}\n')
-    await exited
     this.child = undefined
+    const closeErr = new Error('taskbar: store is closed')
+    for (const waiter of this.pending.splice(0)) waiter.reject(closeErr)
+    if (child === undefined) return
+    if (child.exitCode !== null || child.signalCode !== null) return
+
+    await new Promise<void>((resolve) => {
+      let settled = false
+      let killTimer: ReturnType<typeof setTimeout> | undefined
+      let finalTimer: ReturnType<typeof setTimeout> | undefined
+
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(termTimer)
+        if (killTimer !== undefined) clearTimeout(killTimer)
+        if (finalTimer !== undefined) clearTimeout(finalTimer)
+        child.off('exit', finish)
+        child.off('error', finish)
+        resolve()
+      }
+
+      child.once('exit', finish)
+      child.once('error', finish)
+
+      const termTimer = setTimeout(() => {
+        try { child.kill('SIGTERM') } catch {}
+        killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL') } catch {}
+          finalTimer = setTimeout(finish, 200)
+          finalTimer.unref?.()
+        }, Math.min(SIGKILL_GRACE_MS, Math.max(50, this.stopTimeoutMs)))
+      }, this.stopTimeoutMs)
+
+      if (child.exitCode !== null || child.signalCode !== null) {
+        finish()
+        return
+      }
+
+      if (child.pid !== undefined) {
+        try {
+          if (!child.stdin.destroyed && child.stdin.writable) {
+            child.stdin.end('{"cmd":"close"}\n')
+          }
+        } catch {
+          // Ignore EPIPE / destroyed stream during shutdown.
+        }
+      }
+    })
   }
 }

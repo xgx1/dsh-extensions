@@ -1,7 +1,7 @@
 {
   "name": "dsh-perf-mode",
-  "version": "0.1.0",
-  "description": "Disables CSS animations, transitions, and backdrop blur in the DSH web GUI: a pure profile-bundle overlay with zero dsh source changes",
+  "version": "0.2.0",
+  "description": "Disables CSS animations, transitions, smooth scrolling, and backdrop blur in the DSH web GUI while preserving semantic theme tokens — pure profile-bundle overlay, zero dsh source changes",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -25,5 +25,9 @@
     "lib",
     "cordis.patch.yml",
     "README.md"
-  ]
+  ],
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node --test tests/"
+  }
 }

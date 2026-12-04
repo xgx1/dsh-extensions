@@ -712,7 +712,28 @@ where
                         let handler = Arc::clone(&handler);
                         let res_tx = tx.clone();
                         in_flight.spawn(async move {
-                            let frame = match handler(method, params).await {
+                            struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+                            impl<T> Drop for AbortOnDrop<T> {
+                                fn drop(&mut self) {
+                                    self.0.abort();
+                                }
+                            }
+                            let mut inner = AbortOnDrop(tokio::spawn(async move {
+                                handler(method, params).await
+                            }));
+                            let outcome = match (&mut inner.0).await {
+                                Ok(res) => res,
+                                Err(join_err) => {
+                                    let msg = if join_err.is_panic() {
+                                        eprintln!("[rpc] handler panicked for id={id}: {join_err}");
+                                        format!("internal handler panic: {join_err}")
+                                    } else {
+                                        format!("internal handler cancelled: {join_err}")
+                                    };
+                                    Err(OrchestratorError::new(ErrorCode::InternalError, msg))
+                                }
+                            };
+                            let frame = match outcome {
                                 Ok(val) => RpcFrame::Res {
                                     id,
                                     result: Some(val),
@@ -957,6 +978,7 @@ mod tests {
                             persona: "reviewer".into(),
                             deny_tools: vec!["bash".into()],
                             child_id: None,
+                            label: None,
                         })
                         .await?;
                     assert_eq!(sub.session_id, "sub-1");
@@ -1660,5 +1682,73 @@ mod tests {
             .expect("shutdown should abort stuck task after grace")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panicking_handler_emits_internal_error_instead_of_hanging() {
+        let (peer_io, server_io) = duplex(64 * 1024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let (peer_r, mut peer_w) = tokio::io::split(peer_io);
+        let mut peer_r = BufReader::new(peer_r);
+
+        let server = tokio::spawn(serve_stdio(server_r, server_w, |_bridge| {
+            Arc::new(move |method, _params| {
+                if method == "boom-sync" {
+                    panic!("sync boom");
+                }
+                Box::pin(async move {
+                    if method == "boom-async" {
+                        panic!("async boom");
+                    }
+                    Ok(json!({ "ok": true }))
+                })
+            })
+        }));
+
+        send_frame(
+            &mut peer_w,
+            &RpcFrame::Req { id: 1, method: "boom-sync".into(), params: json!({}) },
+        )
+        .await;
+        match tokio::time::timeout(Duration::from_secs(2), recv_frame(&mut peer_r))
+            .await
+            .expect("sync panic must not hang")
+        {
+            RpcFrame::Res { id: 1, result: None, error: Some(err) } => {
+                assert_eq!(err.code.as_deref(), Some("INTERNAL_ERROR"));
+                assert_eq!(err.status, Some(500));
+            }
+            other => panic!("expected INTERNAL_ERROR for sync panic, got {other:?}"),
+        }
+
+        send_frame(
+            &mut peer_w,
+            &RpcFrame::Req { id: 2, method: "boom-async".into(), params: json!({}) },
+        )
+        .await;
+        match tokio::time::timeout(Duration::from_secs(2), recv_frame(&mut peer_r))
+            .await
+            .expect("async panic must not hang")
+        {
+            RpcFrame::Res { id: 2, result: None, error: Some(err) } => {
+                assert_eq!(err.code.as_deref(), Some("INTERNAL_ERROR"));
+                assert_eq!(err.status, Some(500));
+            }
+            other => panic!("expected INTERNAL_ERROR for async panic, got {other:?}"),
+        }
+
+        send_frame(
+            &mut peer_w,
+            &RpcFrame::Req { id: 3, method: "ping".into(), params: json!({}) },
+        )
+        .await;
+        match recv_frame(&mut peer_r).await {
+            RpcFrame::Res { id: 3, result: Some(v), error: None } => assert_eq!(v["ok"], true),
+            other => panic!("server must keep serving after handler panic, got {other:?}"),
+        }
+
+        drop(peer_w);
+        drop(peer_r);
+        server.await.unwrap().unwrap();
     }
 }

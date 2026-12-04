@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-manager",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "DSH web GUI task manager, Rust-core edition: the whole scheduling policy (6-state cards, worktree allocation, identity-checked reports, final review, reconcile, two-layer manager routing, HTTP routes and the 14 task tools) runs in one Rust stdio process; TypeScript keeps only the DSH boundary (sessions, agents, workspaces, routes, tools).",
   "type": "module",
   "main": "./lib/index.js",
@@ -45,9 +45,9 @@
     "react": "^18.2.0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "link:../../../deepseek-harness/vendor/cordis",
-    "@deepseek-ai/dsh-llm": "link:../../../deepseek-harness/packages/llm/llm",
-    "@deepseek-ai/dsh-tools": "link:../../../deepseek-harness/packages/core/tools",
+    "@deepseek-ai/cordis": "link:../../../deepseek-harness-dev/vendor/cordis",
+    "@deepseek-ai/dsh-llm": "link:../../../deepseek-harness-dev/packages/llm/llm",
+    "@deepseek-ai/dsh-tools": "link:../../../deepseek-harness-dev/packages/core/tools",
     "@types/node": "^22.20.0",
     "@types/react": "~18.3.1",
     "@types/react-dom": "^18.3.5",

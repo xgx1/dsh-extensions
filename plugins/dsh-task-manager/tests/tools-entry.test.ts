@@ -100,8 +100,8 @@ suite('task-manager/tools 入口挂载', () => {
     const { ctx, registered, effects } = fakeCtx(host);
     await apply(ctx as never, {});
 
-    // No private core: the effect list holds only the tool disposers, no core client.
-    expect(effects).not.toContain('task-manager: core client');
+    // No private core: the effect list holds only the tool disposers, no core lease.
+    expect(effects).not.toContain('task-manager: core lease');
     expect(state.core).toBe('host');
     expect(registered.map((entry) => entry.name)).toEqual(['task_shared']);
     // The specs came from the shared service, not from a fresh child process.
@@ -112,19 +112,23 @@ suite('task-manager/tools 入口挂载', () => {
   it('m5 宿主服务缺失时租用进程级核心（同一状态目录只起一个子进程）', async () => {
     const stateDir = await mkdtemp(join('/tmp', 'task-manager-entry-priv-'));
     scratch.push(stateDir);
-    const { ctx, registered, effects } = fakeCtx();
-    await apply(ctx as never, { stateDir });
-    expect(state.core).toBe('leased');
-    // The lease, not a private child: releasing it is what stops the process.
-    expect(effects[0]).toBe('task-manager: core lease');
-    expect(registered).toHaveLength(14);
-    delete state.core;
+    const { ctx, registered, effects, disposers } = fakeCtx();
+    try {
+      await apply(ctx as never, { stateDir });
+      expect(state.core).toBe('leased');
+      // The lease, not a private child: releasing it is what stops the process.
+      expect(effects[0]).toBe('task-manager: core lease');
+      expect(registered).toHaveLength(14);
+    } finally {
+      for (const disposer of disposers) disposer?.();
+      delete state.core;
+    }
   });
 
   it('m3 核心不可用时降级而不抛错：stderr 留痕、state 记因、零注册', async () => {
     const stateDir = await mkdtemp(join('/tmp', 'task-manager-entry-bad-'));
     scratch.push(stateDir);
-    const { ctx, registered } = fakeCtx();
+    const { ctx, registered, disposers } = fakeCtx();
     const previous = process.env['DSH_TASK_MANAGER_CORE_BIN'];
     process.env['DSH_TASK_MANAGER_CORE_BIN'] = '/nonexistent/dsh-task-manager-core';
     try {
@@ -134,6 +138,7 @@ suite('task-manager/tools 入口挂载', () => {
       });
       expect(written.join('')).toContain('task tools are unavailable');
     } finally {
+      for (const disposer of disposers) disposer?.();
       if (previous === undefined) delete process.env['DSH_TASK_MANAGER_CORE_BIN'];
       else process.env['DSH_TASK_MANAGER_CORE_BIN'] = previous;
     }

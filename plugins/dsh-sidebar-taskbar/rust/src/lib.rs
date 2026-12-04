@@ -2,13 +2,23 @@
 //! request per line in, one JSON response per line out.
 
 use std::collections::HashSet;
+use std::io::{self, BufRead};
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::Deserialize;
 
-/// Table layout, verbatim the one the Turso store creates so an existing
-/// `taskbar.db` keeps its rows.
+/// Maximum accepted NDJSON request line length in bytes (1 MiB).
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of session IDs accepted in either `shown` or `unread`.
+pub const MAX_IDS_PER_SET: usize = 500;
+
+/// Maximum length of a single session ID in Unicode scalar values.
+pub const MAX_ID_CHARS: usize = 256;
+
+/// Table layout compatible with existing `taskbar.db` databases.
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS done (
   session_id TEXT PRIMARY KEY,
   shown      INTEGER NOT NULL,
@@ -27,6 +37,9 @@ pub enum Error {
     /// The request line was not valid protocol JSON.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    /// Request payload violated trust-boundary bounds.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }
 
 /// The finished-group state: the two sets the client folds. `shown`/`unread`
@@ -39,17 +52,115 @@ pub struct DoneState {
     pub unread: Vec<String>,
 }
 
+/// Validate one ID list against trust-boundary limits.
+pub fn validate_ids(ids: &[String], field: &str) -> Result<(), Error> {
+    if ids.len() > MAX_IDS_PER_SET {
+        return Err(Error::InvalidInput(format!(
+            "{field} exceeds {MAX_IDS_PER_SET} ids"
+        )));
+    }
+    for id in ids {
+        if id.trim().is_empty() {
+            return Err(Error::InvalidInput(format!("{field} contains empty id")));
+        }
+        if id.chars().count() > MAX_ID_CHARS {
+            return Err(Error::InvalidInput(format!(
+                "{field} id exceeds {MAX_ID_CHARS} chars"
+            )));
+        }
+        if id.chars().any(char::is_control) {
+            return Err(Error::InvalidInput(format!(
+                "{field} id contains control character"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Result of reading one newline-delimited request with a strict byte cap.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LineRead {
+    /// Clean end-of-stream before any bytes of a new line.
+    Eof,
+    /// One complete line within the byte cap (newline stripped).
+    Line(String),
+    /// Line exceeded `max_bytes`; remainder through the next newline was drained.
+    TooLong,
+    /// Line contained invalid UTF-8 bytes.
+    InvalidUtf8,
+}
+
+/// Read one line from `reader` without buffering more than `max_bytes`.
+pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if overflow {
+                return Ok(LineRead::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(match String::from_utf8(buf) {
+                Ok(line) => LineRead::Line(line),
+                Err(_) => LineRead::InvalidUtf8,
+            });
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..newline_pos];
+            if !overflow {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    overflow = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            reader.consume(newline_pos + 1);
+            if overflow {
+                return Ok(LineRead::TooLong);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(match String::from_utf8(buf) {
+                Ok(line) => LineRead::Line(line),
+                Err(_) => LineRead::InvalidUtf8,
+            });
+        }
+        let len = available.len();
+        if !overflow {
+            if buf.len().saturating_add(len) > max_bytes {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
 /// The `done` table, opened once per process.
 pub struct Store {
     conn: Connection,
 }
 
 impl Store {
-    /// Open `path`, creating its parent directory 0700, switching to WAL and
-    /// creating the `done` table when it is missing.
+    /// Open `path`, creating its parent directory 0700, configuring busy
+    /// timeout, WAL + NORMAL sync, and creating the `done` table when missing.
     pub fn open(path: &Path) -> Result<Self, Error> {
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            // Owner-only, like the Turso store: the bar's state is per-user.
+            // Owner-only: the bar's state is per-user.
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
@@ -60,8 +171,10 @@ impl Store {
             builder.create(dir)?;
         }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         // `journal_mode` answers with a row, so it cannot go through `execute`.
         conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0))?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
         conn.execute_batch(CREATE_TABLE)?;
         Ok(Self { conn })
     }
@@ -94,6 +207,8 @@ impl Store {
     /// Replace the whole table with `state` in one `BEGIN IMMEDIATE`
     /// transaction; a failure rolls back, so a half-write never lands.
     pub fn write(&mut self, state: &DoneState) -> Result<(), Error> {
+        validate_ids(&state.shown, "shown")?;
+        validate_ids(&state.unread, "unread")?;
         let shown: HashSet<&str> = state.shown.iter().map(String::as_str).collect();
         let unread: HashSet<&str> = state.unread.iter().map(String::as_str).collect();
         let ids: HashSet<&str> = shown.iter().copied().chain(unread.iter().copied()).collect();
@@ -153,9 +268,14 @@ pub fn error_line(error: &(impl std::fmt::Display + ?Sized)) -> String {
     .expect("failure line is serializable")
 }
 
-/// Answer one request line. A parse or store failure answers `ok:false` and
-/// leaves the store usable, so the loop never wedges on one bad line.
+/// Answer one request line. A parse, validation, or store failure answers
+/// `ok:false` and leaves the store usable, so the loop never wedges.
 pub fn step(store: &mut Store, line: &str) -> Step {
+    if line.len() > MAX_LINE_BYTES {
+        return failure(&Error::InvalidInput(format!(
+            "request line exceeds {MAX_LINE_BYTES} bytes"
+        )));
+    }
     let request: Request = match serde_json::from_str(line) {
         Ok(request) => request,
         Err(error) => return failure(&error),

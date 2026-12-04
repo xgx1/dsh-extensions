@@ -35,12 +35,12 @@
   },
   "dependencies": {},
   "devDependencies": {
-    "@deepseek-ai/cordis": "link:../../../deepseek-harness/vendor/cordis",
-    "@deepseek-ai/dsh-api-session-controller": "link:../../../deepseek-harness/packages/api/session-controller",
-    "@deepseek-ai/dsh-client-ui-session": "link:../../../deepseek-harness/packages/client/ui-session",
-    "@deepseek-ai/dsh-client-ui-session-status": "link:../../../deepseek-harness/packages/client/ui-session-status",
-    "@deepseek-ai/dsh-client-ui-workspace": "link:../../../deepseek-harness/packages/client/ui-workspace",
-    "@deepseek-ai/dsh-session": "link:../../../deepseek-harness/packages/core/session",
+    "@deepseek-ai/cordis": "link:../../../deepseek-harness-dev/vendor/cordis",
+    "@deepseek-ai/dsh-api-session-controller": "link:../../../deepseek-harness-dev/packages/api/session-controller",
+    "@deepseek-ai/dsh-client-ui-session": "link:../../../deepseek-harness-dev/packages/client/ui-session",
+    "@deepseek-ai/dsh-client-ui-session-status": "link:../../../deepseek-harness-dev/packages/client/ui-session-status",
+    "@deepseek-ai/dsh-client-ui-workspace": "link:../../../deepseek-harness-dev/packages/client/ui-workspace",
+    "@deepseek-ai/dsh-session": "link:../../../deepseek-harness-dev/packages/core/session",
     "@types/node": "^22.20.0",
     "@types/react": "~18.3.1",
     "@types/react-dom": "^18.3.5",
@@ -53,6 +53,9 @@
   "files": [
     "lib",
     "src",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "rust/src",
     "cordis.patch.yml",
     "README.md"
   ],

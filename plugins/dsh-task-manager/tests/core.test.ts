@@ -6,7 +6,11 @@
  * the boundary itself: framing, error mapping, timeouts, and that each host
  * callback reaches the right cordis service.
  */
-import { describe, expect, it } from 'vitest'
+import { existsSync } from 'node:fs'
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterAll, describe, expect, it } from 'vitest'
 import { CoreClient, CoreError, resolveCoreBin } from '../src/core.ts'
 import { createHostBridge, HostError } from '../src/host-bridge.ts'
 
@@ -24,9 +28,72 @@ describe('core client 解析与失败模式', () => {
     await client.dispose();
   });
 
-  it('c3 resolveCoreBin 在没设置环境变量且无构建产物时返回 undefined', () => {
-    const bin = resolveCoreBin({} as NodeJS.ProcessEnv)
-    expect(bin === undefined || typeof bin === 'string').toBe(true);
+  const coreScratch: string[] = [];
+  afterAll(async () => {
+    for (const dir of coreScratch) await rm(dir, { recursive: true, force: true });
+  });
+
+  it('c3 resolveCoreBin 未设环境变量（或仅空白）时按 release → debug 顺序解析', () => {
+    const pkgRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+    const releaseBin = join(pkgRoot, 'rust', 'target', 'release', 'dsh-task-manager-core');
+    const debugBin = join(pkgRoot, 'rust', 'target', 'debug', 'dsh-task-manager-core');
+    const expected = existsSync(releaseBin) ? releaseBin : existsSync(debugBin) ? debugBin : undefined;
+    expect(resolveCoreBin({} as NodeJS.ProcessEnv)).toBe(expected);
+    expect(resolveCoreBin({ DSH_TASK_MANAGER_CORE_BIN: '   ' } as NodeJS.ProcessEnv)).toBe(expected);
+  });
+
+  it('c4 子进程不回复时触发 CORE_TIMEOUT', async () => {
+    const dir = await mkdtemp(join('/tmp', 'tm-core-timeout-'));
+    coreScratch.push(dir);
+    const script = join(dir, 'silent-core.mjs');
+    await writeFile(script, '#!/usr/bin/env node\nprocess.stdin.resume();\n');
+    await chmod(script, 0o755);
+    const client = new CoreClient({ bin: script });
+    try {
+      await expect(client.call('engine.ping', {}, 80)).rejects.toMatchObject({
+        code: 'CORE_TIMEOUT',
+        status: 504,
+      });
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it('c5 旧子进程退出后重连拉起新子进程时，旧子进程的延迟事件不会击杀新子进程', async () => {
+    const dir = await mkdtemp(join('/tmp', 'tm-core-respawn-'));
+    coreScratch.push(dir);
+    const script = join(dir, 'flaky-core.mjs');
+    await writeFile(
+      script,
+      [
+        '#!/usr/bin/env node',
+        'import { createInterface } from "node:readline";',
+        'const rl = createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  const req = JSON.parse(line);',
+        '  if (req.method === "die") { process.exit(1); }',
+        '  console.log(JSON.stringify({ type: "res", id: req.id, result: { ok: true, pid: process.pid } }));',
+        '});',
+      ].join('\n'),
+    );
+    await chmod(script, 0o755);
+    const client = new CoreClient({ bin: script });
+    try {
+      const first = await client.call<{ ok: boolean; pid: number }>('ping', {});
+      expect(first.ok).toBe(true);
+      await expect(client.call('die', {})).rejects.toMatchObject({ code: expect.stringMatching(/^CORE_/) });
+      expect(client.alive).toBe(false);
+      // Respawn immediately on next call; delayed exit/close from old child must not kill the new child.
+      const second = await client.call<{ ok: boolean; pid: number }>('ping', {});
+      expect(second.ok).toBe(true);
+      expect(second.pid).not.toBe(first.pid);
+      expect(client.alive).toBe(true);
+      await new Promise((r) => setTimeout(r, 30));
+      const third = await client.call<{ ok: boolean; pid: number }>('ping', {});
+      expect(third.pid).toBe(second.pid);
+    } finally {
+      await client.dispose();
+    }
   });
 });
 
@@ -177,9 +244,21 @@ describe('host bridge 回调映射', () => {
     })) as { sessionId: string };
     expect(result.sessionId).toBe('session-captain-1');
     expect(specs[0]?.['childId']).toBe('session-captain-1');
-    const request = specs[0]?.['request'] as { toolFilter: { deny: string[] }; parent: unknown };
+    const request = specs[0]?.['request'] as { prompt: Array<{ text: string }>; persona: string; toolFilter: { deny: string[] }; parent: unknown };
     expect(request.toolFilter.deny).toEqual(['task_assign', 'task_report']);
     expect(request.parent).toBe(parent);
+    expect(request.prompt[0]?.text).toBe('persona text');
+
+    // Explicit prompt takes precedence over persona while keeping persona intact.
+    await bridge('subagentStart', {
+      managerSessionId: 'session-manager',
+      prompt: 'initial task prompt',
+      persona: 'captain persona',
+      denyTools: [],
+    });
+    const req2 = specs[1]?.['request'] as { prompt: Array<{ text: string }>; persona: string };
+    expect(req2.prompt[0]?.text).toBe('initial task prompt');
+    expect(req2.persona).toBe('captain persona');
   });
 
   it('h13 subagentFollowup 无在线父会话时拒绝冷恢复', async () => {

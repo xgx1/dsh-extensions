@@ -25,7 +25,7 @@ rust -> node   {"type":"host_req","id":N,"method":"...","params":{...}}   // DSH
 node -> rust   {"type":"host_res","id":N,"result":{...}}   // 或 error
 ```
 
-TS 侧提供的方法只有四个：`tool.specs`、`tool.call`、`http.handle`、`http.routes`（外加 `engine.ping`）。
+Rust 核心暴露的 RPC 方法共五个：`engine.ping`、`tool.specs`、`tool.call`、`http.handle`、`http.routes`。
 
 ### 为什么不用 napi-rs
 
@@ -40,7 +40,7 @@ TS 侧提供的方法只有四个：`tool.specs`、`tool.call`、`http.handle`�
 | 核心二进制 | `DSH_TASK_MANAGER_CORE_BIN` → `<plugin>/rust/target/release/dsh-task-manager-core` → `.../target/debug/...` → `PATH` |
 | 状态目录 | `DSH_TASK_MANAGER_STATE_DIR` → `$DSH_HOME/task-manager` → `$HOME/.dsh/task-manager` |
 
-构建：`cd rust && cargo build --release`（产物约 8 MB，静态链接 SQLite）。
+构建：`cd rust && cargo build --release`（静态链接 SQLite）。
 
 ## 能力面（都在 Rust 里）
 
@@ -74,7 +74,7 @@ TS 侧提供的方法只有四个：`tool.specs`、`tool.call`、`http.handle`�
 ## 测试
 
 ```sh
-npm run check        # rust:test（83 项）+ typecheck + vitest（67 项），一条命令全绿才提交
+npm run check        # rust:test + typecheck + vitest，一条命令全绿才提交
 npm run rust:clippy  # -D warnings
 npm run rust:build   # release 二进制（插件启动前必须有）
 node --experimental-strip-types tools/tm-e2e.ts http://127.0.0.1:3081   # 运行中实例的端到端
@@ -82,8 +82,8 @@ node --experimental-strip-types tools/tm-e2e.ts http://127.0.0.1:3081   # 运行
 
 | 面 | 覆盖 |
 |---|---|
-| Rust 83 项 | 存储迁移/WAL、git worktree 与冲突、工作区解析、消毒 HTML、托管视图、RPC 协议、编排状态机（含并发单飞、终审钳制、身份校验、worktree 分配） |
-| TS 67 项 | stdio 客户端失败模式、14 个 host 回调映射、进程级租约、工具注册与 `defineTool` 验收、宿主入口路由/转发/定时器、client 组件 |
+| Rust 单元/集成测试 | 存储迁移/WAL、git worktree 与冲突合并、工作区解析、消毒 HTML（含 Dracula 暗色）、托管视图、RPC 协议与 panic 恢复、编排状态机、18 条 HTTP 路由（含 405/Allow 与 UTF-8 query）、14 个 `task_*` 工具 |
+| TS 测试 | stdio 客户端失败/重连/超时、14 个 host 回调映射、进程级租约幂等释放与回调晋升、14 个工具端到端 schema+render 管道、宿主入口路由/转发/413/定时器、client 组件 |
 | e2e | 真实例 create → list → set-status(done) → delete |
 
 真实二进制的 stdio 集成测试（`tests/core-integration.test.ts`）会在没构建核心时自动跳过，所以先用 `rust:build`。

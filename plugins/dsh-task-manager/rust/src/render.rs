@@ -9,22 +9,23 @@ use crate::models::{
 
 /// Shared CSS for standalone HTML5 report pages (task reports and managed reports).
 pub(crate) const REPORT_HTML_STYLE: &str = concat!(
-    ":root{color-scheme:light dark}",
-    "body{margin:0;padding:28px;font:14px/1.65 system-ui,-apple-system,sans-serif;background:var(--bg,#fafafa);color:var(--fg,#1c1c1e)}",
-    "@media(prefers-color-scheme:dark){:root{--bg:#1c1c1e;--fg:#f2f2f7;--code-bg:#2c2c2e;--border:rgba(255,255,255,.16);--err-bg:#3a1719;--err-border:#ff6961;--err-fg:#ffd2cf}}",
+    ":root{color-scheme:light dark;--bg:#fafafa;--fg:#1c1c1e;--secondary:#52525b;--code-bg:#f0f1f5;--card:#ffffff;--elevated:#f4f4f6;--accent:#6d28d9;--ok:#15803d;--warn:#b45309;--border:rgba(128,128,128,.25);--err-bg:#fff1f0;--err-border:#d70015;--err-fg:#8c0a12}",
+    "@media(prefers-color-scheme:dark){:root{--bg:#282a36;--code-bg:#21222c;--card:#2d303e;--elevated:#343746;--fg:#f8f8f2;--secondary:#c5cde8;--accent:#bd93f9;--ok:#50fa7b;--warn:#ffb86c;--border:rgba(98,114,164,.32);--err-bg:#2d2028;--err-border:#ff6e6e;--err-fg:#ff6e6e}}",
+    "body{margin:0;padding:28px;font:14px/1.65 system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}",
     "main{max-width:860px;margin:0 auto}",
+    "a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}",
     "h1{font-size:22px;margin:0 0 16px;line-height:1.3}",
-    "h2{font-size:16px;margin:24px 0 8px;padding-top:14px;border-top:1px solid var(--border,rgba(128,128,128,.25))}",
+    "h2{font-size:16px;margin:24px 0 8px;padding-top:14px;border-top:1px solid var(--border)}",
     "h3{font-size:14px;margin:16px 0 6px}",
-    "dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;font-size:12px;margin:0 0 12px}",
-    "dt{opacity:.65}dd{margin:0;overflow-wrap:anywhere}",
-    "code{font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code-bg,rgba(128,128,128,.12));padding:1px 4px;border-radius:4px;overflow-wrap:anywhere}",
-    "pre{background:var(--code-bg,rgba(128,128,128,.12));padding:12px;border-radius:6px;overflow-x:auto}pre code{background:none;padding:0}",
-    "blockquote{margin:8px 0;padding:4px 12px;border-left:3px solid var(--border,rgba(128,128,128,.4));opacity:.9}",
-    "table{border-collapse:collapse;margin:10px 0;width:100%}th,td{border:1px solid var(--border,rgba(128,128,128,.3));padding:6px 10px;text-align:left}",
-    "ul,ol{padding-left:22px;margin:8px 0}p{margin:8px 0}hr{border:0;border-top:1px solid var(--border,rgba(128,128,128,.25));margin:16px 0}",
-    ".time{font-size:11px;opacity:.6;margin:0 0 6px}",
-    ".merge-error{margin:14px 0;padding:12px 14px;border-radius:8px;border:1px solid var(--err-border,#d70015);background:var(--err-bg,#fff1f0);color:var(--err-fg,#8c0a12)}",
+    "dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;font-size:12px;margin:0 0 12px;padding:10px 12px;background:var(--card);border:1px solid var(--border);border-radius:8px}",
+    "dt{color:var(--secondary)}dd{margin:0;overflow-wrap:anywhere}",
+    "code{font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code-bg);padding:1px 4px;border-radius:4px;overflow-wrap:anywhere}",
+    "pre{background:var(--code-bg);border:1px solid var(--border);padding:12px;border-radius:6px;overflow-x:auto}pre code{background:none;padding:0}",
+    "blockquote{margin:8px 0;padding:6px 12px;background:var(--card);border-left:3px solid var(--accent);color:var(--secondary)}",
+    "table{border-collapse:collapse;margin:10px 0;width:100%}th{background:var(--elevated)}th,td{border:1px solid var(--border);padding:6px 10px;text-align:left}",
+    "ul,ol{padding-left:22px;margin:8px 0}p{margin:8px 0}hr{border:0;border-top:1px solid var(--border);margin:16px 0}",
+    ".time{font-size:11px;color:var(--secondary);margin:0 0 6px}",
+    ".merge-error{margin:14px 0;padding:12px 14px;border-radius:8px;border:1px solid var(--err-border);background:var(--err-bg);color:var(--err-fg)}",
     ".merge-error h2{margin:0 0 6px;padding:0;border:0;font-size:14px;color:inherit}",
     ".merge-error p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}",
 );
@@ -1310,5 +1311,28 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(!html.contains("<img"));
         assert!(!html.contains("<style>x</style>"));
+    }
+
+    #[test]
+    fn report_html_style_uses_dracula_dark_palette_tokens() {
+        for token in [
+            "@media(prefers-color-scheme:dark)",
+            "#282a36",
+            "#21222c",
+            "#2d303e",
+            "#343746",
+            "#f8f8f2",
+            "#c5cde8",
+            "#bd93f9",
+            "#ff6e6e",
+            "#50fa7b",
+            "#ffb86c",
+            "rgba(98,114,164,.32)",
+        ] {
+            assert!(
+                REPORT_HTML_STYLE.contains(token),
+                "expected Dracula dark mode token {token} in REPORT_HTML_STYLE"
+            );
+        }
     }
 }

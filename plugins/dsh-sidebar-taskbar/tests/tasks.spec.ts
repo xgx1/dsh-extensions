@@ -2,8 +2,16 @@ import { describe, expect, it } from 'vitest'
 import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatus, SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { classifyTasks, runningRoots } from '../src/client/tasks.ts'
-import { dismissDone, EMPTY_DONE, reduceDone, sameDone, type DoneState } from '../src/client/dismissals.ts'
+import { classifyTasks, runningRoots, waitingRoots } from '../src/client/tasks.ts'
+import {
+  dismissAllDone,
+  dismissDone,
+  EMPTY_DONE,
+  recordRunning,
+  reduceDone,
+  sameDone,
+  type DoneState,
+} from '../src/client/dismissals.ts'
 
 /** Brand a spec-local string literal as a Session identity. */
 const sid = (value: string): SessionId => value as SessionId
@@ -48,7 +56,7 @@ function pending(sessionId: string): NonNullable<SessionStatus['pendingInteracti
 }
 
 describe('classifyTasks', () => {
-  it('groups done (green) on top, then running (red), then waiting (amber)', () => {
+  it('groups done on top, then running, then waiting', () => {
     const state = list([
       summary({ id: 'running-a', updatedAt: 3 }),
       summary({ id: 'done-a', updatedAt: 2 }),
@@ -90,6 +98,48 @@ describe('classifyTasks', () => {
     ])
     const groups = classifyTasks(state, statusOf({ late: { running: true }, early: { running: true } }), new Set())
     expect(groups.running.map((row) => row.id)).toEqual(['early', 'late'])
+  })
+
+  it('sorts waiting rows oldest-first by updatedAt', () => {
+    const state = list([
+      summary({ id: 'wait-late', updatedAt: 80 }),
+      summary({ id: 'wait-early', updatedAt: 20 }),
+      summary({ id: 'wait-mid', updatedAt: 50 }),
+    ])
+    const groups = classifyTasks(state, statusOf({
+      'wait-late': { pendingInteraction: pending('wait-late') },
+      'wait-early': { pendingInteraction: pending('wait-early') },
+      'wait-mid': { pendingInteraction: pending('wait-mid') },
+    }), new Set())
+    expect(groups.waiting.map((row) => row.id)).toEqual(['wait-early', 'wait-mid', 'wait-late'])
+  })
+
+  it('carries failed: true on done rows when completionFailed is true', () => {
+    const state = list([
+      summary({ id: 'ok-done', updatedAt: 1 }),
+      summary({ id: 'err-done', updatedAt: 2 }),
+    ])
+    const groups = classifyTasks(state, statusOf({
+      'ok-done': { completionFailed: false },
+      'err-done': { completionFailed: true },
+    }), new Set([sid('ok-done'), sid('err-done')]))
+    expect(groups.done).toEqual([
+      { id: sid('err-done'), title: 'err-done', failed: true },
+      { id: sid('ok-done'), title: 'ok-done' },
+    ])
+  })
+
+  it('marks rows with retainedBy.mainView > 0 as active', () => {
+    const state = list([
+      summary({ id: 'current', retainedBy: { mainView: 1 }, updatedAt: 2 }),
+      summary({ id: 'other', retainedBy: { mainView: 0 }, updatedAt: 1 }),
+    ])
+    const groups = classifyTasks(state, statusOf({
+      current: { running: true },
+      other: { running: true },
+    }), new Set())
+    expect(groups.running.find(r => r.id === sid('current'))?.active).toBe(true)
+    expect(groups.running.find(r => r.id === sid('other'))?.active).toBeUndefined()
   })
 
   it('excludes sessions with no status entry', () => {
@@ -174,7 +224,6 @@ describe('reduceDone', () => {
     const first = reduceDone(EMPTY_DONE, state, statusOf({ a: { completionUnread: true } }))
     const second = reduceDone(first, state, statusOf({ a: { completionUnread: false } }))
     expect(second.shown).toEqual([sid('a')])
-    // Still the announced completion: the row lives on and must not re-announce.
     expect(second.unread).toEqual([sid('a')])
   })
 
@@ -197,17 +246,71 @@ describe('reduceDone', () => {
     expect(again.shown).toEqual([sid('a')])
   })
 
-  it('announces a turn that finished in the main view, where the unread flag stays down', () => {
+  it('populates seenRunning from an empty Set, announces completion, and clears seenRunning', () => {
     const state = list([summary({ id: 'watched', updatedAt: 1 })])
-    const seen = new Set([sid('watched')])
+    const seen = new Set<SessionId>()
     const running = reduceDone(EMPTY_DONE, state, statusOf({ watched: { running: true } }), seen)
     expect(running.shown).toEqual([])
+    expect(seen.has(sid('watched'))).toBe(true)
     const finished = reduceDone(running, state, statusOf({ watched: { running: false } }), seen)
     expect(finished.shown).toEqual([sid('watched')])
     expect(finished.unread).toEqual([sid('watched')])
+    expect(seen.has(sid('watched'))).toBe(false)
   })
 
-  it('keeps that main-view row closed while the session stays idle', () => {
+  it('announces done when seenRunning has the session even if status facts become undefined', () => {
+    const state = list([summary({ id: 'watched', updatedAt: 1 })])
+    const seen = new Set<SessionId>()
+    const running = reduceDone(EMPTY_DONE, state, statusOf({ watched: { running: true } }), seen)
+    expect(seen.has(sid('watched'))).toBe(true)
+    // Status map entry removed entirely once the turn completes.
+    const finished = reduceDone(running, state, statusOf({}), seen)
+    expect(finished.shown).toEqual([sid('watched')])
+    expect(finished.unread).toEqual([sid('watched')])
+    expect(seen.has(sid('watched'))).toBe(false)
+  })
+
+  it('does not announce done while pendingInteraction is set on the session', () => {
+    const state = list([summary({ id: 'ask', updatedAt: 1 })])
+    const seen = new Set<SessionId>()
+    const running = reduceDone(EMPTY_DONE, state, statusOf({ ask: { running: true } }), seen)
+    const paused = reduceDone(running, state, statusOf({
+      ask: { running: false, pendingInteraction: pending('ask'), completionUnread: true },
+    }), seen)
+    expect(paused.shown).toEqual([])
+    expect(paused.unread).toEqual([])
+    // Still tracked in seenRunning so completing after the answer announces done.
+    expect(seen.has(sid('ask'))).toBe(true)
+    const completed = reduceDone(paused, state, statusOf({ ask: { running: false } }), seen)
+    expect(completed.shown).toEqual([sid('ask')])
+  })
+
+  it('prunes seenRunning against list.ids even when stale entries remain in byId', () => {
+    const kept = summary({ id: 'kept', updatedAt: 1 })
+    const unlisted = summary({ id: 'unlisted', updatedAt: 2 })
+    const state: SessionListState = {
+      ids: [kept.id],
+      byId: { [kept.id]: kept, [unlisted.id]: unlisted },
+      phase: 'ready',
+      projectionsBySession: {},
+    }
+    const seen = new Set<SessionId>([kept.id, unlisted.id])
+    reduceDone(EMPTY_DONE, state, statusOf({ kept: { running: true } }), seen)
+    expect(seen.has(kept.id)).toBe(true)
+    expect(seen.has(unlisted.id)).toBe(false)
+  })
+
+  it('recordRunning captures running sessions before hydration completes', () => {
+    const state = list([summary({ id: 'early-run', updatedAt: 1 })])
+    const seen = new Set<SessionId>()
+    recordRunning(state, statusOf({ 'early-run': { running: true } }), seen)
+    expect(seen.has(sid('early-run'))).toBe(true)
+    // Even if the session stops running right before hydration finishes, fold announces it.
+    const folded = reduceDone(EMPTY_DONE, state, statusOf({ 'early-run': { running: false } }), seen)
+    expect(folded.shown).toEqual([sid('early-run')])
+  })
+
+  it('keeps a main-view row closed while the session stays idle', () => {
     const state = list([summary({ id: 'watched', updatedAt: 1 })])
     const seen = new Set([sid('watched')])
     const finished = reduceDone(EMPTY_DONE, state, statusOf({ watched: { running: false } }), seen)
@@ -252,19 +355,21 @@ describe('reduceDone', () => {
     expect(reduceDone(first, state, statusOf({ a: { running: true } }))).toBe(first)
   })
 
-  it('reports equality across shown and unread', () => {
+  it('reports set equality across shown and unread without duplicate false positives', () => {
     const state = list([summary({ id: 'a', updatedAt: 1 })])
     const first = reduceDone(EMPTY_DONE, state, statusOf({ a: { completionUnread: true } }))
     expect(sameDone(first, { shown: [sid('a')], unread: [sid('a')] })).toBe(true)
     expect(sameDone(first, { shown: [sid('a')], unread: [] })).toBe(false)
     expect(sameDone(first, { shown: [], unread: [sid('a')] })).toBe(false)
+    // Duplicate elements must not falsely match a distinct two-element array.
+    expect(sameDone({ shown: [sid('a'), sid('a')], unread: [] }, { shown: [sid('a'), sid('b')], unread: [] })).toBe(false)
+    expect(sameDone({ shown: [sid('a'), sid('a')], unread: [] }, { shown: [sid('a')], unread: [] })).toBe(true)
   })
 
   it('keeps a closed row hidden across a reload while the flag stays raised', () => {
     const state = list([summary({ id: 'a', updatedAt: 1 })])
     const raised = statusOf({ a: { completionUnread: true } })
     const closed = dismissDone(reduceDone(EMPTY_DONE, state, raised), sid('a'))
-    // A reload round-trips the state through its persisted JSON shape.
     const restored = JSON.parse(JSON.stringify(closed)) as typeof closed
     expect(reduceDone(restored, state, raised).shown).toEqual([])
   })
@@ -282,37 +387,35 @@ describe('reduceDone', () => {
     expect(next.unread).toEqual([])
   })
 
-  it('drops a subagent-origin row recorded before the rule existed', () => {
-    const state = list([
-      summary({ id: 'sub', origin: 'subagent', updatedAt: 1 }),
-      summary({ id: 'plain', updatedAt: 2 }),
-    ])
-    const legacy: DoneState = { shown: [sid('sub'), sid('plain')], unread: [sid('sub'), sid('plain')] }
-    const next = reduceDone(legacy, state, statusOf({}))
-    expect(next.shown).toEqual([sid('plain')])
-    expect(next.unread).toEqual([sid('plain')])
-  })
-})
-
-describe('reduceDone during list arrival', () => {
-  it('keeps the persisted rows while the list is still arriving', () => {
+  it('does not wipe persisted rows while the session list is still arriving', () => {
     const arriving: SessionListState = { ...list([summary({ id: 'a', updatedAt: 1 })]), ids: [], byId: {}, phase: 'pending' }
     const state: DoneState = { shown: [sid('a')], unread: [sid('a')] }
     expect(reduceDone(state, arriving, statusOf({}))).toBe(state)
   })
 })
 
-describe('dismissDone', () => {
-  it('removes only the named session', () => {
-    const state = { shown: [sid('a'), sid('b')] as SessionId[], unread: [sid('a'), sid('b')] as SessionId[] }
-    expect(dismissDone(state, sid('a')).shown).toEqual([sid('b')])
+describe('dismissDone & dismissAllDone', () => {
+  it('removes only the named session and preserves unread', () => {
+    const state: DoneState = { shown: [sid('a'), sid('b')], unread: [sid('a'), sid('b')] }
+    const next = dismissDone(state, sid('a'))
+    expect(next.shown).toEqual([sid('b')])
+    expect(next.unread).toEqual([sid('a'), sid('b')])
   })
 
   it('returns the same reference for a session that is not shown', () => {
-    const state = { shown: [sid('a')] as SessionId[], unread: [sid('a')] as SessionId[] }
+    const state: DoneState = { shown: [sid('a')], unread: [sid('a')] }
     expect(dismissDone(state, sid('z'))).toBe(state)
   })
+
+  it('dismissAllDone clears shown while preserving unread', () => {
+    const state: DoneState = { shown: [sid('a'), sid('b')], unread: [sid('a'), sid('b')] }
+    const cleared = dismissAllDone(state)
+    expect(cleared.shown).toEqual([])
+    expect(cleared.unread).toEqual([sid('a'), sid('b')])
+    expect(dismissAllDone(cleared)).toBe(cleared)
+  })
 })
+
 describe('subagent activity belongs to its root', () => {
   it('keeps a root in the running group while its subagent runs', () => {
     const state = list([
@@ -330,34 +433,48 @@ describe('subagent activity belongs to its root', () => {
   it('reads a child row that is missing from ids but present in byId', () => {
     const root = summary({ id: 'root', updatedAt: 1 })
     const child = summary({ id: 'child', origin: 'subagent', parentId: sid('root'), updatedAt: 2 })
-    const state = list([root])
-    state.byId[child.id] = child
-    const rows = list([root, child])
-    expect(runningRoots(rows, statusOf({ child: { running: true } })).has(sid('root'))).toBe(true)
-    // The same row set without the host-list membership still promotes the root.
-    expect(runningRoots({ ...rows, ids: [sid('root')] }, statusOf({ child: { running: true } })).has(sid('root'))).toBe(true)
+    const onlyRootIds = list([root])
+    onlyRootIds.byId[child.id] = child
+    expect(runningRoots(onlyRootIds, statusOf({ child: { running: true } })).has(sid('root'))).toBe(true)
+    expect(waitingRoots(onlyRootIds, statusOf({ child: { pendingInteraction: pending('child') } })).has(sid('root'))).toBe(true)
   })
 
-  it('attributes a grandchild run to the outermost root', () => {
+  it('attributes a grandchild run and wait to the outermost root', () => {
     const state = list([
       summary({ id: 'root', updatedAt: 1 }),
       summary({ id: 'mid', origin: 'subagent', parentId: sid('root'), updatedAt: 2 }),
       summary({ id: 'leaf', origin: 'subagent', parentId: sid('mid'), updatedAt: 3 }),
     ])
     expect([...runningRoots(state, statusOf({ leaf: { running: true } }))]).toEqual([sid('root')])
+    expect([...waitingRoots(state, statusOf({ leaf: { pendingInteraction: pending('leaf') } }))]).toEqual([sid('root')])
   })
 
-  it('ignores a waiting descendant: the bar promotes running work only', () => {
+  it('rolls up non-running subagent pendingInteraction to the root waiting group', () => {
     const state = list([
       summary({ id: 'root', updatedAt: 1 }),
       summary({ id: 'child', origin: 'subagent', parentId: sid('root'), updatedAt: 2 }),
     ])
-    const groups = classifyTasks(state, statusOf({
-      root: { completionUnread: true },
-      child: { pendingInteraction: pending('child') },
-    }), new Set([sid('root')]))
+    const status = statusOf({
+      root: { running: false, completionUnread: true },
+      child: { running: false, pendingInteraction: pending('child') },
+    })
+    const groups = classifyTasks(state, status, new Set([sid('root')]))
+    expect(groups.waiting.map((row) => row.id)).toEqual(['root'])
+    expect(groups.done).toEqual([])
     expect(groups.running).toEqual([])
-    expect(groups.done.map((row) => row.id)).toEqual(['root'])
+    // reduceDone must not announce root as done while child waits on user.
+    const next = reduceDone(EMPTY_DONE, state, status, new Set([sid('root')]))
+    expect(next.shown).toEqual([])
+  })
+
+  it('terminates cleanly on cyclic parentId links', () => {
+    const cyclic = list([
+      summary({ id: 'a', origin: 'subagent', parentId: sid('b'), updatedAt: 1 }),
+      summary({ id: 'b', origin: 'subagent', parentId: sid('a'), updatedAt: 2 }),
+      summary({ id: 'self', origin: 'subagent', parentId: sid('self'), updatedAt: 3 }),
+    ])
+    expect(runningRoots(cyclic, statusOf({ a: { running: true }, self: { running: true } })).size).toBe(0)
+    expect(waitingRoots(cyclic, statusOf({ b: { pendingInteraction: pending('b') } })).size).toBe(0)
   })
 
   it('drops a root whose parent link left the list', () => {

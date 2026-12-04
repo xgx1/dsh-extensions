@@ -44,6 +44,8 @@ pub struct ConsoleDispatchResult {
 pub struct DispatchProjectInput {
     pub text: String,
     #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
     pub sources: Option<Vec<String>>,

@@ -4,7 +4,11 @@
  * The definitions come from the core, so these tests pin the GLUE only: what we
  * hand `defineTool`, how a call is forwarded, and which names a captain may hold.
  */
-import { describe, expect, it } from 'vitest'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { afterAll, describe, expect, it } from 'vitest'
+import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
+import { CoreClient, resolveCoreBin } from '../src/core.ts'
 import { CAPTAIN_TOOL_FILTER, MANAGEMENT_TOOL_NAMES, registerTaskTools } from '../src/tools.ts'
 
 interface Captured {
@@ -76,18 +80,18 @@ describe('task 工具注册（唯一注册点，ADR-0004）', () => {
     const core = fakeCore([spec('task_text')]);
     const registered: Captured[] = [];
     await registerTaskTools({ register: (d) => { registered.push(d as Captured); return () => undefined; } }, core as never, (factory) => { factory(); });
-    const blocks = registered[0]?.output.render({}, { data: {}, text: '  共 2 个任务  ' });
+    const blocks = registered[0]?.output.render({}, { ok: true, text: '  共 2 个任务  ' });
     expect(blocks).toEqual([{ type: 'text', text: '  共 2 个任务  ' }]);
   });
 
-  it('t3 execute 转发 callerSessionId（身份校验线的输入），缺省时不伪造', async () => {
+  it('t3 execute 转发 callerSessionId（身份校验线的输入）并合入 text 字段，缺省时不伪造', async () => {
     const core = fakeCore([spec('task_report', 'exec')]);
     const registered: Captured[] = [];
     await registerTaskTools({ register: (d) => { registered.push(d as Captured); return () => undefined; } }, core as never, (factory) => { factory(); });
     const tool = registered[0] as Captured;
 
     const out = await tool.execute({ taskId: 't-1' }, { agent: { id: 'session-captain' } });
-    expect(out).toEqual({ echoed: 'task_report' });
+    expect(out).toEqual({ echoed: 'task_report', text: 'ran task_report' });
     const forwarded = core.calls.find((entry) => entry.method === 'tool.call');
     expect(forwarded?.params).toEqual({ name: 'task_report', args: { taskId: 't-1' }, callerSessionId: 'session-captain' });
 
@@ -128,6 +132,139 @@ describe('队长工具面（ADR-0003 的 deny 清单）', () => {
     expect(CAPTAIN_TOOL_FILTER.deny).toEqual([...MANAGEMENT_TOOL_NAMES]);
     for (const exec of ['task_claim', 'task_report', 'task_test_doc']) {
       expect(CAPTAIN_TOOL_FILTER.deny).not.toContain(exec);
+    }
+  });
+});
+
+const realBin = resolveCoreBin();
+const e2eSuite = realBin === undefined ? describe.skip : describe;
+const e2eScratch: string[] = [];
+
+afterAll(async () => {
+  for (const dir of e2eScratch) await rm(dir, { recursive: true, force: true });
+});
+
+e2eSuite('14 个工具全链路管道（execute → validateJsonSchemaValue → output.render）', () => {
+  it('p1 全部 14 个工具均通过真实 Rust 核心执行、schema 严校验与非空文本 render', async () => {
+    const tmp = await mkdtemp(join('/tmp', 'task-manager-tools-e2e-'));
+    e2eScratch.push(tmp);
+    const stateDir = join(tmp, 'state');
+    const projectDir = join(tmp, 'proj');
+    const client = new CoreClient({ bin: realBin, stateDir });
+    let seq = 1;
+    client.onHostRequest(async (method, params) => {
+      const p = (params ?? {}) as Record<string, unknown>;
+      switch (method) {
+        case 'createSession':
+          return { sessionId: typeof p['sessionId'] === 'string' && p['sessionId'] !== '' ? p['sessionId'] : `session-e2e-${seq++}` };
+        case 'deliverMessage':
+          return { transport: 'live' };
+        case 'subagentStart':
+          return { sessionId: typeof p['childId'] === 'string' && p['childId'] !== '' ? p['childId'] : `session-cap-${seq++}` };
+        case 'subagentFollowup':
+        case 'ensureWorkspaceSeat':
+        case 'selectModel':
+          return {};
+        case 'probeSession':
+          return { live: true, lastActivityMs: Date.now() };
+        case 'listWorkspaces':
+          return { workspaces: [] };
+        case 'listSessions':
+          return { sessions: [] };
+        case 'listModelCatalog':
+          return { models: [] };
+        case 'getSessionCwd':
+          return { cwd: projectDir };
+        case 'readManagedSnapshot':
+          return { snapshot: null };
+        case 'readSessionEvents':
+          return { events: [] };
+        case 'hasLiveAgent':
+          return { live: true };
+        default:
+          throw new Error(`unexpected host callback ${method}`);
+      }
+    });
+
+    try {
+      const byName = new Map<string, Captured>();
+      await registerTaskTools(
+        {
+          register(definition: unknown) {
+            const cap = definition as Captured;
+            byName.set(cap.name, cap);
+            return () => undefined;
+          },
+        },
+        client,
+        (factory) => { factory(); },
+      );
+      expect(byName.size).toBe(14);
+
+      const verified = new Set<string>();
+      const invoke = async (name: string, args: Record<string, unknown>, caller?: string): Promise<Record<string, unknown>> => {
+        const tool = byName.get(name);
+        expect(tool, `tool ${name} must be registered`).toBeDefined();
+        const execCtx = caller === undefined ? {} : { agent: { id: caller } };
+        const value = (await tool!.execute(args, execCtx)) as Record<string, unknown>;
+        const violations = validateJsonSchemaValue(tool!.output.schema as never, value, 'value');
+        expect(violations, `output.schema violations for ${name}: ${violations.join('; ')}`).toEqual([]);
+        const blocks = tool!.output.render(args, value);
+        expect(blocks, `rendered blocks for ${name}`).toHaveLength(1);
+        expect(blocks[0]?.type).toBe('text');
+        expect(typeof blocks[0]?.text).toBe('string');
+        expect((blocks[0]?.text ?? '').trim().length, `non-empty render text for ${name}`).toBeGreaterThan(0);
+        verified.add(name);
+        return value;
+      };
+
+      // 1. task_console_state
+      await invoke('task_console_state', {});
+      // 2. task_create (bare card with None optional fields)
+      const created = await invoke('task_create', { title: 'E2E Bare', content: 'bare card', directory: tmp });
+      const bareId = String(created['id']);
+      // 3. task_list (strictly validates omitted optional keys!)
+      await invoke('task_list', {});
+      // 4. task_dispatch_project (with title + situation)
+      const dispatched = await invoke('task_dispatch_project', {
+        text: 'implement widget',
+        title: 'Widget Task',
+        project: projectDir,
+        situation: 'simple',
+      });
+      const dispatchedId = String(dispatched['taskId']);
+      const resolvedProject = String(dispatched['project']);
+      // 5. task_project_sources
+      await invoke('task_project_sources', { project: resolvedProject, sources: ['inbox'] });
+      // 6. task_question
+      await invoke('task_question', { taskId: dispatchedId, text: 'Confirm palette?', recommendation: 'Dracula' });
+      // 7. task_next_step
+      await invoke('task_next_step', { taskId: dispatchedId, text: 'Run checks', decidedBy: 'human' });
+      // 8. task_start_execution
+      const started = await invoke('task_start_execution', { taskId: dispatchedId });
+      const execSid = String(started['sessionId']);
+      // 9. task_nudge
+      await invoke('task_nudge', { taskId: dispatchedId });
+      // 10. task_assign
+      const assigned = await invoke('task_assign', { taskId: bareId, category: 'qa', charter: 'verify' }, 'session-mgr');
+      const capSid = String(assigned['captainSessionId']);
+      // 11. task_claim
+      await invoke('task_claim', {}, capSid);
+      // 12. task_report
+      await invoke('task_report', {
+        taskId: dispatchedId,
+        status: 'waiting-check',
+        text: 'ready for review',
+        evidence: ['tests passed'],
+      }, execSid);
+      // 13. task_test_doc
+      await invoke('task_test_doc', { taskId: dispatchedId, text: '# Test Plan\n1. Open panel.' }, execSid);
+      // 14. task_set_status
+      await invoke('task_set_status', { taskId: bareId, status: 'done' });
+
+      expect(verified.size).toBe(14);
+    } finally {
+      await client.dispose();
     }
   });
 });

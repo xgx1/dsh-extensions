@@ -8,15 +8,29 @@ use crate::bridge::{
 use crate::git;
 use crate::models::*;
 use crate::orch_types::*;
-use crate::orchestrator::{lexical_normalize, TaskManagerEngine};
+use crate::orchestrator::TaskManagerEngine;
 use crate::render;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+/// How a prepared worktree was obtained (controls rollback if session startup fails).
+enum WorktreeOrigin {
+    ExistingOwn,
+    ReusedDone {
+        old_task_id: String,
+        old_branch: String,
+        repo_root: PathBuf,
+    },
+    NewlyCreated {
+        repo_root: PathBuf,
+    },
+}
 
 /// Worktree chosen for one execution session.
 struct PreparedWorktree {
     dir: String,
     branch: String,
+    origin: WorktreeOrigin,
 }
 
 impl TaskManagerEngine {
@@ -37,35 +51,64 @@ impl TaskManagerEngine {
     }
 
     /// Reuse a finished task's worktree (keeps build output), never one still owned by an
-    /// unfinished task, and hand over the branch so it cannot be grabbed twice (fixes C3).
+    /// unfinished task or with an unmerged conflict (`merge_error.is_some()`), and hand over the
+    /// branch so it cannot be grabbed twice (fixes C3).
     async fn reuse_done_worktree(&self, root: &Path, branch: &str) -> Option<PreparedWorktree> {
         let tasks = self.store.load_tasks().ok()?;
-        let root_norm = lexical_normalize(root).to_string_lossy().to_string();
+        let root_path = git::normalize_lexical(root);
+        let root_norm = root_path.to_string_lossy().to_string();
         let mut occupied: BTreeSet<String> = BTreeSet::new();
         for t in tasks.iter().filter(|t| t.status != Status::Done) {
-            occupied.insert(lexical_normalize(Path::new(&t.directory)).to_string_lossy().to_string());
+            occupied.insert(git::normalize_lexical(Path::new(&t.directory)).to_string_lossy().to_string());
         }
         let mut candidates: Vec<_> = tasks
             .iter()
             .filter(|t| {
-                t.status == Status::Done
-                    && t.worktree_branch.as_deref().is_some_and(|b| !b.trim().is_empty())
-                    && lexical_normalize(Path::new(&t.directory)).to_string_lossy() != root_norm
+                if t.status != Status::Done || t.merge_error.is_some() {
+                    return false;
+                }
+                if !t.worktree_branch.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+                    return false;
+                }
+                let dir_norm = git::normalize_lexical(Path::new(&t.directory));
+                if dir_norm.to_string_lossy() == root_norm {
+                    return false;
+                }
+                if occupied.contains(dir_norm.to_string_lossy().as_ref()) {
+                    return false;
+                }
+                // Pre-filter by repo/project before invoking git worktree list.
+                if let Some(proj) = t.project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let proj_norm = git::normalize_lexical(Path::new(proj));
+                    if proj_norm != root_path && !proj_norm.starts_with(&root_path) {
+                        return false;
+                    }
+                }
+                true
             })
             .collect();
+        if candidates.is_empty() {
+            return None;
+        }
         candidates.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        let registered: BTreeSet<PathBuf> = git::list_worktrees(root, root)
+            .await
+            .into_iter()
+            .map(|row| PathBuf::from(row.path))
+            .collect();
+        if registered.is_empty() {
+            return None;
+        }
         let base = git::git_trimmed(root, &["rev-parse", "HEAD"], 15).await.ok()?;
         for card in candidates {
-            let dir_norm = lexical_normalize(Path::new(&card.directory)).to_string_lossy().to_string();
-            if occupied.contains(&dir_norm) {
-                continue;
-            }
-            if !git::is_registered_worktree(root, Path::new(&card.directory)).await {
+            let canon_dir = git::canonicalize_best_effort(Path::new(&card.directory)).await;
+            if !registered.contains(&canon_dir) {
                 continue;
             }
             if !git::is_clean_worktree(Path::new(&card.directory)).await {
                 continue;
             }
+            let old_branch = card.worktree_branch.clone().unwrap_or_default();
             if git::git_trimmed(
                 Path::new(&card.directory),
                 &["checkout", "-b", branch, base.as_str()],
@@ -83,10 +126,48 @@ impl TaskManagerEngine {
                 return Some(PreparedWorktree {
                     dir: card.directory.clone(),
                     branch: branch.to_string(),
+                    origin: WorktreeOrigin::ReusedDone {
+                        old_task_id: old_id,
+                        old_branch,
+                        repo_root: root.to_path_buf(),
+                    },
                 });
             }
         }
         None
+    }
+
+    /// Undo a freshly allocated or handed-over worktree when starting/briefing the session fails.
+    async fn rollback_worktree(&self, prepared: &PreparedWorktree) {
+        let _serial = self.worktree_lock.lock().await;
+        match &prepared.origin {
+            WorktreeOrigin::ExistingOwn => {}
+            WorktreeOrigin::NewlyCreated { repo_root } => {
+                git::remove_worktree_best_effort(
+                    repo_root,
+                    Path::new(&prepared.dir),
+                    Some(&prepared.branch),
+                )
+                .await;
+            }
+            WorktreeOrigin::ReusedDone {
+                old_task_id,
+                old_branch,
+                repo_root,
+            } => {
+                if !old_branch.is_empty() {
+                    let _ = Self::checkout_branch(&prepared.dir, old_branch).await;
+                }
+                let _ = git::git_raw(repo_root, &["branch", "-D", "--", &prepared.branch], 15).await;
+                let restored = old_branch.clone();
+                let _ = self.mutate_task(old_task_id, |t| {
+                    if t.worktree_branch.is_none() && !restored.is_empty() {
+                        t.worktree_branch = Some(restored.clone());
+                    }
+                    Ok(())
+                });
+            }
+        }
     }
 
     /// `task/<id8>` worktree for one card; `None` means the session runs in the project dir.
@@ -112,6 +193,7 @@ impl TaskManagerEngine {
             return Some(PreparedWorktree {
                 dir: dir.to_string_lossy().to_string(),
                 branch,
+                origin: WorktreeOrigin::NewlyCreated { repo_root: root },
             });
         }
         // Branch/dir already exists (re-running the same card): reuse that worktree.
@@ -119,6 +201,7 @@ impl TaskManagerEngine {
             return Some(PreparedWorktree {
                 dir: dir.to_string_lossy().to_string(),
                 branch,
+                origin: WorktreeOrigin::ExistingOwn,
             });
         }
         None
@@ -141,11 +224,69 @@ impl TaskManagerEngine {
         agent_preset: Option<&str>,
     ) -> Result<StartExecutionResult> {
         let _guard = self.task_locks.lock(task_id).await;
+        self.start_execution_locked(task_id, agent_preset).await
+    }
+
+    /// Caller MUST hold `self.task_locks.lock(task_id)`.
+    async fn start_execution_locked(
+        &self,
+        task_id: &str,
+        agent_preset: Option<&str>,
+    ) -> Result<StartExecutionResult> {
         let task = self.load_task(task_id)?;
         let project = task
             .project
             .clone()
             .unwrap_or_else(|| task.directory.clone());
+        let seat_title = format!(
+            "{} · {}",
+            project.rsplit('/').next().unwrap_or(project.as_str()),
+            task.title.chars().take(24).collect::<String>()
+        );
+        // Check existing session reuse BEFORE allocating any new worktree (fixes B3/I1/I3).
+        if let Some(recorded) = task
+            .captain_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let existing_branch = task
+                .worktree_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref b) = existing_branch
+                && Path::new(&task.directory).exists()
+            {
+                let _ = Self::checkout_branch(&task.directory, b).await;
+            }
+            let brief = render::build_execution_brief(&task);
+            if self.deliver_to_session(recorded, &brief, None).await.is_ok() {
+                let session_id = recorded.to_string();
+                let (updated, ()) = self.mutate_task(task_id, |t| {
+                    t.status = Status::InProgress;
+                    t.execution_started_at = Some(now_ms());
+                    Ok(())
+                })?;
+                let _ = self
+                    .bridge
+                    .ensure_workspace_seat(EnsureWorkspaceSeatRequest {
+                        path: updated.directory.clone(),
+                        title: seat_title,
+                        session_ids: vec![session_id.clone()],
+                    })
+                    .await;
+                return Ok(StartExecutionResult {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    status: updated.status,
+                    directory: updated.directory,
+                    worktree_branch: existing_branch,
+                    reused_session: true,
+                });
+            }
+        }
         // A card that already owns a worktree keeps using it (never stacks a second one).
         let prepared = match task
             .worktree_branch
@@ -158,6 +299,7 @@ impl TaskManagerEngine {
                     Some(PreparedWorktree {
                         dir: task.directory.clone(),
                         branch: branch.to_string(),
+                        origin: WorktreeOrigin::ExistingOwn,
                     })
                 } else {
                     self.prepare_worktree(&project, task_id).await
@@ -170,11 +312,6 @@ impl TaskManagerEngine {
             .map(|w| w.dir.clone())
             .unwrap_or_else(|| project.clone());
         let _ = tokio::fs::create_dir_all(&workdir).await;
-        let seat_title = format!(
-            "{} · {}",
-            project.rsplit('/').next().unwrap_or(project.as_str()),
-            task.title.chars().take(24).collect::<String>()
-        );
         let _ = self
             .bridge
             .ensure_workspace_seat(EnsureWorkspaceSeatRequest {
@@ -193,42 +330,11 @@ impl TaskManagerEngine {
         };
         let brief = render::build_execution_brief(&brief_task);
         let branch = prepared.as_ref().map(|w| w.branch.clone());
-        // Keep the recorded session when it still accepts deliveries (fixes I1/I3).
-        if let Some(recorded) = task
-            .captain_session_id
-            .as_deref()
+        let preset = agent_preset
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && self.deliver_to_session(recorded, &brief, None).await.is_ok()
-        {
-            let session_id = recorded.to_string();
-            let (updated, ()) = self.mutate_task(task_id, |t| {
-                t.status = Status::InProgress;
-                t.execution_started_at = Some(now_ms());
-                t.directory = workdir.clone();
-                if let Some(b) = &branch {
-                    t.worktree_branch = Some(b.clone());
-                }
-                Ok(())
-            })?;
-            let _ = self
-                .bridge
-                .ensure_workspace_seat(EnsureWorkspaceSeatRequest {
-                    path: workdir.clone(),
-                    title: seat_title,
-                    session_ids: vec![session_id.clone()],
-                })
-                .await;
-            return Ok(StartExecutionResult {
-                task_id: task_id.to_string(),
-                session_id,
-                status: updated.status,
-                directory: updated.directory,
-                worktree_branch: branch,
-                reused_session: true,
-            });
-        }
-        let preset = agent_preset.unwrap_or(DEFAULT_EXEC_PRESET).to_string();
+            .unwrap_or(DEFAULT_EXEC_PRESET)
+            .to_string();
         let created = match self
             .bridge
             .create_session(CreateSessionRequest {
@@ -240,7 +346,7 @@ impl TaskManagerEngine {
         {
             Ok(resp) => resp,
             // Preset not declared by this composition: fall back to the full tool set.
-            Err(_) => self
+            Err(_) => match self
                 .bridge
                 .create_session(CreateSessionRequest {
                     session_id: None,
@@ -248,15 +354,24 @@ impl TaskManagerEngine {
                     agent_preset: "all".to_string(),
                 })
                 .await
-                .map_err(|_| {
-                    OrchestratorError::new(
+            {
+                Ok(resp) => resp,
+                Err(_) => {
+                    if let Some(w) = prepared.as_ref() {
+                        self.rollback_worktree(w).await;
+                    }
+                    return Err(OrchestratorError::new(
                         ErrorCode::CreationFailed,
                         "the execution session could not be created",
-                    )
-                })?,
+                    ));
+                }
+            },
         };
         let session_id = created.session_id;
         if session_id.trim().is_empty() {
+            if let Some(w) = prepared.as_ref() {
+                self.rollback_worktree(w).await;
+            }
             return Err(OrchestratorError::new(
                 ErrorCode::DeliveryUnavailable,
                 "the execution session was created without a session id",
@@ -274,15 +389,16 @@ impl TaskManagerEngine {
                 })
                 .await;
         }
-        // Deliver first, persist after: a failed delivery must not fake `in-progress` (fixes I3).
-        self.deliver_to_session(&session_id, &brief, None)
-            .await
-            .map_err(|e| {
-                OrchestratorError::new(
-                    ErrorCode::DeliveryUnavailable,
-                    format!("the execution session could not be briefed: {}", e.message),
-                )
-            })?;
+        // Deliver first, persist after: a failed delivery must not fake `in-progress` or leak a worktree (fixes I3).
+        if let Err(e) = self.deliver_to_session(&session_id, &brief, None).await {
+            if let Some(w) = prepared.as_ref() {
+                self.rollback_worktree(w).await;
+            }
+            return Err(OrchestratorError::new(
+                ErrorCode::DeliveryUnavailable,
+                format!("the execution session could not be briefed: {}", e.message),
+            ));
+        }
         let stamp = now_ms();
         let (updated, ()) = self.mutate_task(task_id, |t| {
             t.status = Status::InProgress;
@@ -336,7 +452,8 @@ impl TaskManagerEngine {
         if key.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "category must be a non-empty string"));
         }
-        let _guard = self.category_locks.lock(key).await;
+        let _cat_guard = self.category_locks.lock(key).await;
+        let _task_guard = self.task_locks.lock(task_id).await;
         let task = self.load_task(task_id)?;
         let registry = self.store.load_captains()?;
         let entry = registry.get(key).cloned();
@@ -408,7 +525,7 @@ impl TaskManagerEngine {
         })?;
         let persona = render::build_charter_persona(key, &charter_text, &task);
         let deny: Vec<String> = MANAGEMENT_TOOL_NAMES.iter().map(|s| s.to_string()).collect();
-        if let Err(e) = self
+        let started = match self
             .bridge
             .subagent_start(SubagentStartRequest {
                 manager_session_id: manager.to_string(),
@@ -416,19 +533,47 @@ impl TaskManagerEngine {
                 persona,
                 deny_tools: deny,
                 child_id: Some(child_id.clone()),
+                label: Some(format!("队长·{key}")),
             })
             .await
         {
-            self.swap_captain(k.clone(), child_id.clone(), c.clone())
-                .await;
-            return Err(OrchestratorError::new(
-                ErrorCode::CreationFailed,
-                format!("creating captain session for {k} failed: {}", e.message),
-            ));
+            Ok(resp) => resp,
+            Err(e) => {
+                self.swap_captain(k.clone(), child_id.clone(), c.clone())
+                    .await;
+                let code = match e.code {
+                    ErrorCode::ManagerAgentRequired | ErrorCode::DeliveryUnavailable => e.code,
+                    _ => ErrorCode::CreationFailed,
+                };
+                return Err(OrchestratorError::new(
+                    code,
+                    format!("creating captain session for {k} failed: {}", e.message),
+                ));
+            }
+        };
+        let captain_session_id = {
+            let returned = started.session_id.trim();
+            if returned.is_empty() {
+                child_id.clone()
+            } else {
+                returned.to_string()
+            }
+        };
+        if captain_session_id != child_id {
+            let actual = captain_session_id.clone();
+            let reserved = child_id.clone();
+            let _ = self.store.mutate_captains(|reg| {
+                if let Some(rec) = reg.get_mut(&k)
+                    && rec.session_id.as_deref() == Some(reserved.as_str())
+                {
+                    rec.session_id = Some(actual.clone());
+                }
+                Ok(())
+            });
         }
         let (updated, round) = self.mutate_task(task_id, |t| {
             t.category = Some(k.clone());
-            t.captain_session_id = Some(child_id.clone());
+            t.captain_session_id = Some(captain_session_id.clone());
             t.dispatch_round += 1;
             t.status = Status::InProgress;
             t.execution_started_at = Some(stamp);
@@ -437,7 +582,7 @@ impl TaskManagerEngine {
         Ok(AssignResult {
             task_id: updated.id,
             category: k,
-            captain_session_id: child_id,
+            captain_session_id,
             dispatch_round: round,
             created: true,
             charter: charter_text,
@@ -469,7 +614,7 @@ impl TaskManagerEngine {
             .captain_session_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && task.category.as_deref().is_some_and(|c| !c.trim().is_empty()))
+            .filter(|s| !s.is_empty())
         else {
             return Err(OrchestratorError::new(
                 ErrorCode::NotDispatched,
@@ -551,7 +696,11 @@ impl TaskManagerEngine {
         };
         for task in stale {
             let _guard = self.task_locks.lock(&task.id).await;
-            let live = self.load_task(&task.id)?;
+            let live = match self.load_task(&task.id) {
+                Ok(t) => t,
+                Err(e) if e.code == ErrorCode::TaskNotFound => continue,
+                Err(e) => return Err(e),
+            };
             if live.status != Status::InProgress {
                 report.left += 1;
                 continue;
@@ -561,15 +710,11 @@ impl TaskManagerEngine {
                 r.at >= live.execution_started_at.unwrap_or(0) && r.status != Some(Status::Problem)
             });
             if produced.is_some() {
-                let evidence: Vec<String> = produced
-                    .and_then(|r| r.evidence.clone())
-                    .unwrap_or_default();
                 let _ = self.mutate_task(&live.id, |t| {
                     t.status = Status::WaitingCheck;
                     Ok(())
                 });
-                let _ = evidence;
-                self.open_test_round(&live.id, true).await?;
+                let _ = self.open_test_round(&live.id, true).await?;
                 report.to_waiting_check += 1;
                 continue;
             }
@@ -578,20 +723,25 @@ impl TaskManagerEngine {
                 .captain_session_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            ;
+                .filter(|s| !s.is_empty());
             if let Some(session) = recorded {
-                let probe = self.bridge.probe_session(session.to_string()).await;
-                let still_busy = match probe {
-                    Ok(p) if p.live => p
-                        .last_activity_ms
-                        .map(|at| now_ms() - at < idle_ms)
-                        .unwrap_or(true),
-                    _ => false,
-                };
-                if still_busy {
-                    report.left += 1;
-                    continue;
+                match self.bridge.probe_session(session.to_string()).await {
+                    Ok(p) if p.live => {
+                        let still_busy = p
+                            .last_activity_ms
+                            .map(|at| now_ms() - at < idle_ms)
+                            .unwrap_or(true);
+                        if still_busy {
+                            report.left += 1;
+                            continue;
+                        }
+                    }
+                    Ok(_) => {}
+                    // Transient host-probe errors must not falsely mark a running task dead.
+                    Err(_) => {
+                        report.left += 1;
+                        continue;
+                    }
                 }
             }
             // I2: commits OR uncommitted files both count as output (cwd mode included).
@@ -631,13 +781,13 @@ impl TaskManagerEngine {
                         evidence: Some(vec![
                             format!("分支 {branch_label}"),
                             format!("提交 {} / 改动 {} 行", output.ahead_commits, output.dirty_lines),
-                           format!("目录 {}", t.directory),
+                            format!("目录 {}", t.directory),
                         ]),
                         status: None,
                     });
                     Ok(())
                 });
-                self.open_test_round(&live.id, true).await?;
+                let _ = self.open_test_round(&live.id, true).await?;
                 report.to_waiting_check += 1;
                 continue;
             }
@@ -646,7 +796,7 @@ impl TaskManagerEngine {
                     t.auto_retries = Some(t.auto_retries.unwrap_or(0) + 1);
                     Ok(())
                 });
-                if self.start_execution(&live.id, None).await.is_ok() {
+                if self.start_execution_locked(&live.id, None).await.is_ok() {
                     report.retried += 1;
                     continue;
                 }

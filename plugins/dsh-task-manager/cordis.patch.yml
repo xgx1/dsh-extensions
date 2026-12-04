@@ -1,7 +1,8 @@
 # dsh-task-manager bundle patch: inserts the plugin row into the web
-# profile roster. The node half (exports ".") is an empty loader entry; the
-# `dsh.client` declaration in package.json makes the browser half (exports
-# "./client") load in the web GUI.
+# profile roster. The node half (exports ".") leases the Rust core, publishes
+# the `taskManager` service, mounts the 18 HTTP routes and drives reconcile;
+# the `dsh.client` declaration in package.json loads the browser half (exports
+# "./client") in the web GUI.
 - insert:
     - id: dsh-task-manager
       name: 'dsh-task-manager'

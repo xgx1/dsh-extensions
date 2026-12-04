@@ -80,8 +80,7 @@ impl Store {
     }
 
     pub fn load_tasks(&self) -> Result<Vec<TaskRecord>> {
-        let conn = self.lock_conn()?;
-        let raw = read_doc_conn(&conn, "tasks")?;
+        let raw = self.read_doc("tasks")?;
         parse_tasks_doc(raw.as_deref())
     }
 
@@ -93,8 +92,7 @@ impl Store {
     }
 
     pub fn load_captains(&self) -> Result<CaptainRegistryData> {
-        let conn = self.lock_conn()?;
-        let raw = read_doc_conn(&conn, "captains")?;
+        let raw = self.read_doc("captains")?;
         parse_captains_doc(raw.as_deref())
     }
 
@@ -106,8 +104,7 @@ impl Store {
     }
 
     pub fn load_console(&self) -> Result<ConsoleState> {
-        let conn = self.lock_conn()?;
-        let raw = read_doc_conn(&conn, "console")?;
+        let raw = self.read_doc("console")?;
         parse_console_doc(raw.as_deref())
     }
 
@@ -119,37 +116,47 @@ impl Store {
     }
 
     pub fn load_settings(&self) -> Result<TaskSettings> {
-        let conn = self.lock_conn()?;
-        let raw = read_doc_conn(&conn, "settings")?;
+        let raw = self.read_doc("settings")?;
         parse_settings_doc(raw.as_deref())
     }
 
     pub fn save_settings(&self, settings: &TaskSettings) -> Result<TaskSettings> {
         let normalized = canonicalize_settings(settings)?;
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| db_err("begin immediate transaction", e))?;
-        write_doc_tx(&tx, "settings", &normalized)?;
-        tx.commit().map_err(|e| db_err("commit settings", e))?;
-        Ok(normalized)
+        with_blocking(|| {
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| db_err("begin immediate transaction", e))?;
+            write_doc_tx(&tx, "settings", &normalized)?;
+            tx.commit().map_err(|e| db_err("commit settings", e))?;
+            Ok(normalized)
+        })
     }
 
     pub fn mutate_settings<R, F>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut TaskSettings) -> Result<R>,
     {
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| db_err("begin immediate transaction", e))?;
-        let raw = read_doc_tx(&tx, "settings")?;
-        let mut state = parse_settings_doc(raw.as_deref())?;
-        let out = f(&mut state)?;
-        let normalized = canonicalize_settings(&state)?;
-        write_doc_tx(&tx, "settings", &normalized)?;
-        tx.commit().map_err(|e| db_err("commit settings", e))?;
-        Ok(out)
+        with_blocking(|| {
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| db_err("begin immediate transaction", e))?;
+            let raw = read_doc_tx(&tx, "settings")?;
+            let mut state = parse_settings_doc(raw.as_deref())?;
+            let out = f(&mut state)?;
+            let normalized = canonicalize_settings(&state)?;
+            write_doc_tx(&tx, "settings", &normalized)?;
+            tx.commit().map_err(|e| db_err("commit settings", e))?;
+            Ok(out)
+        })
+    }
+
+    fn read_doc(&self, kind: &str) -> Result<Option<String>> {
+        with_blocking(|| {
+            let conn = self.lock_conn()?;
+            read_doc_conn(&conn, kind)
+        })
     }
 
     fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -164,16 +171,18 @@ impl Store {
         P: FnOnce(Option<&str>) -> Result<T>,
         F: FnOnce(&mut T) -> Result<R>,
     {
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| db_err("begin immediate transaction", e))?;
-        let raw = read_doc_tx(&tx, kind)?;
-        let mut state = parse(raw.as_deref())?;
-        let out = f(&mut state)?;
-        write_doc_tx(&tx, kind, &state)?;
-        tx.commit().map_err(|e| db_err("commit transaction", e))?;
-        Ok(out)
+        with_blocking(|| {
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| db_err("begin immediate transaction", e))?;
+            let raw = read_doc_tx(&tx, kind)?;
+            let mut state = parse(raw.as_deref())?;
+            let out = f(&mut state)?;
+            write_doc_tx(&tx, kind, &state)?;
+            tx.commit().map_err(|e| db_err("commit transaction", e))?;
+            Ok(out)
+        })
     }
 }
 
@@ -282,8 +291,19 @@ fn read_doc_tx(tx: &Transaction<'_>, kind: &str) -> Result<Option<String>> {
     .map_err(|e| db_err("read doc", e))
 }
 
+/// Offload blocking SQLite work off Tokio's multi-threaded async worker pool.
+fn with_blocking<R>(f: impl FnOnce() -> R) -> R {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 fn write_doc_tx<T: serde::Serialize>(tx: &Transaction<'_>, kind: &str, value: &T) -> Result<()> {
-    let body = serde_json::to_string_pretty(value).map_err(|e| {
+    let body = serde_json::to_string(value).map_err(|e| {
         OrchestratorError::new(
             ErrorCode::InternalError,
             format!("failed to serialize docs.{kind}: {e}"),
@@ -686,8 +706,7 @@ mod tests {
         let captains = store.load_captains().unwrap();
         let console = store.load_console().unwrap();
         let settings = store.load_settings().unwrap();
-        // Only schema/round-trip is asserted: the dev instance rewrites these documents at runtime.
-        assert!(!tasks.is_empty(), "expected copied dev DB to contain tasks");
+        // Only schema/round-trip is asserted: the dev instance rewrites (and may clear) tasks at runtime.
         for task in &tasks {
             assert!(!task.id.is_empty(), "every stored task keeps its id");
         }
@@ -763,5 +782,22 @@ mod tests {
         assert_eq!(store.load_captains().unwrap_err().code, ErrorCode::InternalError);
         assert_eq!(store.load_console().unwrap_err().code, ErrorCode::InternalError);
         assert_eq!(store.load_settings().unwrap_err().code, ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn stored_docs_use_compact_json_without_pretty_newlines() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        store
+            .mutate_tasks(|tasks| {
+                tasks.push(sample_task("compact-1", Some("ops")));
+                Ok(())
+            })
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let raw: String = conn
+            .query_row("SELECT body FROM docs WHERE kind = 'tasks'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!raw.contains('\n'), "stored blob should be compact JSON: {raw}");
     }
 }

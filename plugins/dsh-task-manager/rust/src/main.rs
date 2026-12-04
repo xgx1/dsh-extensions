@@ -109,9 +109,10 @@ async fn run() -> std::result::Result<(), String> {
     let dir = state_dir(&process_env()).map_err(|e| e.message)?;
     let process_cwd = std::env::current_dir().map_err(|e| format!("cwd unavailable: {e}"))?;
     let store = Store::open(&dir).map_err(|e| e.message)?;
+    let env = process_env();
     let cfg = EngineConfig {
         process_cwd,
-        home_dir: dsh_home(&process_env()),
+        home_dir: env_var(&env, "HOME").map(PathBuf::from),
     };
     let store = Arc::new(store);
     let state_dir_owned = store.state_dir().to_path_buf();

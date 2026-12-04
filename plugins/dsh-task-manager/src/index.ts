@@ -34,13 +34,26 @@ interface IncomingResponse {
   headers: Array<[string, string]>;
 }
 
-/** Read the request body as text, capped by the core's own limit. */
+/** Mirrors the Rust router's `MAX_BODY_BYTES` (1 MB) so oversized requests stop in Node. */
+const MAX_BODY_BYTES = 1_000_000;
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super('request body is too large');
+  }
+}
+
+/** Read the request body as text, failing fast once `MAX_BODY_BYTES` is exceeded. */
 async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    total += buf.byteLength;
+    if (total > MAX_BODY_BYTES) throw new BodyTooLargeError();
+    chunks.push(buf);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks, total).toString('utf8');
 }
 
 /** Register one forwarder: TS collects the request bytes, the core answers them. */
@@ -50,8 +63,15 @@ function forwarder(core: CoreClient) {
     let body = '';
     try {
       body = await readBody(req);
-    } catch {
-      body = '';
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        res.writeHead(413, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ error: 'request body is too large', code: 'PAYLOAD_TOO_LARGE' }));
+        return;
+      }
+      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ error: 'failed to read request body', code: 'INVALID_INPUT' }));
+      return;
     }
     const accept = typeof req.headers['accept'] === 'string' ? req.headers['accept'] : undefined;
     try {

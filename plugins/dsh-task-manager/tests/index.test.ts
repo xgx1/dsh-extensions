@@ -9,7 +9,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/index.ts'
-import { resolveCoreBin } from '../src/core.ts'
+import { CoreClient, resolveCoreBin } from '../src/core.ts'
 import { TASK_MANAGER_SERVICE } from '../src/service.ts'
 
 const bin = resolveCoreBin();
@@ -107,7 +107,7 @@ suite('host bundle 入口', () => {
     // Injection is still wired for a late-mounting webServer; it must not double-register.
     expect(fake.injections).toEqual([['webServer']]);
     expect(fake.routes).toHaveLength(18);
-    await fake.disposers[0]?.();
+    for (const disposer of fake.disposers) disposer?.();
   });
 
   it('e2 转发器把核心的状态码、content-type 与额外头原样交给浏览器', async () => {
@@ -127,7 +127,7 @@ suite('host bundle 入口', () => {
     // The GUI must never cache task state between polls.
     expect(status.headers?.['cache-control']).toBe('no-store');
     expect(JSON.parse(status.body ?? '{}')).toMatchObject({ tasks: [], projects: [] });
-    await fake.disposers[0]?.();
+    for (const disposer of fake.disposers) disposer?.();
   });
 
   it('e3 核心自身的失败按 code/status 映射成 JSON 错误，而不是断连接', async () => {
@@ -146,7 +146,7 @@ suite('host bundle 入口', () => {
 
     expect(status.code).toBe(404);
     expect(JSON.parse(status.body ?? '{}')).toMatchObject({ code: 'TASK_NOT_FOUND' });
-    await fake.disposers[0]?.();
+    for (const disposer of fake.disposers) disposer?.();
   });
 
   it('e4 reconcile 定时器按 3 分钟发 POST（GET 会改库），并在销毁时清掉', async () => {
@@ -155,19 +155,81 @@ suite('host bundle 入口', () => {
     const fake = fakeCtx();
     const interval = vi.spyOn(globalThis, 'setInterval');
     const clear = vi.spyOn(globalThis, 'clearInterval');
+    const callSpy = vi.spyOn(CoreClient.prototype, 'call');
     try {
       await apply(fake.ctx as never, { stateDir });
       expect(interval).toHaveBeenCalledTimes(1);
       expect(interval.mock.calls[0]?.[1]).toBe(180_000);
-      // Fire once with fake timers semantics: the callback must issue a POST, not a GET.
+      callSpy.mockClear();
+      // Actually fire the timer callback and verify it sends a POST to /reconcile!
+      const cb = interval.mock.calls[0]?.[0] as (() => void) | undefined;
+      expect(typeof cb).toBe('function');
+      cb?.();
+      expect(callSpy).toHaveBeenCalledWith('http.handle', {
+        method: 'POST',
+        path: '/plugins/dsh-task-manager/reconcile',
+        query: '',
+        body: '',
+      });
+      // Wait for the in-flight reconcile call to settle before disposing the child.
+      await Promise.resolve(callSpy.mock.results[0]?.value);
       const timerEffect = fake.effects.indexOf('task-manager: reconcile timer');
       expect(timerEffect).toBeGreaterThan(0);
       const disposer = fake.disposers[timerEffect] as (() => void) | undefined;
       disposer?.();
       expect(clear).toHaveBeenCalled();
     } finally {
+      callSpy.mockRestore();
       interval.mockRestore();
       clear.mockRestore();
+      for (const disposer of fake.disposers) disposer?.();
+    }
+  });
+
+  it('e5 请求体超 1MB 在 Node 层立即返 413，流错误返 400（不打进 Rust 核心）', async () => {
+    const stateDir = await mkdtemp(join('/tmp', 'task-manager-host5-'));
+    scratch.push(stateDir);
+    const fake = fakeCtx();
+    const callSpy = vi.spyOn(CoreClient.prototype, 'call');
+    try {
+      await apply(fake.ctx as never, { stateDir });
+      const createRoute = fake.routes.find((route) => route.path.endsWith('/create'));
+      expect(createRoute).toBeDefined();
+      callSpy.mockClear();
+
+      // Oversized body (> 1_000_000 bytes) fails fast in Node with 413.
+      const bigReq = {
+        method: 'POST',
+        url: '/plugins/dsh-task-manager/create',
+        headers: {},
+        async *[Symbol.asyncIterator]() {
+          yield Buffer.alloc(600_000, 0x61);
+          yield Buffer.alloc(600_000, 0x62);
+        },
+      };
+      const status413: { code?: number; headers?: Record<string, string>; body?: string } = {};
+      await createRoute?.handler(bigReq, fakeExchange(status413).res);
+      expect(status413.code).toBe(413);
+      expect(JSON.parse(status413.body ?? '{}')).toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
+      expect(callSpy).not.toHaveBeenCalled();
+
+      // Stream read error returns 400 instead of silently forwarding empty body.
+      const brokenReq = {
+        method: 'POST',
+        url: '/plugins/dsh-task-manager/create',
+        headers: {},
+        async *[Symbol.asyncIterator]() {
+          yield Buffer.from('{', 'utf8');
+          throw new Error('ECONNRESET');
+        },
+      };
+      const status400: { code?: number; headers?: Record<string, string>; body?: string } = {};
+      await createRoute?.handler(brokenReq, fakeExchange(status400).res);
+      expect(status400.code).toBe(400);
+      expect(JSON.parse(status400.body ?? '{}')).toMatchObject({ code: 'INVALID_INPUT' });
+      expect(callSpy).not.toHaveBeenCalled();
+    } finally {
+      callSpy.mockRestore();
       for (const disposer of fake.disposers) disposer?.();
     }
   });

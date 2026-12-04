@@ -2,20 +2,30 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   ApiError,
   DICTS,
+  UNASSIGNED_PROJECT,
   UNCATEGORIZED,
   apply,
   autoTitle,
   buildContextUrl,
+  buildCreatePayload,
+  buildProjectGroups,
+  createPollGuard,
   filterTasks,
   formatRelativeTime,
+  hasOpenQuestions,
+  installStyles,
   parseApiError,
   readActiveSessionId,
   resetClientModuleState,
+  resolveCategoryFilter,
   resolveLocaleId,
   shortPath,
+  shouldShowReplyBox,
   validateNewTaskForm,
+  wrapMarkdownTables,
   type ClientContext,
   type LocaleSnapshot,
+  type ProjectSummary,
   type Task,
 } from '../src/client/index.tsx'
 
@@ -63,6 +73,7 @@ describe('DICTS (locale parity and copy hygiene)', () => {
   it('keeps English waiting-check terminology consistent and includes key entries', () => {
     expect(DICTS.en.statusWaitingCheck).toBe('Waiting for check')
     expect(DICTS.en.needsFinalReviewHint).toContain('Waiting for check')
+    expect(DICTS.en.needsFinalReviewHint.toLowerCase()).toContain('merge')
     expect(DICTS.en.testDocHint).toContain('Waiting for check')
     expect(DICTS.en.testDocEmpty).toContain('Waiting for check')
     expect(DICTS.en.projectPath).toBeTruthy()
@@ -317,5 +328,183 @@ describe('locale, sessionId, autoTitle, and plugin lifecycle', () => {
     for (const dispose of disposers) dispose()
     expect(localeListeners.size).toBe(0)
     expect(formatRelativeTime(1_700_000_000_000 - 10_000, undefined, 1_700_000_000_000)).toBe('现在')
+  })
+})
+
+describe('C3 & B6 client functional regressions', () => {
+  it('[C3] buildCreatePayload always includes target repo directory for new-worktree', () => {
+    const fromRepoRoot = buildCreatePayload({
+      title: 'Worktree feature',
+      content: 'Implement feature in worktree',
+      runMode: 'new-worktree',
+      directory: '',
+      worktreeBranch: 'feature/dracula',
+      worktreePath: '',
+      needsFinalReview: true,
+      situation: 'complex',
+      sessionId: 'session-abc',
+      context: { repoRoot: '/home/sx/repo', currentDir: '/home/sx/repo/sub' },
+    })
+    expect(fromRepoRoot.directory).toBe('/home/sx/repo')
+    expect(fromRepoRoot.worktreeBranch).toBe('feature/dracula')
+    expect(fromRepoRoot.runMode).toBe('new-worktree')
+
+    const fromCurrentDirFallback = buildCreatePayload({
+      title: 'Fallback dir',
+      content: 'Fallback to currentDir when repoRoot is null',
+      runMode: 'new-worktree',
+      directory: '',
+      worktreeBranch: 'feature/fallback',
+      worktreePath: '',
+      needsFinalReview: false,
+      situation: '',
+      context: { repoRoot: null, currentDir: '/home/sx/work' },
+    })
+    expect(fromCurrentDirFallback.directory).toBe('/home/sx/work')
+
+    const explicitOverride = buildCreatePayload({
+      title: 'Override repo',
+      content: 'Use overridden git repo',
+      runMode: 'new-worktree',
+      directory: ' /home/sx/other-repo ',
+      worktreeBranch: 'feature/override',
+      worktreePath: '',
+      needsFinalReview: false,
+      situation: '',
+      context: { repoRoot: '/home/sx/repo', currentDir: '/home/sx/repo' },
+    })
+    expect(explicitOverride.directory).toBe('/home/sx/other-repo')
+  })
+
+  it('[C3] validateNewTaskForm validates repository directory for new-worktree', () => {
+    const base = {
+      content: 'Task body',
+      runMode: 'new-worktree' as const,
+      directory: '/home/sx/repo',
+      worktreeBranch: 'feature/ok',
+      worktreePath: '',
+    }
+    expect(validateNewTaskForm({ ...base, directory: '   ' })).toBe('validationDirectoryRequired')
+    expect(validateNewTaskForm({ ...base, directory: 'relative/repo' })).toBe('validationDirectoryAbsolute')
+    expect(validateNewTaskForm(base)).toBeNull()
+  })
+
+  it('[B6] resolveCategoryFilter resets stale categories to empty string', () => {
+    const tasks = [
+      makeTask({ id: 't1', category: 'frontend' }),
+      makeTask({ id: 't2', category: 'backend' }),
+    ]
+    expect(resolveCategoryFilter('frontend', tasks)).toBe('frontend')
+    expect(resolveCategoryFilter('deleted-cat', tasks)).toBe('')
+    expect(resolveCategoryFilter(UNCATEGORIZED, tasks)).toBe('')
+    expect(resolveCategoryFilter(UNCATEGORIZED, [...tasks, makeTask({ id: 't3' })])).toBe(UNCATEGORIZED)
+    expect(resolveCategoryFilter('', tasks)).toBe('')
+  })
+
+  it('[B6] buildProjectGroups preserves unassigned GUI tasks and merges server projects', () => {
+    const tasks: Task[] = [
+      makeTask({ id: 'assigned-1', project: '/home/sx/proj-a', directory: '/home/sx/proj-a', status: 'in-progress', updatedAt: 200 }),
+      makeTask({ id: 'gui-1', directory: '/home/sx/local-gui', status: 'not-started', updatedAt: 300 }),
+    ]
+    const serverProjects: ProjectSummary[] = [
+      { project: '/home/sx/proj-a', total: 1, active: 1, openQuestions: 0, waitingCheck: 0, problem: 0, done: 0, latestUpdatedAt: 200 },
+      { project: '/home/sx/local-gui', total: 1, active: 1, openQuestions: 0, waitingCheck: 0, problem: 0, done: 0, latestUpdatedAt: 300 },
+      { project: '/home/sx/server-only', total: 2, active: 1, openQuestions: 1, waitingCheck: 1, problem: 0, done: 1, latestUpdatedAt: 100 },
+    ]
+    const groups = buildProjectGroups(tasks, serverProjects)
+    expect(groups.map((g) => g.key)).toEqual([UNASSIGNED_PROJECT, '/home/sx/proj-a', '/home/sx/server-only'])
+    const unassigned = groups.find((g) => g.key === UNASSIGNED_PROJECT)
+    expect(unassigned?.isUnassigned).toBe(true)
+    expect(unassigned?.tasks.map((t) => t.id)).toEqual(['gui-1'])
+
+    const filteredUnassigned = filterTasks(tasks, { projectFilter: UNASSIGNED_PROJECT })
+    expect(filteredUnassigned.filtered.map((t) => t.id)).toEqual(['gui-1'])
+  })
+
+  it('[B6] suppresses duplicate ReplyBox when an open question exists for AnswerBox', () => {
+    const withOpenQuestion = makeTask({
+      status: 'waiting-reply',
+      questions: [{ id: 'q1', text: 'Pick approach?', at: 10 }],
+    })
+    expect(hasOpenQuestions(withOpenQuestion)).toBe(true)
+    expect(shouldShowReplyBox(withOpenQuestion)).toBe(false)
+
+    const withAnsweredQuestion = makeTask({
+      status: 'waiting-reply',
+      questions: [{ id: 'q1', text: 'Pick approach?', at: 10, answer: { text: 'A', at: 20 } }],
+    })
+    expect(hasOpenQuestions(withAnsweredQuestion)).toBe(false)
+    expect(shouldShowReplyBox(withAnsweredQuestion)).toBe(true)
+
+    const inProgress = makeTask({ status: 'in-progress' })
+    expect(shouldShowReplyBox(inProgress)).toBe(false)
+  })
+
+  it('[B6] poll guard aborts in-flight polls and rejects stale responses after mutation', () => {
+    const guard = createPollGuard()
+    const poll1 = guard.begin()
+    expect(guard.isCurrent(poll1.seq, poll1.controller.signal)).toBe(true)
+    expect(poll1.controller.signal.aborted).toBe(false)
+
+    // Mutation (e.g. onDeleted / onStatusChange) invalidates & aborts poll1.
+    const invalidatedSeq = guard.invalidate()
+    expect(invalidatedSeq).toBeGreaterThan(poll1.seq)
+    expect(poll1.controller.signal.aborted).toBe(true)
+    expect(guard.isCurrent(poll1.seq, poll1.controller.signal)).toBe(false)
+
+    // Starting poll2 also aborts any prior poll3 when superseded.
+    const poll2 = guard.begin()
+    const poll3 = guard.begin()
+    expect(poll2.controller.signal.aborted).toBe(true)
+    expect(guard.isCurrent(poll2.seq, poll2.controller.signal)).toBe(false)
+    expect(guard.isCurrent(poll3.seq, poll3.controller.signal)).toBe(true)
+  })
+
+  it('wraps sanitized markdown tables in horizontal scroll containers', () => {
+    const html = '<p>Summary</p><table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>'
+    const wrapped = wrapMarkdownTables(html)
+    expect(wrapped).toContain('<div class="dsh-taskm-table-wrap"><table>')
+    expect(wrapped).toContain('</table></div>')
+  })
+
+  it('installs and cleanly disposes the plugin stylesheet', () => {
+    const nodes = new Map<string, { id: string; textContent: string; removed: boolean; remove: () => void }>()
+    const prevDocument = globalThis.document
+    ;(globalThis as unknown as { document: unknown }).document = {
+      getElementById: (id: string) => nodes.get(id) ?? null,
+      createElement: () => {
+        const node = {
+          id: '',
+          textContent: '',
+          removed: false,
+          remove() {
+            node.removed = true
+            nodes.delete(node.id)
+          },
+        }
+        return node
+      },
+      head: {
+        appendChild: (node: { id: string; textContent: string; removed: boolean; remove: () => void }) => {
+          nodes.set(node.id, node)
+        },
+      },
+    }
+    try {
+      const dispose = installStyles()
+      const installed = nodes.get('dsh-task-manager-styles')
+      expect(installed).toBeDefined()
+      expect(installed?.textContent).toContain('.dsh-taskm-main')
+      // Second call while mounted is a no-op.
+      const noopDispose = installStyles()
+      noopDispose()
+      expect(nodes.has('dsh-task-manager-styles')).toBe(true)
+      // Disposing original handle removes the style tag cleanly.
+      dispose()
+      expect(installed?.removed).toBe(true)
+      expect(nodes.has('dsh-task-manager-styles')).toBe(false)
+    } finally {
+      ;(globalThis as unknown as { document: unknown }).document = prevDocument
+    }
   })
 })

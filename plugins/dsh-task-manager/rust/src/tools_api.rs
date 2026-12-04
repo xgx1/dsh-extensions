@@ -84,6 +84,11 @@ fn obj(props: Vec<(&str, Value)>) -> Value {
     }
     serde_json::json!({ "type": "object", "additionalProperties": false, "properties": properties })
 }
+/// Top-level tool output schema: every tool carries a required `text` summary rendered to the model.
+fn out_obj(mut props: Vec<(&str, Value)>) -> Value {
+    props.push(("text", p_req("面向模型的摘要正文")));
+    obj(props)
+}
 fn spec(name: &str, description: &str, parameters: Value, output_schema: Value, role: ToolRole) -> ToolSpec {
     ToolSpec {
         name: name.to_string(),
@@ -141,9 +146,9 @@ fn p_claim_task_list() -> Value {
 
 pub fn tool_specs() -> Vec<ToolSpec> {
     vec![
-        spec("task_console_state", "查任务台的管理器注册表：全局大管理器是哪个会话、每个项目（git 仓库根）的项目管理器是哪个会话、以及各项目现有几张未关单的任务。", params(vec![]), obj(vec![
+        spec("task_console_state", "查任务台的管理器注册表：全局大管理器是哪个会话、每个项目（git 仓库根）的项目管理器是哪个会话、以及各项目现有几张未关单的任务。", params(vec![]), out_obj(vec![
             ("global", p_text("大管理器会话 id；尚未创建时缺失。")),
-            ("projects", serde_json::json!({ "type": "array", "items": obj(vec![
+            ("projects", serde_json::json!({ "type": "array", "required": true, "items": obj(vec![
                 ("project", p_req("项目主键")),
                 ("sessionId", p_req("项目管理器会话 id")),
                 ("open", p_int_req()),
@@ -156,7 +161,8 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             ("cwd", p_text("项目目录（原样传；host 会 git init）。")),
             ("title", p_text("短标题（40 字内）；省略时取正文首行。")),
             ("sources", p_arr("本单订阅的触发器键。")),
-        ]), obj(vec![
+            ("situation", p_text("任务情形：simple / complex / long-running。")),
+        ]), out_obj(vec![
             ("project", p_req("项目主键")),
             ("managerSessionId", p_req("项目管理器会话 id")),
             ("taskId", p_req("任务 id")),
@@ -166,7 +172,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         spec("task_project_sources", "改某个项目的触发器订阅（传空数组表示取消订阅）。", params(vec![
             ("project", p_req("项目主键：git 仓库根路径。")),
             ("sources", p_arr_req("订阅的触发器键；空数组表示取消订阅。")),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("project", p_req("项目主键")),
             ("sources", p_arr_req("当前订阅的触发器键")),
         ]), ToolRole::Management),
@@ -174,7 +180,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             ("taskId", p_req("任务 id。")),
             ("text", p_req("问题正文。")),
             ("recommendation", p_text("你推荐的答案。")),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("taskId", p_req("任务 id")),
             ("status", p_req("卡片当前状态")),
             ("openQuestions", p_int_req()),
@@ -183,14 +189,14 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             ("taskId", p_req("任务 id。")),
             ("text", p_req("下一步动作（动词开头）。")),
             ("decidedBy", serde_json::json!({ "type": "string", "enum": ["project-manager", "human"], "description": "谁裁决的；默认 project-manager。" })),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("taskId", p_req("任务 id")),
             ("nextSteps", p_int_req()),
         ]), ToolRole::Management),
         spec("task_start_execution", "给任务卡起执行会话（在任务工作区里干活，干完自己 task_report 回报）。已有执行会话就接着它跑。", params(vec![
             ("taskId", p_req("任务 id。")),
             ("agentPreset", p_text("执行会话的预设 id；省略用 task-exec。")),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("taskId", p_req("任务 id")),
             ("sessionId", p_req("执行会话 id")),
             ("status", p_req("卡片状态")),
@@ -201,7 +207,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             ("category", p_req("队长类别。")),
             ("charter", p_text("新类别的类别章程全文；仅创建新队长时生效。")),
             ("managerSessionId", p_text("派发父会话；缺省用你自己的会话。")),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("taskId", p_req("任务 id")),
             ("category", p_req("队长类别")),
             ("captainSessionId", p_req("队长会话 id")),
@@ -215,7 +221,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             ("directory", p_text("任务目录；缺省当前会话工作目录。")),
             ("needsFinalReview", p_bool("是否需用户终审后才能关单。")),
             ("situation", p_text("任务情形：simple / complex / long-running。")),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("id", p_req("任务 id")),
             ("title", p_req("任务标题")),
             ("status", p_status(true, "")),
@@ -225,7 +231,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         spec("task_set_status", "改任务卡状态。需终审的任务以执行会话身份关单会被拒绝（改用 task_report）。", params(vec![
             ("taskId", p_req("任务 id。")),
             ("status", p_status(true, "not-started|in-progress|waiting-reply|problem|waiting-check|done。")),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("id", p_req("任务 id")),
             ("title", p_req("任务标题")),
             ("status", p_status(true, "")),
@@ -233,17 +239,17 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         spec("task_list", "列出任务清单（可按类别/状态过滤，最近更新在前）。", params(vec![
             ("category", p_text("只列该队长类别的任务。")),
             ("status", p_status(false, "只列该状态的任务。")),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("total", p_int_req()),
             ("tasks", p_tasks_summary_list()),
         ]), ToolRole::Management),
         spec("task_nudge", "催一下执行会话/队长，附上卡片现状。不改状态。", params(vec![
             ("taskId", p_req("任务 id。")),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("taskId", p_req("任务 id")),
             ("lastNudgeAt", p_int_req()),
         ]), ToolRole::Management),
-        spec("task_claim", "领取派发给本会话的任务（你的工作队列）。完成后用 task_report 回报。", params(vec![]), obj(vec![
+        spec("task_claim", "领取派发给本会话的任务（你的工作队列）。完成后用 task_report 回报。", params(vec![]), out_obj(vec![
             ("tasks", p_claim_task_list()),
         ]), ToolRole::Exec),
         spec("task_report", "把「做了什么/结论/遗留」连同证据写回卡片并改状态。需终审任务的 done 会停在 waiting-check。", params(vec![
@@ -251,7 +257,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             ("status", p_status(true, "回报状态。")),
             ("text", p_req("报告正文：做了什么、结论、遗留。")),
             ("evidence", p_arr("证据（提交号、文件路径、日志行）。")),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("id", p_req("任务 id")),
             ("title", p_req("任务标题")),
             ("status", p_status(true, "")),
@@ -260,7 +266,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         spec("task_test_doc", "把人工测试文档写回任务卡（待测试阶段由执行会话交回）。", params(vec![
             ("taskId", p_req("任务 id。")),
             ("text", p_req("测试文档正文（Markdown）。")),
-        ]), obj(vec![
+        ]), out_obj(vec![
             ("id", p_req("任务 id")),
             ("at", p_int_req()),
         ]), ToolRole::Exec),
@@ -355,6 +361,7 @@ pub async fn call_tool(
             let sources = array_of("sources");
             let input = DispatchProjectInput {
                 text: required("text")?,
+                title: s("title"),
                 project: s("project").or_else(|| s("cwd")),
                 sources: (!sources.is_empty()).then_some(sources),
                 situation: s("situation"),
@@ -388,7 +395,7 @@ pub async fn call_tool(
         }
         "task_question" => {
             let task_id = required("taskId")?;
-            let question = engine.add_question(&task_id, &required("text")?, s("recommendation").as_deref())?;
+            let question = engine.add_question(&task_id, &required("text")?, s("recommendation").as_deref()).await?;
             let task = engine.load_task(&task_id)?;
             let open = task.questions.as_deref().map(|qs| qs.iter().filter(|q| q.answer.is_none()).count()).unwrap_or(0);
             let text = format!("已提问（{}）：{}。卡片转入 waiting-reply，等人答复。", short(&task_id), question.text);
@@ -481,7 +488,10 @@ pub async fn call_tool(
         }
         "task_list" => {
             let category = s("category");
-            let status = s("status").as_deref().and_then(Status::parse);
+            let status = match s("status") {
+                Some(raw) => Some(Status::parse(&raw).ok_or_else(bad_status)?),
+                None => None,
+            };
             let tasks: Vec<TaskRecord> = engine
                 .list()?
                 .into_iter()
@@ -493,17 +503,23 @@ pub async fn call_tool(
                 .iter()
                 .take(50)
                 .map(|t| {
-                    serde_json::json!({
-                        "id": t.id,
-                        "title": t.title,
-                        "status": t.status.as_str(),
-                        "category": t.category,
-                        "captainSessionId": t.captain_session_id,
-                        "dispatchRound": t.dispatch_round,
-                        "needsFinalReview": t.needs_final_review,
-                        "reportText": t.report.as_ref().map(|r| r.text.clone()),
-                        "directory": t.directory,
-                    })
+                    let mut row = serde_json::Map::new();
+                    row.insert("id".into(), Value::String(t.id.clone()));
+                    row.insert("title".into(), Value::String(t.title.clone()));
+                    row.insert("status".into(), Value::String(t.status.as_str().into()));
+                    if let Some(ref cat) = t.category {
+                        row.insert("category".into(), Value::String(cat.clone()));
+                    }
+                    if let Some(ref sid) = t.captain_session_id {
+                        row.insert("captainSessionId".into(), Value::String(sid.clone()));
+                    }
+                    row.insert("dispatchRound".into(), serde_json::json!(t.dispatch_round));
+                    row.insert("needsFinalReview".into(), Value::Bool(t.needs_final_review));
+                    if let Some(ref rep) = t.report {
+                        row.insert("reportText".into(), Value::String(rep.text.clone()));
+                    }
+                    row.insert("directory".into(), Value::String(t.directory.clone()));
+                    Value::Object(row)
                 })
                 .collect();
             let mut lines = Vec::new();

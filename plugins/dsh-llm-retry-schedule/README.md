@@ -28,7 +28,7 @@ DSH 宿主插件：**可配置的模型请求重试预算**（重试次数 + 每
 | `retryableCodes` | 未设（见下） | 显式设置后才覆盖 provider 路由声明的可重试码 |
 | `jitterRatio` | `0` | 0 = 严格按表；>0 时在每档上下按比例抖动 |
 
-可重试码的来源优先级：**行内 `retryableCodes` > provider 路由 `retryPolicy.retryableCodes` > 内置默认** `EMPTY_RESPONSE / RATE_LIMIT / SERVER / TIMEOUT / TRANSPORT / QUOTA`（与 `dsh-llm` 的默认策略一致）。
+可重试码的来源优先级：**行内 `retryableCodes` > provider 路由 `retryPolicy.retryableCodes` > 内置默认** `EMPTY_RESPONSE / INVALID_TOOL_ARGUMENTS / RATE_LIMIT / SERVER / TIMEOUT / TRANSPORT / QUOTA`（与 `dsh-llm` 的默认策略一致）。
 
 ## 机制
 
@@ -75,14 +75,14 @@ DSH 宿主插件：**可配置的模型请求重试预算**（重试次数 + 每
 安装（本机通用流程，`web` 换成目标 profile）：
 
 ```bash
-cd /home/sx/projects/MyAI/dsh-extensions/plugins/dsh-llm-retry-schedule
-nub install && nub run build            # 产出 lib/index.js（profile 只加载构建产物）
-dsh plugin --profile web add link:/home/sx/projects/MyAI/dsh-extensions/plugins/dsh-llm-retry-schedule
-# 再把 "dsh-llm-retry-schedule" 追加进 ~/.dsh/profiles/web/package.json 的 dsh.profile.bundles
+cd <path-to>/dsh-llm-retry-schedule
+nub install --prefer-offline && nub run build   # 产出 lib/index.js（profile 只加载构建产物）
+dsh plugin --profile web add link:<path-to>/dsh-llm-retry-schedule
+# 再把 "dsh-llm-retry-schedule" 追加进 <DSH_HOME>/profiles/web/package.json 的 dsh.profile.bundles
 dsh --profile web --dump-config | grep -A6 llm-retry-schedule   # 离线确认组合结果
 ```
 
-`dsh plugin` 只转发 pnpm，**不会**替你选 bundle；`dsh.profile.bundles` 必须自己加（或走 Web 侧栏 Plugins 页 / `plugin_manager` 工具）。base 层开了 HMR，所以配置改动即时生效；插件装卸由 loader 管理，无需重启 `dsh-web.service`。
+`dsh plugin` 只负责包依赖操作（`nub`），**不会**替你选 bundle；`dsh.profile.bundles` 必须自己加（或走 Web 侧栏 Plugins 页 / `plugin_manager` 工具）。base 层开了 HMR，所以配置改动即时生效；插件装卸由 loader 管理，无需重启 `dsh-web.service`。
 
 卸载：从 `dsh.profile.bundles` 移除该包名（或整行 `disabled: true`），再把依赖 `nub remove` 掉即可——官方 `llm-retry` 从头到尾都在，卸载后行为立刻回到指数退避。
 
@@ -106,5 +106,5 @@ nub run typecheck && nub run test && nub run build
 ## 已知限制
 
 - 计数与 `retryId` 只存在于进程内：profile 热重载会从 retry 1 重新开始（等待档位退回 5s），不会丢日志也不会重复写事件。
-- provider 路由若显式配了 `mode: 'always'`，本插件让官方策略先表态，因此那种路由走的是官方退避曲线，不是本表。
+- provider 路由若显式配了 `mode: 'always'`，本插件让官方策略先表态；若下游无人接管，则回落到本插件自身的可重试码集合与 `maxRetries` 预算（不会越过 `maxRetries` 或绕过可重试码检查）。
 - 预算用尽后交回链路，官方 `llm-retry` 可能再补几次它自己的重试（默认 5 次、500ms 起）——这是刻意的，用来保留上层策略的最后兜底。

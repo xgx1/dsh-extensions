@@ -1,7 +1,7 @@
 /**
- * tsdown config for dsh-task-manager: an empty node half (bundle row entry)
- * plus the browser client bundle, following the harness client bundle
- * contract (platform modules external via the loader table).
+ * tsdown config for dsh-task-manager: node entries (`index` host bundle +
+ * `tools` preset subpath) plus the browser client bundle, following the harness
+ * client bundle contract (platform modules external via the loader table).
  */
 import { defineConfig } from 'tsdown'
 

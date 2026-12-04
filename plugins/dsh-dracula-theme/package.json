@@ -1,7 +1,7 @@
 {
   "name": "dsh-dracula-theme",
-  "version": "0.1.0",
-  "description": "Dracula theme for the DSH web GUI: registers a `dracula` theme (Dracula official palette, code blocks via shiki css-variables) on the client theme service and selects it — a pure profile-bundle overlay, zero dsh source changes",
+  "version": "0.2.0",
+  "description": "Official WCAG-verified Dracula dark-mode design system for the DSH web GUI via ctx.theme.overrideTokens (with legacy register fallback) — pure profile-bundle overlay, zero dsh source changes",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

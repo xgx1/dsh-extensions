@@ -930,7 +930,7 @@ pub fn normalize_console_state(raw: &Value) -> ConsoleState {
     }
 }
 
-/// Apply a captain/human report to a task with final-review clamping.
+/// Apply a captain/execution report to a task with final-review clamping.
 pub fn apply_report_to_task(
     task: &mut TaskRecord,
     status: Status,
@@ -938,7 +938,19 @@ pub fn apply_report_to_task(
     evidence: Option<Vec<String>>,
     at: i64,
 ) -> (Status, bool) {
-    let clamped = task.needs_final_review && status == Status::Done;
+    apply_report_to_task_with_clamp(task, status, text, evidence, at, true)
+}
+
+/// Apply a report to a task, optionally clamping `done` -> `waiting-check` when `needs_final_review` is set.
+pub fn apply_report_to_task_with_clamp(
+    task: &mut TaskRecord,
+    status: Status,
+    text: String,
+    evidence: Option<Vec<String>>,
+    at: i64,
+    clamp_final_review: bool,
+) -> (Status, bool) {
+    let clamped = clamp_final_review && task.needs_final_review && status == Status::Done;
     let effective = if clamped { Status::WaitingCheck } else { status };
     let clean_evidence = evidence.and_then(|v| {
         let filtered: Vec<String> = v

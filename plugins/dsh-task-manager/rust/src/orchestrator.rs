@@ -15,7 +15,7 @@ use crate::render;
 use crate::store::Store;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 /// Per-key async mutex map; entries are Weak so idle keys never leak (fixes I6).
@@ -95,9 +95,9 @@ impl TaskManagerEngine {
     pub(crate) fn resolve_path(&self, raw: &str) -> PathBuf {
         let p = Path::new(raw);
         if p.is_absolute() {
-            lexical_normalize(p)
+            git::normalize_lexical(p)
         } else {
-            lexical_normalize(&self.cfg.process_cwd.join(p))
+            git::normalize_lexical(&self.cfg.process_cwd.join(p))
         }
     }
 
@@ -476,6 +476,24 @@ impl TaskManagerEngine {
             Ok(id.clone())
         })
     }
+    /// Merge a worktree task branch into its main worktree under `worktree_lock` when closing as `done`.
+    async fn merge_if_done(&self, task: &TaskRecord, target_status: Status) -> git::MergeOutcome {
+        if target_status != Status::Done {
+            return git::MergeOutcome::default();
+        }
+        let Some(branch) = task
+            .worktree_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        else {
+            return git::MergeOutcome::default();
+        };
+        let _serial = self.worktree_lock.lock().await;
+        let project = task.project.clone().map(PathBuf::from);
+        git::merge_task_branch(project.as_deref(), Path::new(&task.directory), branch).await
+    }
+
     pub async fn set_status(
         &self,
         task_id: &str,
@@ -495,18 +513,7 @@ impl TaskManagerEngine {
                 "this task needs a final human review: report done via task_report instead of setting status directly",
             ));
         }
-        let merge = match before
-            .worktree_branch
-            .as_deref()
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-        {
-            Some(branch) if status == Status::Done => {
-                let project = before.project.clone().map(PathBuf::from);
-                git::merge_task_branch(project.as_deref(), Path::new(&before.directory), branch).await
-            }
-            _ => git::MergeOutcome::default(),
-        };
+        let merge = self.merge_if_done(&before, status).await;
         let stamp = now_ms();
         let merged_commit = merge.merge_commit.clone();
         let merged_error = merge.merge_error.clone();
@@ -524,9 +531,11 @@ impl TaskManagerEngine {
             }
             Ok(prior)
         })?;
-        if task.status == Status::WaitingCheck && prior != Status::WaitingCheck {
-            self.open_test_round(task_id, true).await?;
-        }
+        let task = if task.status == Status::WaitingCheck && prior != Status::WaitingCheck {
+            self.open_test_round(task_id, true).await?
+        } else {
+            task
+        };
         Ok(task)
     }
 
@@ -562,19 +571,19 @@ impl TaskManagerEngine {
         Ok(task)
     }
 
-    pub(crate) async fn open_test_round(&self, task_id: &str, force_new_round: bool) -> Result<()> {
+    pub(crate) async fn open_test_round(&self, task_id: &str, force_new_round: bool) -> Result<TaskRecord> {
         let stamp = now_ms();
         let (task, brief) = self.mutate_task(task_id, |t| {
             let regenerated = render::apply_test_doc_for_round(t, stamp, force_new_round);
             Ok(if regenerated { Some(render::build_test_brief(t)) } else { None })
         })?;
-        let Some(brief) = brief else { return Ok(()) };
+        let Some(brief) = brief else { return Ok(task) };
         let already_briefed = task
             .test_started_at
             .is_some_and(|at| at >= task.report.as_ref().map(|r| r.at).unwrap_or(0));
         let session = task.captain_session_id.clone().unwrap_or_default();
         if already_briefed || session.is_empty() {
-            return Ok(());
+            return Ok(task);
         }
         if self
             .deliver_to_session(&session, &brief, task.console_session_id.as_deref())
@@ -582,13 +591,13 @@ impl TaskManagerEngine {
             .is_err()
         {
             // The execution session is gone: the doc stays on the card for its next owner.
-            return Ok(());
+            return Ok(task);
         }
-        let _ = self.mutate_task(task_id, |t| {
+        let (updated, ()) = self.mutate_task(task_id, |t| {
             t.test_started_at = Some(now_ms());
             Ok(())
         })?;
-        Ok(())
+        Ok(updated)
     }
 
     pub fn console_state(&self) -> Result<ConsoleState> {
@@ -684,9 +693,13 @@ impl TaskManagerEngine {
         let manager = self.ensure_manager_session(Some(&project), PROJECT_MANAGER_PRESET).await?;
         let stamp = now_ms();
         let sources = if clean_sources.is_empty() { None } else { Some(clean_sources) };
+        let title = match input.title.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() => t.to_string(),
+            _ => auto_title(body),
+        };
         let mut record = Self::build_record(
             Self::new_id(),
-            auto_title(body),
+            title,
             body.to_string(),
             RunMode::Cwd,
             project.clone(),
@@ -748,11 +761,12 @@ impl TaskManagerEngine {
             sources: wanted,
         })
     }
-    pub fn add_question(&self, task_id: &str, text: &str, recommendation: Option<&str>) -> Result<TaskQuestion> {
+    pub async fn add_question(&self, task_id: &str, text: &str, recommendation: Option<&str>) -> Result<TaskQuestion> {
         let body = text.trim();
         if body.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "question text is required"));
         }
+        let _guard = self.task_locks.lock(task_id).await;
         let question = TaskQuestion {
             id: Self::new_id(),
             text: body.to_string(),
@@ -765,7 +779,14 @@ impl TaskManagerEngine {
         };
         let q = question.clone();
         let (_, ()) = self.mutate_task(task_id, |t| {
+            if t.status == Status::Done {
+                return Err(OrchestratorError::new(
+                    ErrorCode::InvalidStatus,
+                    format!("task {task_id} is already done"),
+                ));
+            }
             t.questions.get_or_insert_with(Vec::new).push(q.clone());
+            t.status = Status::WaitingReply;
             Ok(())
         })?;
         Ok(question)
@@ -801,6 +822,7 @@ impl TaskManagerEngine {
         if body.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "an answer is required"));
         }
+        let _guard = self.task_locks.lock(task_id).await;
         // C4: blank/absent question id means "the first open question".
         let qid = question_id.map(str::trim).filter(|s| !s.is_empty());
         let stamp = now_ms();
@@ -856,9 +878,27 @@ impl TaskManagerEngine {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "report text is required"));
         }
         let _guard = self.task_locks.lock(task_id).await;
+        let before = self.load_task(task_id)?;
+        if before.captain_session_id.as_deref() != Some(caller) {
+            return Err(OrchestratorError::new(
+                ErrorCode::NotCaptain,
+                format!(
+                    "session {caller} is not the captain of task {task_id} (dispatched to {})",
+                    before.captain_session_id.as_deref().unwrap_or("nobody")
+                ),
+            ));
+        }
+        let effective_status = if before.needs_final_review && status == Status::Done {
+            Status::WaitingCheck
+        } else {
+            status
+        };
+        let merge = self.merge_if_done(&before, effective_status).await;
         let caller = caller.to_string();
         let body = body.to_string();
         let stamp = now_ms();
+        let merged_commit = merge.merge_commit.clone();
+        let merged_error = merge.merge_error.clone();
         let (task, prior) = self.mutate_task(task_id, |t| {
             if t.captain_session_id.as_deref() != Some(caller.as_str()) {
                 return Err(OrchestratorError::new(
@@ -870,12 +910,20 @@ impl TaskManagerEngine {
                 ));
             }
             let prior = t.status;
-            let _ = apply_report_to_task(t, status, body.clone(), evidence.clone(), stamp);
+            let (effective, _) = apply_report_to_task(t, status, body.clone(), evidence.clone(), stamp);
+            if effective == Status::Done {
+                if let Some(c) = &merged_commit {
+                    t.merge_commit = Some(c.clone());
+                }
+                t.merge_error = merged_error.clone();
+            }
             Ok(prior)
         })?;
-        if task.status == Status::WaitingCheck && prior != Status::WaitingCheck {
-            self.open_test_round(task_id, true).await?;
-        }
+        let task = if task.status == Status::WaitingCheck && prior != Status::WaitingCheck {
+            self.open_test_round(task_id, true).await?
+        } else {
+            task
+        };
         Ok(task)
     }
 
@@ -891,16 +939,36 @@ impl TaskManagerEngine {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "report text is required"));
         }
         let _guard = self.task_locks.lock(task_id).await;
+        let before = self.load_task(task_id)?;
+        let merge = self.merge_if_done(&before, status).await;
         let body = body.to_string();
         let stamp = now_ms();
+        let merged_commit = merge.merge_commit.clone();
+        let merged_error = merge.merge_error.clone();
         let (task, prior) = self.mutate_task(task_id, |t| {
             let prior = t.status;
-            let _ = apply_report_to_task(t, status, body.clone(), evidence.clone(), stamp);
+            // Human approval is authoritative: never clamp human-submitted done reports.
+            let (effective, _) = apply_report_to_task_with_clamp(
+                t,
+                status,
+                body.clone(),
+                evidence.clone(),
+                stamp,
+                false,
+            );
+            if effective == Status::Done {
+                if let Some(c) = &merged_commit {
+                    t.merge_commit = Some(c.clone());
+                }
+                t.merge_error = merged_error.clone();
+            }
             Ok(prior)
         })?;
-        if task.status == Status::WaitingCheck && prior != Status::WaitingCheck {
-            self.open_test_round(task_id, true).await?;
-        }
+        let task = if task.status == Status::WaitingCheck && prior != Status::WaitingCheck {
+            self.open_test_round(task_id, true).await?
+        } else {
+            task
+        };
         Ok(task)
     }
 
@@ -998,54 +1066,41 @@ impl TaskManagerEngine {
         worker_session_id: &str,
         wants_html: bool,
     ) -> Result<(String, String)> {
-        let view = self.managed_view().await?;
-        let card = view
+        let snapshot = self.bridge.read_managed_snapshot().await?;
+        let view = managed::read_managed_view(snapshot.as_ref());
+        let mut cards: Vec<_> = view
             .cards
-            .iter()
-            .find(|c| c.manager_id == manager_session_id && c.worker_id == worker_session_id)
-            .ok_or_else(|| {
-                OrchestratorError::new(
-                    ErrorCode::TaskNotFound,
-                    format!("managed worker {worker_session_id} not found under manager {manager_session_id}"),
-                )
-            })?
-            .clone();
+            .into_iter()
+            .filter(|c| c.manager_id == manager_session_id && c.worker_id == worker_session_id)
+            .take(1)
+            .collect();
+        if cards.is_empty() {
+            return Err(OrchestratorError::new(
+                ErrorCode::TaskNotFound,
+                format!("managed worker {worker_session_id} not found under manager {manager_session_id}"),
+            ));
+        }
         let events = self
             .bridge
             .read_session_events(manager_session_id.to_string())
             .await
             .unwrap_or_default();
+        let mut events_by_manager: HashMap<String, Vec<Value>> = HashMap::new();
+        events_by_manager.insert(manager_session_id.to_string(), events);
+        managed::apply_latest_reports(&mut cards, &events_by_manager);
+        let card = &cards[0];
+        let events = events_by_manager.get(manager_session_id).map(Vec::as_slice).unwrap_or(&[]);
         if wants_html {
             Ok((
                 "text/html; charset=utf-8".to_string(),
-                managed::build_managed_report_html(&card, &events),
+                managed::build_managed_report_html(card, events),
             ))
         } else {
             Ok((
                 "text/markdown; charset=utf-8".to_string(),
-                managed::build_managed_report_markdown(&card, &events),
+                managed::build_managed_report_markdown(card, events),
             ))
         }
-    }
-}
-
-pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from("/")
-    } else {
-        out
     }
 }
 

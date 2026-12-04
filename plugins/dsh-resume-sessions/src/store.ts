@@ -1,5 +1,5 @@
 /**
- * Turso store for the in-progress session set: one `resume.db` under the Harness
+ * Turso-backed in-progress set: one file (`resume.db`) under the Harness
  * home, one row per session whose turn had not ended when the host stopped.
  *
  * The set is kept out of the Session logs on purpose: answering "which sessions
@@ -17,22 +17,31 @@ const CREATE_TABLE = `CREATE TABLE IF NOT EXISTS active (
 
 /**
  * Open the database, creating its directory and the `active` table.
+ * Closes the handle if initialization fails so no descriptor leaks.
  * @param path - the database file, created owner-only when missing.
  * @returns the open connection.
  */
 async function openDatabase(path: string): Promise<Database> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   const db = await connect(path)
-  await db.exec('PRAGMA journal_mode = WAL')
-  await db.exec(CREATE_TABLE)
+  try {
+    await db.exec('PRAGMA busy_timeout = 5000')
+    await db.exec('PRAGMA journal_mode = WAL')
+    await db.exec(CREATE_TABLE)
+  } catch (error: unknown) {
+    await db.close().catch(() => {})
+    throw error
+  }
   return db
 }
 
-/** The Turso in-progress set. Rows are inserted and deleted individually. */
+/** The Turso in-progress set. Operations are serialized in submission order. */
 export class ActiveStore {
   private readonly ready: Promise<Database>
-  /** Tail of the write queue: a turn/start and a turn/end never land out of order. */
-  private writes: Promise<void> = Promise.resolve()
+  /** Tail of the serialized queue: reads and writes never land out of order. */
+  private queue: Promise<void> = Promise.resolve()
+  private closed = false
+  private closing: Promise<void> | undefined
 
   /**
    * @param path - the database file to keep the in-progress set in.
@@ -44,17 +53,19 @@ export class ActiveStore {
   }
 
   /**
-   * Read every tracked session id.
+   * Read every tracked session id, serialized behind prior mutations.
    * @returns the ids, in no promised order.
    */
-  async list(): Promise<string[]> {
-    const db = await this.ready
-    const statement = await db.prepare('SELECT session_id FROM active')
-    const rows: unknown[] = await statement.all()
-    return rows.map((value) => {
-      const row = value as { session_id?: unknown }
-      if (typeof row.session_id !== 'string') throw new Error('resume database row does not match the active layout')
-      return row.session_id
+  list(): Promise<string[]> {
+    return this.serialize(async () => {
+      const db = await this.ready
+      const statement = await db.prepare('SELECT session_id FROM active')
+      const rows: unknown[] = await statement.all()
+      return rows.map((value) => {
+        const row = value as { session_id?: unknown }
+        if (typeof row.session_id !== 'string') throw new Error('resume database row does not match the active layout')
+        return row.session_id
+      })
     })
   }
 
@@ -86,6 +97,7 @@ export class ActiveStore {
    * @param sessionIds - rows to remove; absent rows are ignored.
    */
   async dropAll(sessionIds: readonly string[]): Promise<void> {
+    if (this.closed) throw new Error('ActiveStore is closed')
     if (sessionIds.length === 0) return
     await this.serialize(async () => {
       const db = await this.ready
@@ -95,32 +107,40 @@ export class ActiveStore {
         for (const id of sessionIds) await statement.run(id)
         await db.exec('COMMIT')
       } catch (error: unknown) {
-        await db.exec('ROLLBACK')
+        try {
+          await db.exec('ROLLBACK')
+        } catch {
+          // Preserve the original failure if rollback also fails.
+        }
         throw error
       }
     })
   }
 
   /**
-   * Release the connection. Idempotent; an opening database is awaited first,
-   * and queued writes land before it closes — the row for a turn that started
-   * just before a host stop is the one the next boot depends on.
+   * Release the connection. Idempotent: rejects any new operations submitted
+   * after `close()` begins, drains already-queued work, then closes the database.
    * @returns resolution after the connection is closed.
    */
-  async close(): Promise<void> {
-    await this.writes.catch(() => {})
-    const db = await this.ready.catch(() => undefined)
-    await db?.close()
+  close(): Promise<void> {
+    if (this.closing !== undefined) return this.closing
+    this.closed = true
+    this.closing = (async () => {
+      await this.queue.catch(() => {})
+      const db = await this.ready.catch(() => undefined)
+      await db?.close()
+    })()
+    return this.closing
   }
 
   /**
-   * Run one write past every other write.
-   * @param work - the write to run once the queue reaches it.
-   * @returns the write's own result.
+   * Run one operation past every previously submitted operation.
+   * Rejects immediately if the store is already closing or closed.
    */
   private serialize<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.writes.then(work, work)
-    this.writes = run.then(() => {}, () => {})
+    if (this.closed) return Promise.reject(new Error('ActiveStore is closed'))
+    const run = this.queue.then(work, work)
+    this.queue = run.then(() => {}, () => {})
     return run
   }
 }

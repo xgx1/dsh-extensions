@@ -122,48 +122,11 @@ fn string_array(body: &Value, key: &str) -> Option<Vec<String>> {
     (!items.is_empty()).then_some(items)
 }
 
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = &raw[i + 1..i + 3];
-                match u8::from_str_radix(hex, 16) {
-                    Ok(b) => {
-                        if let Some(ch) = char::from_u32(b as u32) {
-                            out.push(ch);
-                        }
-                        i += 3;
-                    }
-                    Err(_) => {
-                        out.push('%');
-                        i += 1;
-                    }
-                }
-            }
-            b'+' => {
-                out.push(' ');
-                i += 1;
-            }
-            other => {
-                out.push(other as char);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
 fn query_param(req: &HttpRequest, key: &str) -> Option<String> {
-    let pair = req
-        .query
-        .split('&')
-        .find(|p| p.split('=').next() == Some(key))?;
-    let raw = pair.split_once('=').map(|(_, v)| v).unwrap_or("");
-    let decoded = percent_decode(raw);
-    (!decoded.is_empty()).then_some(decoded)
+    url::form_urlencoded::parse(req.query.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty())
 }
 
 fn route_suffix(path: &str) -> String {
@@ -174,9 +137,49 @@ fn route_suffix(path: &str) -> String {
         .unwrap_or(plain)
         .to_string()
 }
+
+fn allowed_methods(route: &str) -> Option<&'static [&'static str]> {
+    match route {
+        "/context" | "/state" | "/console" | "/managed" | "/managed-report" => Some(&["GET"]),
+        "/dispatch"
+        | "/answer"
+        | "/start-execution"
+        | "/create"
+        | "/set-status"
+        | "/delete"
+        | "/reconcile"
+        | "/managed-reply"
+        | "/assign"
+        | "/reply" => Some(&["POST"]),
+        "/settings" | "/report" => Some(&["GET", "POST"]),
+        "/captains" => Some(&["GET", "PUT"]),
+        _ => None,
+    }
+}
+
+fn method_not_allowed(allowed: &[&str]) -> HttpResponse {
+    let mut res = HttpResponse::json(
+        405,
+        serde_json::json!({ "error": "method not allowed", "code": "METHOD_NOT_ALLOWED" }),
+    );
+    res.headers.push(("allow".to_string(), allowed.join(", ")));
+    res
+}
+
 pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpResponse {
-    // Parse the JSON body: an empty body means `{}`, a non-object body is a 400.
-    let body: Value = if req.body.trim().is_empty() {
+    let route = route_suffix(&req.path);
+    let method = req.method.to_ascii_uppercase();
+    let Some(allowed) = allowed_methods(route.as_str()) else {
+        return HttpResponse::json(
+            404,
+            serde_json::json!({ "error": format!("no route {route}"), "code": "TASK_NOT_FOUND" }),
+        );
+    };
+    if !allowed.contains(&method.as_str()) {
+        return method_not_allowed(allowed);
+    }
+    // GET never parses a request body; write methods parse JSON objects (empty => `{}`).
+    let body: Value = if method == "GET" || req.body.trim().is_empty() {
         Value::Object(Default::default())
     } else if req.body.len() > MAX_BODY_BYTES {
         return HttpResponse::json(
@@ -195,8 +198,6 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
             }
         }
     };
-    let route = route_suffix(&req.path);
-    let method = req.method.to_ascii_uppercase();
     match route.as_str() {
         "/context" => match engine
             .context_info(query_param(&req, "sessionId").as_deref())
@@ -249,6 +250,19 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
             let Some(run_mode) = req_str(&body, "runMode").and_then(|s| RunMode::parse(&s)) else {
                 return bad("runMode must be cwd, new-worktree, or existing-worktree");
             };
+            let mut directory = req_str(&body, "directory").or_else(|| req_str(&body, "worktreePath"));
+            if directory.is_none()
+                && let Some(sid) = req_str(&body, "sessionId")
+            {
+                directory = engine
+                    .bridge
+                    .get_session_cwd(sid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
             let input = CreateTaskInput {
                 title: req_str(&body, "title"),
                 content: body
@@ -257,7 +271,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                     .unwrap_or("")
                     .to_string(),
                 run_mode: Some(run_mode),
-                directory: req_str(&body, "directory").or_else(|| req_str(&body, "worktreePath")),
+                directory,
                 worktree_branch: req_str(&body, "worktreeBranch"),
                 needs_final_review: body.get("needsFinalReview").and_then(Value::as_bool),
                 situation: req_str(&body, "situation"),
@@ -290,30 +304,22 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 Err(e) => fail(&e),
             }
         }
-        "/settings" => match method.as_str() {
-            "GET" => match engine.settings_with_catalog().await {
-                Ok(r) => ok(r),
-                Err(e) => fail(&e),
-            },
-            "POST" => match engine.save_settings(&body) {
-                Ok(settings) => ok(serde_json::json!({ "settings": settings })),
-                Err(e) => fail(&e),
-            },
-            _ => HttpResponse::json(
-                405,
-                serde_json::json!({ "error": "method not allowed", "code": "METHOD_NOT_ALLOWED" }),
-            ),
-        },
-        "/reconcile" => match method.as_str() {
-            // A GET must never write: reconcile mutates cards and may start sessions.
-            "POST" => match engine.reconcile(None, None).await {
-                Ok(r) => ok(r),
-                Err(e) => fail(&e),
-            },
-            _ => HttpResponse::json(
-                405,
-                serde_json::json!({ "error": "method not allowed", "code": "METHOD_NOT_ALLOWED" }),
-            ),
+        "/settings" => {
+            if method == "GET" {
+                match engine.settings_with_catalog().await {
+                    Ok(r) => ok(r),
+                    Err(e) => fail(&e),
+                }
+            } else {
+                match engine.save_settings(&body) {
+                    Ok(settings) => ok(serde_json::json!({ "settings": settings })),
+                    Err(e) => fail(&e),
+                }
+            }
+        }
+        "/reconcile" => match engine.reconcile(None, None).await {
+            Ok(r) => ok(r),
+            Err(e) => fail(&e),
         },
         "/managed" => match engine.managed_view().await {
             Ok(v) => ok(v),

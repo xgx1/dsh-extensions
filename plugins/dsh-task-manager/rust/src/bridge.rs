@@ -122,6 +122,9 @@ pub struct SubagentStartRequest {
     /// Pre-reserved durable child id (the captain registry entry already holds it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_id: Option<String>,
+    /// Optional human-readable label for the spawned subagent session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

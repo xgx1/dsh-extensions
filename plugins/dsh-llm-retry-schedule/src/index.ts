@@ -27,6 +27,7 @@ import type { Agent, RequestErrorAction } from '@deepseek-ai/dsh-agent'
 import type { LlmFailure, ResolvedRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type { RetryId } from '@deepseek-ai/dsh-llm-retry'
 import type {} from '@deepseek-ai/dsh-llm-retry/types'
+import type {} from '@deepseek-ai/dsh-session'
 import {
   DEFAULT_RETRYABLE_CODES,
   delayForRetry,
@@ -36,13 +37,13 @@ import {
   type RetryScheduleConfig,
 } from './schedule.ts'
 
-export { DEFAULT_MAX_RETRIES, DEFAULT_SCHEDULE } from './schedule.ts'
+export { DEFAULT_MAX_RETRIES, DEFAULT_RETRYABLE_CODES, DEFAULT_SCHEDULE } from './schedule.ts'
 export type { RetryScheduleConfig, ScheduleTier } from './schedule.ts'
 
 export const name = 'llm-retry-schedule'
 
-/** The failure arrives on an agent event, so the agent registry activates first. */
-export const inject = ['agents']
+/** Failure events come from agents and series reset events come from sessions. */
+export const inject = ['agents', 'sessions'] as const
 
 /** Plugin configuration; see {@link RetryScheduleConfig}. */
 export type Config = RetryScheduleConfig
@@ -72,12 +73,16 @@ interface RetryEntry {
   retryId: RetryId
 }
 
-type SessionRetryState = Record<string, RetryEntry>
+type SessionRetryState = Map<string, RetryEntry>
 
 /** Events whose arrival closes the retry series of the step they belong to. */
 const SERIES_END_EVENTS: ReadonlySet<string> = new Set(['step/start', 'step/end', 'turn/end'])
 
-function cancellableDelay(delayMs: number, signal: AbortSignal): Promise<boolean> {
+/**
+ * Cancellable sleep that resolves `true` when `delayMs` elapses and `false`
+ * when `signal` aborts before completion.
+ */
+export function cancellableDelay(delayMs: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false)
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -122,8 +127,8 @@ export function apply(ctx: Context, config: Config = {}, internals: RetryInterna
   const sleep = internals.sleep ?? cancellableDelay
   const lifetime = new AbortController()
   const active = new Set<Promise<RequestErrorAction>>()
-  // One counter set per Session: the loop retries a request inside the same
-  // step, and only a step or turn boundary closes that retry series.
+  // One counter map per Session: the loop retries a request inside the same
+  // step, and only a step, turn, or session-disposal boundary clears that state.
   const states = new Map<string, SessionRetryState>()
 
   function track(operation: Promise<RequestErrorAction>): Promise<RequestErrorAction> {
@@ -139,7 +144,7 @@ export function apply(ctx: Context, config: Config = {}, internals: RetryInterna
   }
 
   function retriesSoFar(sessionId: string, provider: string): number {
-    return states.get(sessionId)?.[provider]?.retry ?? 0
+    return states.get(sessionId)?.get(provider)?.retry ?? 0
   }
 
   async function scheduleRetry(
@@ -154,12 +159,15 @@ export function apply(ctx: Context, config: Config = {}, internals: RetryInterna
     if (fusedSignal.aborted) return
 
     const sessionId = agent.session.id
-    const state = states.get(sessionId) ?? {}
-    const previous = state[provider]
+    let state = states.get(sessionId)
+    if (state === undefined) {
+      state = new Map<string, RetryEntry>()
+      states.set(sessionId, state)
+    }
+    const previous = state.get(provider)
     const retry = (previous?.retry ?? 0) + 1
     const retryId = previous?.retryId ?? randomUUID() as RetryId
-    state[provider] = { retry, retryId }
-    states.set(sessionId, state)
+    state.set(provider, { retry, retryId })
 
     // A provider-issued Retry-After wins only when it fits inside this
     // deployment's own longest scheduled wait.
@@ -183,7 +191,7 @@ export function apply(ctx: Context, config: Config = {}, internals: RetryInterna
       delayMs,
       failure,
     })
-    if (!await sleep(delayMs, fusedSignal)) return
+    if (!await sleep(delayMs, fusedSignal) || fusedSignal.aborted) return
     agent.session.append('llm/retry-started', { retryId, turn, step, retry })
     return { kind: 'retry' }
   }
@@ -195,9 +203,10 @@ export function apply(ctx: Context, config: Config = {}, internals: RetryInterna
     if (signal.aborted || lifetime.signal.aborted) return
 
     if (retryPolicy?.mode === 'always') {
-      // An unbounded route's own policy decides first, so context-overflow and
-      // image-offload recovery keep owning their codes; this plugin serves only
-      // a failure nothing else claimed.
+      // An unbounded route's own policy decides first, so context-overflow,
+      // image-offload, and shipped `llm-retry` keep owning their cases; if
+      // nothing downstream claims the failure, fall back to this plugin's own
+      // bounded schedule while still enforcing effectiveCodes and maxRetries.
       const downstream = await settleDownstream(next)
       if (signal.aborted || lifetime.signal.aborted) return
       if (downstream.type === 'error') {
@@ -206,6 +215,14 @@ export function apply(ctx: Context, config: Config = {}, internals: RetryInterna
         )
       }
       if (downstream.type === 'decision' && downstream.decision?.kind === 'retry') return downstream.decision
+      if (!effectiveCodes(retryPolicy).includes(failure.code)) return
+      if (retriesSoFar(agent.session.id, provider) >= schedule.maxRetries) {
+        ctx.logger.warn(
+          `llm-retry-schedule: provider "${provider}" used all ${schedule.maxRetries} `
+          + `scheduled retries on ${failure.code}`,
+        )
+        return
+      }
     } else {
       if (!effectiveCodes(retryPolicy).includes(failure.code)) return next()
       if (retriesSoFar(agent.session.id, provider) >= schedule.maxRetries) {
@@ -220,25 +237,32 @@ export function apply(ctx: Context, config: Config = {}, internals: RetryInterna
     return scheduleRetry(agent, turn, step, provider, failure, signal)
   }
 
-  const disposeListener = ctx.on('agent/request-error', (
-    payload: RequestErrorPayload,
-    next: () => Promise<RequestErrorAction>,
-  ) => {
-    // A waterfall may hold this callback past disposal; the abort then wins
-    // before a stale callback can schedule another wait.
-    if (lifetime.signal.aborted) return Promise.resolve<RequestErrorAction>(undefined)
-    return track(recover(payload, next))
-  }, { prepend: true })
+  ctx.effect(() => {
+    const disposeListener = ctx.on('agent/request-error', (
+      payload: RequestErrorPayload,
+      next: () => Promise<RequestErrorAction>,
+    ) => {
+      // A waterfall may hold this callback past disposal; the abort then wins
+      // before a stale callback can schedule another wait.
+      if (lifetime.signal.aborted) return Promise.resolve<RequestErrorAction>(undefined)
+      return track(recover(payload, next))
+    }, { prepend: true })
 
-  const disposeSessionEvents = ctx.on('session/event', (session, event) => {
-    if (SERIES_END_EVENTS.has(event.type)) states.delete(session.id)
-  })
+    const disposeSessionEvents = ctx.on('session/event', (session, event) => {
+      if (SERIES_END_EVENTS.has(event.type)) states.delete(session.id)
+    })
 
-  ctx.effect(() => async () => {
-    disposeSessionEvents()
-    disposeListener()
-    states.clear()
-    lifetime.abort(new Error('llm-retry-schedule plugin disposed'))
-    await Promise.allSettled([...active])
+    const disposeSessionDisposed = ctx.on('session/disposed', (session) => {
+      states.delete(session.id)
+    })
+
+    return async () => {
+      disposeSessionDisposed()
+      disposeSessionEvents()
+      disposeListener()
+      states.clear()
+      lifetime.abort(new Error('llm-retry-schedule plugin disposed'))
+      await Promise.allSettled([...active])
+    }
   }, 'llm-retry-schedule: abort and drain active waits')
 }

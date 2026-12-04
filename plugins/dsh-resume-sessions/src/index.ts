@@ -27,7 +27,7 @@ import { ActiveStore } from './store.ts'
 export const name = 'resume-sessions'
 
 /** The Session store dispatches the turn boundaries this plugin tracks. */
-export const inject = ['sessions']
+export const inject = ['sessions'] as const
 
 /** Plugin configuration; both fields are deployment choices, not protocol constants. */
 export interface Config {
@@ -43,40 +43,43 @@ const DEFAULT_DELAY_MS = 2000
 /** Upper bound that still leaves a sweep inside an ordinary boot window. */
 const MAX_DELAY_MS = 60_000
 
+const CONFIG_KEYS: ReadonlySet<string> = new Set(['enabled', 'delayMs'])
+
 /** The Harness-home path resolver `app-boot` provides. */
 type HomePath = (...segments: string[]) => string
 
 /** The launcher-provided successful-startup signal. */
-interface AppReady {
+export interface AppReady {
   onReady(listener: () => void): () => void
 }
 
 /** The loader-readiness slice: `await` settles the whole plugin tree. */
-interface LoaderSlice {
+export interface LoaderSlice {
   await(): Promise<unknown>
 }
 
 /** The stored header fields this plugin reads. */
 export interface ResumeHeader {
-  readonly origin?: 'subagent'
+  readonly origin?: string
 }
 
 /** A stored session header, as the persistence listing reports it. */
-interface PersistenceSnapshot {
+export interface PersistenceSnapshot {
   readonly header: ResumeHeader & { readonly id: string }
 }
 
 /** The persistence list slice the sweep needs. */
-interface PersistenceSlice {
+export interface PersistenceSlice {
   list(): Promise<readonly PersistenceSnapshot[]>
 }
 
 /** A live conversation this plugin can wake; only the delivery method is used. */
-interface ResumeTarget {
+export interface ResumeTarget {
   followup(message: unknown): void
 }
+
 /** The cold-resume slice, the same one a reply delivery uses. */
-interface SessionControllerSlice {
+export interface SessionControllerSlice {
   resolveAgent(sessionId: string): Promise<{ agent?: ResumeTarget; error?: unknown }>
 }
 
@@ -108,6 +111,22 @@ const RESUME_TEXT = [
   'Continue the work from where it stopped. Re-check the external state of anything that may have been half-done instead of repeating a finished step.',
 ].join(' ')
 
+function isPlainObject(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+/**
+ * Whether an error from `sessionController.resolveAgent` indicates another
+ * writer currently owns the session lock. Such rows must not be retired.
+ */
+export function isWriterHeldError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  if ((error as { code?: unknown }).code === 'session/writer-held') return true
+  return error instanceof Error && error.name === 'SessionAlreadyOwnedError'
+}
+
 /**
  * Whether a live goal overrides the fact that this conversation was working when
  * the host stopped. `complete` does not: a finished goal followed by more work
@@ -133,8 +152,8 @@ export function interruptedByShutdown(reason: TurnEndReason): boolean {
 
 /**
  * Split the tracked set into the sessions the next boot resumes and the rows it
- * retires: a vanished session, a subagent child, and an archived conversation
- * are all things a bot sweep must not resurrect.
+ * retires: a vanished session, any non-root origin (`subagent`, `side`, etc.),
+ * and an archived conversation are all things a boot sweep must not resurrect.
  * @param tracked - the session ids the store holds.
  * @param headers - every stored session header, keyed by id.
  * @param archived - the archive set the Workspace registry owns.
@@ -149,7 +168,7 @@ export function selectResumes(
   const drop: string[] = []
   for (const id of tracked) {
     const header = headers.get(id)
-    if (header === undefined || header.origin === 'subagent' || archived.has(id)) drop.push(id)
+    if (header === undefined || header.origin !== undefined || archived.has(id)) drop.push(id)
     else resume.push(id)
   }
   return { resume, drop }
@@ -160,12 +179,22 @@ export function selectResumes(
  * @param config - the profile row's config.
  * @returns the resolved switch and spacing.
  */
-export function resolveConfig(config: Config): { enabled: boolean; delayMs: number } {
+export function resolveConfig(config: Config = {}): { enabled: boolean; delayMs: number } {
+  if (!isPlainObject(config)) {
+    throw new Error('resume-sessions: config must be a plain object')
+  }
+  for (const key of Object.keys(config)) {
+    if (!CONFIG_KEYS.has(key)) throw new Error(`resume-sessions: unknown config key "${key}"`)
+  }
+  const enabled = config.enabled ?? true
+  if (typeof enabled !== 'boolean') {
+    throw new Error('resume-sessions: enabled must be a boolean')
+  }
   const delayMs = config.delayMs ?? DEFAULT_DELAY_MS
-  if (!Number.isSafeInteger(delayMs) || delayMs < 0 || delayMs > MAX_DELAY_MS) {
+  if (typeof delayMs !== 'number' || !Number.isSafeInteger(delayMs) || delayMs < 0 || delayMs > MAX_DELAY_MS) {
     throw new Error(`resume-sessions: delayMs must be an integer between 0 and ${MAX_DELAY_MS}`)
   }
-  return { enabled: config.enabled ?? true, delayMs }
+  return { enabled, delayMs }
 }
 
 /** One human-readable line for a thrown value. */
@@ -211,18 +240,50 @@ async function retire(ctx: Context, store: ActiveStore, id: string): Promise<voi
 /**
  * Resume one tracked conversation and hand it the follow-up. Every outcome is
  * contained here so one conversation can never fail the boot.
- * @param ctx - the plugin context.
- * @param controller - the cold-resume seam.
- * @param id - the tracked session id.
+ *
+ * The row is retired ONLY after verifying the session is not already live, the
+ * sweep was not aborted, and `resolveAgent` did not report `session/writer-held`.
+ * Retiring happens right before `agent.followup(...)` so the resumed turn's
+ * `turn/start` re-keeps the row after the old row is dropped.
  */
-async function resumeOne(ctx: Context, controller: SessionControllerSlice, id: string): Promise<void> {
+export async function resumeOne(
+  ctx: Context,
+  store: ActiveStore,
+  controller: SessionControllerSlice,
+  id: string,
+  signal: AbortSignal,
+): Promise<void> {
+  // Live session (e.g. HMR reload or opened during delayMs): preserve its row.
   if ((ctx.get('agents') as AgentsSlice | undefined)?.get(id) !== undefined) return
-  const resolved = await controller.resolveAgent(id)
-  const agent = resolved.error === undefined ? resolved.agent : undefined
-  if (agent === undefined) {
-    ctx.logger.warn(`resume-sessions: could not resume conversation "${id}": ${renderThrown(resolved.error ?? 'no agent')}`)
+  if (signal.aborted) return
+
+  let resolved: { agent?: ResumeTarget; error?: unknown }
+  try {
+    resolved = await controller.resolveAgent(id)
+  } catch (error: unknown) {
+    if (signal.aborted) return
+    if (isWriterHeldError(error)) {
+      ctx.logger.warn(`resume-sessions: conversation "${id}" is held by another writer; keeping row for a later boot`)
+      return
+    }
+    ctx.logger.warn(`resume-sessions: conversation "${id}" failed to resume: ${renderThrown(error)}`)
+    await retire(ctx, store, id)
     return
   }
+
+  if (signal.aborted) return
+
+  if (resolved.error !== undefined || resolved.agent === undefined) {
+    if (isWriterHeldError(resolved.error)) {
+      ctx.logger.warn(`resume-sessions: conversation "${id}" is held by another writer; keeping row for a later boot`)
+      return
+    }
+    ctx.logger.warn(`resume-sessions: could not resume conversation "${id}": ${renderThrown(resolved.error ?? 'no agent')}`)
+    await retire(ctx, store, id)
+    return
+  }
+
+  const agent = resolved.agent
   const goals = ctx.get('goals') as GoalsSlice | undefined
   let phase: string | undefined
   try {
@@ -230,33 +291,46 @@ async function resumeOne(ctx: Context, controller: SessionControllerSlice, id: s
   } catch (error: unknown) {
     // A goal that cannot be read is not permission to spend another model call.
     ctx.logger.warn(`resume-sessions: could not read the goal of conversation "${id}": ${renderThrown(error)}`)
+    await retire(ctx, store, id)
     return
   }
   if (goalBlocksResume(phase)) {
     ctx.logger.info(`resume-sessions: conversation "${id}" has a ${phase} goal; leaving it stopped`)
+    await retire(ctx, store, id)
     return
   }
-  agent.followup(resumeMessage())
-  ctx.logger.info(`resume-sessions: resumed conversation "${id}"`)
+
+  if (signal.aborted) return
+  await retire(ctx, store, id)
+  if (signal.aborted) {
+    // Restore the row if teardown aborted between retire and delivery.
+    await store.keep(id).catch(() => {})
+    return
+  }
+  try {
+    agent.followup(resumeMessage())
+    ctx.logger.info(`resume-sessions: resumed conversation "${id}"`)
+  } catch (error: unknown) {
+    ctx.logger.warn(`resume-sessions: conversation "${id}" failed to deliver follow-up: ${renderThrown(error)}`)
+  }
 }
 
 /**
- * Resume the tracked conversations once, serially, spaced by `delayMs`. One
- * attempt per tracked conversation: the row goes before the delivery, and the
- * resumed turn re-keeps it while it runs.
+ * Resume the tracked conversations once, serially, spaced by `delayMs`.
  * @param ctx - the plugin context.
  * @param store - the in-progress set.
  * @param delayMs - spacing between two resumed conversations.
  * @param signal - aborts the sweep when the fiber unloads.
  */
-async function sweep(
+export async function sweep(
   ctx: Context,
   store: ActiveStore,
   delayMs: number,
   signal: AbortSignal,
 ): Promise<void> {
+  if (signal.aborted) return
   const tracked = await store.list()
-  if (tracked.length === 0) return
+  if (signal.aborted || tracked.length === 0) return
   const persistence = ctx.get('sessionPersistence') as PersistenceSlice | undefined
   const controller = ctx.get('sessionController') as SessionControllerSlice | undefined
   if (persistence === undefined || controller === undefined) {
@@ -265,7 +339,18 @@ async function sweep(
   }
   const headers = new Map<string, ResumeHeader>()
   for (const snapshot of await persistence.list()) headers.set(snapshot.header.id, snapshot.header)
-  const archived = new Set((ctx.get('workspaceRegistry') as WorkspaceSlice | undefined)?.archivedSessionIds ?? [])
+  if (signal.aborted) return
+
+  let archived = new Set<string>()
+  try {
+    const workspaceRegistry = ctx.get('workspaceRegistry') as WorkspaceSlice | undefined
+    if (workspaceRegistry !== undefined) {
+      archived = new Set(workspaceRegistry.archivedSessionIds ?? [])
+    }
+  } catch (error: unknown) {
+    ctx.logger.warn(`resume-sessions: could not read archived sessions; proceeding without archive filter: ${renderThrown(error)}`)
+  }
+
   const selected = selectResumes(tracked, headers, archived)
   try {
     await store.dropAll(selected.drop)
@@ -278,15 +363,8 @@ async function sweep(
       // The lifetime signal is the only aborter; a sleeping sweep is a stopped sweep.
       if (!await sleep(delayMs, undefined, { signal }).then(() => true, () => false)) return
     }
-    // Retire before delivering: the resumed turn re-keeps its row while it runs,
-    // and a delivery that fails here must not come back on the next boot.
-    await retire(ctx, store, id)
     if (signal.aborted) return
-    try {
-      await resumeOne(ctx, controller, id)
-    } catch (error: unknown) {
-      ctx.logger.warn(`resume-sessions: conversation "${id}" failed to resume: ${renderThrown(error)}`)
-    }
+    await resumeOne(ctx, store, controller, id, signal)
   }
 }
 
@@ -297,7 +375,7 @@ async function sweep(
  * @param start - the sweep starter.
  * @returns the disposer that cancels a pending start.
  */
-function scheduleSweep(ctx: Context, start: () => void): () => void {
+export function scheduleSweep(ctx: Context, start: () => void): () => void {
   const ready = ctx.get('appReady') as AppReady | undefined
   if (ready !== undefined) return ready.onReady(start)
   const loader = ctx.get('loader') as LoaderSlice | undefined
@@ -324,30 +402,37 @@ export function apply(ctx: Context, config: Config = {}): void {
     return
   }
   const store = new ActiveStore(home('resume.db'))
-  ctx.effect(() => () => store.close(), 'resume-sessions: close the in-progress store')
 
-  ctx.on('session/event', (session, event) => {
-    if (event.type === 'turn/start') {
-      if (session.header.origin !== 'subagent') reportWrite(ctx, store.keep(session.id))
-      return
-    }
-    if (event.type !== 'turn/end' || interruptedByShutdown(event.data.reason)) return
-    reportWrite(ctx, store.drop(session.id))
-  })
-  if (!resolved.enabled) return
-  const lifetime = new AbortController()
-  let started: Promise<void> | undefined
-  const start = (): void => {
-    started = sweep(ctx, store, resolved.delayMs, lifetime.signal).catch((error: unknown) => {
-      ctx.logger.warn(`resume-sessions: boot sweep failed: ${renderThrown(error)}`)
-    })
-  }
   ctx.effect(() => {
-    const cancel = scheduleSweep(ctx, start)
+    const disposeEvents = ctx.on('session/event', (session, event) => {
+      if (event.type === 'turn/start') {
+        if (session.header.origin === undefined) reportWrite(ctx, store.keep(session.id))
+        return
+      }
+      if (event.type !== 'turn/end' || interruptedByShutdown(event.data.reason)) return
+      reportWrite(ctx, store.drop(session.id))
+    })
+
+    const lifetime = new AbortController()
+    let started: Promise<void> | undefined
+    let cancel: () => void = () => {}
+
+    if (resolved.enabled) {
+      const start = (): void => {
+        if (lifetime.signal.aborted) return
+        started = sweep(ctx, store, resolved.delayMs, lifetime.signal).catch((error: unknown) => {
+          ctx.logger.warn(`resume-sessions: boot sweep failed: ${renderThrown(error)}`)
+        })
+      }
+      cancel = scheduleSweep(ctx, start)
+    }
+
     return async () => {
       cancel()
       lifetime.abort()
       await started
+      disposeEvents()
+      await store.close()
     }
-  }, 'resume-sessions: boot sweep')
+  }, 'resume-sessions: tracking and boot sweep')
 }

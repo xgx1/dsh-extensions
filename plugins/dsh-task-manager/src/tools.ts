@@ -64,6 +64,19 @@ export const CAPTAIN_TOOL_FILTER = Object.freeze({
  * @param effect - cordis effect scope for the disposers.
  * @returns when every definition is registered.
  */
+/** Ensure top-level output.schema declares the required model-facing `text` string. */
+function withTextOutputSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const props = (schema['properties'] ?? {}) as Record<string, unknown>;
+  if (Object.hasOwn(props, 'text')) return schema;
+  return {
+    ...schema,
+    properties: {
+      ...props,
+      text: { type: 'string', required: true },
+    },
+  };
+}
+
 export async function registerTaskTools(
   registrar: ToolsRegistrar,
   core: CoreCaller,
@@ -76,8 +89,8 @@ export async function registerTaskTools(
       description: spec.description,
       parameters: spec.parameters as never,
       output: {
-        schema: spec.outputSchema as never,
-        render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: (value as ToolOutput).text }],
+        schema: withTextOutputSchema(spec.outputSchema) as never,
+        render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: (value as { text: string }).text }],
       },
       execute: async (args: unknown, exec: unknown): Promise<Record<string, unknown>> => {
         const caller = (exec as ToolExec | undefined)?.agent?.id;
@@ -86,7 +99,7 @@ export async function registerTaskTools(
           args: args ?? {},
           ...(caller === undefined ? {} : { callerSessionId: caller }),
         });
-        return out.data;
+        return { ...out.data, text: out.text };
       },
     } as never);
     effect(() => registrar.register(definition), `task-manager: ${spec.name} tool`);

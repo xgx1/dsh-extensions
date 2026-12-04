@@ -91,8 +91,8 @@ export class CoreClient {
     this.stateDir = options.stateDir
   }
 
-  /** Register the DSH callback surface (called once, before the first request). */
-  onHostRequest(handler: HostRequestHandler): void {
+  /** Register (or clear) the DSH callback surface. */
+  onHostRequest(handler: HostRequestHandler | undefined): void {
     this.hostHandler = handler
   }
 
@@ -113,13 +113,23 @@ export class CoreClient {
       )
     }
     this.dead = undefined;
+    this.lines?.close();
+    this.lines = undefined;
     const env: NodeJS.ProcessEnv = { ...process.env }
     if (this.stateDir !== undefined) env['DSH_TASK_MANAGER_STATE_DIR'] = this.stateDir
     const child = spawn(this.bin, [], { stdio: ['pipe', 'pipe', 'pipe'], env })
     this.child = child;
-    child.on('error', (error) => this.fail(new CoreError('CORE_SPAWN_FAILED', `task-manager core failed to start: ${String(error)}`, 500)));
+    child.on('error', (error) => {
+      if (this.child !== child) return;
+      this.fail(new CoreError('CORE_SPAWN_FAILED', `task-manager core failed to start: ${String(error)}`, 500));
+    });
     child.on('exit', (code, signal) => {
-      this.fail(new CoreError('CORE_EXITED', `task-manager core exited (code ${String(code)}, signal ${String(signal)})`, 500))
+      if (this.child !== child) return;
+      this.fail(new CoreError('CORE_EXITED', `task-manager core exited (code ${String(code)}, signal ${String(signal)})`, 500));
+    });
+    child.stdin.on('error', (error) => {
+      if (this.child !== child) return;
+      this.fail(new CoreError('CORE_STDIN_ERROR', `task-manager core stdin error: ${String(error)}`, 500));
     });
     child.stderr.on('data', (chunk: Buffer | string) => {
       const text = String(chunk).trimEnd()
@@ -127,8 +137,14 @@ export class CoreClient {
     });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
     this.lines = lines
-    lines.on('line', (line) => this.onLine(line));
-    lines.on('close', () => this.fail(new CoreError('CORE_EOF', 'task-manager core closed its stdout', 500)));
+    lines.on('line', (line) => {
+      if (this.child !== child) return;
+      this.onLine(line);
+    });
+    lines.on('close', () => {
+      if (this.child !== child) return;
+      this.fail(new CoreError('CORE_EOF', 'task-manager core closed its stdout', 500));
+    });
   }
 
   /** Round-trip one request; `params` must be lossless JSON. */
@@ -241,6 +257,7 @@ export class CoreClient {
         };
       }
     }
+    if (this.child !== child || child.stdin.destroyed || !child.stdin.writable) return;
     child.stdin.write(`${JSON.stringify(reply)}\n`);
   }
 }
@@ -265,14 +282,29 @@ export interface CoreLease {
   release(): void;
 }
 
+interface LeaseRecord {
+  handler: HostRequestHandler | undefined;
+  owner: 'host' | 'tools' | undefined;
+}
+
 interface SharedCore {
   client: CoreClient;
-  refs: number;
-  handler: HostRequestHandler | undefined;
-  handlerOwner: 'host' | 'tools' | undefined;
+  leases: Set<LeaseRecord>;
+  active: LeaseRecord | undefined;
 }
 
 const SHARED_CORES = new Map<string, SharedCore>();
+
+/** Pick the highest-priority remaining live lease with a callback handler (`host` > `tools`). */
+function pickLiveHandler(leases: Set<LeaseRecord>): LeaseRecord | undefined {
+  let fallback: LeaseRecord | undefined;
+  for (const candidate of leases) {
+    if (candidate.handler === undefined) continue;
+    if (candidate.owner === 'host') return candidate;
+    if (fallback === undefined) fallback = candidate;
+  }
+  return fallback;
+}
 
 /** Lease the process-wide core for this binary + state dir (starting it lazily). */
 export function leaseCore(options: { bin?: string; stateDir?: string } = {}): CoreLease {
@@ -280,27 +312,46 @@ export function leaseCore(options: { bin?: string; stateDir?: string } = {}): Co
   const key = `${bin}|${options.stateDir ?? ''}`;
   let entry = SHARED_CORES.get(key);
   if (entry === undefined) {
-    entry = { client: new CoreClient({ bin: options.bin, stateDir: options.stateDir }), refs: 0, handler: undefined, handlerOwner: undefined };
+    entry = {
+      client: new CoreClient({ bin: options.bin, stateDir: options.stateDir }),
+      leases: new Set(),
+      active: undefined,
+    };
     SHARED_CORES.set(key, entry);
   }
-  entry.refs += 1;
   const shared = entry;
+  const record: LeaseRecord = { handler: undefined, owner: undefined };
+  shared.leases.add(record);
+  let released = false;
   return {
     client: shared.client,
     hostRequest(handler, owner = 'tools') {
+      if (released) return false;
+      record.handler = handler;
+      record.owner = owner;
       // First tools row wins (its bridge sees that session's services); the host
       // bundle may always take over, since it outlives every session scope.
-      if (shared.handler !== undefined && owner !== 'host') return false;
-      shared.handler = handler;
-      shared.handlerOwner = owner;
+      if (shared.active !== undefined && shared.active !== record && owner !== 'host') return false;
+      shared.active = record;
       shared.client.onHostRequest(handler);
       return true;
     },
     release() {
-      shared.refs -= 1;
-      if (shared.refs > 0) return;
-      SHARED_CORES.delete(key);
-      void shared.client.dispose();
+      if (released) return;
+      released = true;
+      shared.leases.delete(record);
+      if (shared.leases.size === 0) {
+        SHARED_CORES.delete(key);
+        shared.active = undefined;
+        shared.client.onHostRequest(undefined);
+        void shared.client.dispose();
+        return;
+      }
+      if (shared.active === record) {
+        const promoted = pickLiveHandler(shared.leases);
+        shared.active = promoted;
+        shared.client.onHostRequest(promoted?.handler);
+      }
     },
   };
 }

@@ -1,29 +1,55 @@
 {
   "name": "dsh-auto-continue",
   "version": "0.1.0",
-  "description": "Automatically clicks the DSH web GUI turn-tail 'continue/branch' button after output-cap truncation so the model keeps writing until it finishes.",
+  "description": "DSH host plugin: automatically sends a follow-up turn when a root session hits the output-token cap (max-tokens), bounded by a consecutive limit.",
   "type": "module",
-  "main": "lib/index.js",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
   "exports": {
     ".": {
+      "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./client": {
-      "default": "./lib/client.js"
-    },
+    "./src/*": "./src/*",
     "./package.json": "./package.json"
-  },
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web"
-    }
   },
   "files": [
     "lib",
+    "src",
     "cordis.patch.yml",
     "README.md"
-  ]
+  ],
+  "license": "Apache-2.0",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "link:../../../deepseek-harness-dev/vendor/cordis",
+    "@deepseek-ai/dsh-agent": "link:../../../deepseek-harness-dev/packages/core/agent",
+    "@deepseek-ai/dsh-agent-loop": "link:../../../deepseek-harness-dev/packages/core/agent-loop",
+    "@deepseek-ai/dsh-llm": "link:../../../deepseek-harness-dev/packages/llm/llm",
+    "@deepseek-ai/dsh-session": "link:../../../deepseek-harness-dev/packages/core/session",
+    "@deepseek-ai/dsh-session-projection": "link:../../../deepseek-harness-dev/packages/session/session-projection",
+    "@deepseek-ai/dsh-system-prompt": "link:../../../deepseek-harness-dev/packages/core/system-prompt",
+    "@deepseek-ai/dsh-tool-registry-native": "link:../../../deepseek-harness-dev/packages/core/tool-registry-native",
+    "@deepseek-ai/dsh-tools": "link:../../../deepseek-harness-dev/packages/core/tools",
+    "@types/node": "^22.20.0",
+    "tsdown": "0.22.2",
+    "typescript": "~5.7.2",
+    "vitest": "^4.1.8"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit --pretty false",
+    "test": "vitest run"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "nub",
+      "version": "^0.11.3",
+      "onFail": "ignore"
+    }
+  }
 }

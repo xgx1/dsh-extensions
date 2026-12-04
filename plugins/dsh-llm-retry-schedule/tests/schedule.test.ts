@@ -11,7 +11,7 @@ import {
 const noJitter = () => 0.5
 
 describe('resolveRetrySchedule', () => {
-  it('defaults to 1000 retries on a 5s / 10s / 60s step table', () => {
+  it('defaults to 1000 retries on a 5s / 10s / 60s step table including INVALID_TOOL_ARGUMENTS', () => {
     const resolved = resolveRetrySchedule(undefined)
     expect(resolved.maxRetries).toBe(DEFAULT_MAX_RETRIES)
     expect(resolved.maxRetries).toBe(1000)
@@ -22,12 +22,21 @@ describe('resolveRetrySchedule', () => {
     ])
     expect(resolved.jitterRatio).toBe(0)
     expect(resolved.retryableCodes).toBeUndefined()
-    expect(DEFAULT_RETRYABLE_CODES).toEqual(['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'QUOTA'])
+    expect(DEFAULT_RETRYABLE_CODES).toEqual([
+      'EMPTY_RESPONSE',
+      'INVALID_TOOL_ARGUMENTS',
+      'RATE_LIMIT',
+      'SERVER',
+      'TIMEOUT',
+      'TRANSPORT',
+      'QUOTA',
+    ])
   })
 
-  it('accepts an explicit schedule and keeps it detached', () => {
+  it('accepts an explicit schedule, null-prototype objects, and keeps tiers detached', () => {
     const tiers = [{ fromRetry: 1, delayMs: 1_000 }, { fromRetry: 3, delayMs: 2_000 }]
-    const resolved = resolveRetrySchedule({ maxRetries: 7, schedule: tiers })
+    const nullProto = Object.assign(Object.create(null), { maxRetries: 7, schedule: tiers })
+    const resolved = resolveRetrySchedule(nullProto)
     tiers[1]!.delayMs = 9_999
     expect(resolved.maxRetries).toBe(7)
     expect(resolved.tiers[1]?.delayMs).toBe(2_000)
@@ -36,10 +45,16 @@ describe('resolveRetrySchedule', () => {
   })
 
   it.each([
+    ['null config', null],
+    ['array config', []],
+    ['Date config', new Date()],
+    ['Map config', new Map()],
+    ['class instance config', new (class Foo {})()],
     ['unknown key', { nope: 1 }],
     ['negative maxRetries', { maxRetries: -1 }],
     ['fractional maxRetries', { maxRetries: 1.5 }],
     ['empty schedule', { schedule: [] }],
+    ['non-plain tier object', { schedule: [new Date()] }],
     ['tier not starting at 1', { schedule: [{ fromRetry: 2, delayMs: 100 }] }],
     ['descending tiers', { schedule: [{ fromRetry: 1, delayMs: 100 }, { fromRetry: 1, delayMs: 200 }] }],
     ['zero delay', { schedule: [{ fromRetry: 1, delayMs: 0 }] }],
@@ -53,10 +68,17 @@ describe('resolveRetrySchedule', () => {
     expect(() => resolveRetrySchedule(config as never)).toThrow()
   })
 
-  it('keys two different policies apart', () => {
-    const a = resolveRetrySchedule(undefined)
-    const b = resolveRetrySchedule({ maxRetries: 5 })
-    expect(a.policyKey).not.toBe(b.policyKey)
+  it('keys different policies apart including sorted retryableCodes', () => {
+    const def = resolveRetrySchedule(undefined)
+    const fewer = resolveRetrySchedule({ maxRetries: 5 })
+    const customA = resolveRetrySchedule({ retryableCodes: ['SERVER', 'TIMEOUT'] })
+    const customASwapped = resolveRetrySchedule({ retryableCodes: ['TIMEOUT', 'SERVER'] })
+    const customB = resolveRetrySchedule({ retryableCodes: ['AUTH'] })
+
+    expect(def.policyKey).not.toBe(fewer.policyKey)
+    expect(def.policyKey).not.toBe(customA.policyKey)
+    expect(customA.policyKey).not.toBe(customB.policyKey)
+    expect(customA.policyKey).toBe(customASwapped.policyKey)
   })
 })
 
@@ -72,10 +94,17 @@ describe('delayForRetry', () => {
     expect(delayForRetry(schedule, 1000, noJitter)).toBe(60_000)
   })
 
-  it('applies jitter symmetrically around the tier delay', () => {
+  it('applies jitter symmetrically and clamps out-of-range or non-finite random values', () => {
     const jittered = resolveRetrySchedule({ jitterRatio: 0.5, schedule: DEFAULT_SCHEDULE })
     expect(delayForRetry(jittered, 1, () => 0)).toBe(2_500)
     expect(delayForRetry(jittered, 1, () => 1)).toBe(7_500)
+    expect(delayForRetry(jittered, 1, () => -10)).toBe(2_500)
+    expect(delayForRetry(jittered, 1, () => 10)).toBe(7_500)
+    expect(delayForRetry(jittered, 1, () => Number.NaN)).toBe(5_000)
+    expect(delayForRetry(jittered, 1, () => Number.POSITIVE_INFINITY)).toBe(5_000)
+
+    const fullJitter = resolveRetrySchedule({ jitterRatio: 1, schedule: DEFAULT_SCHEDULE })
+    expect(delayForRetry(fullJitter, 1, () => -1)).toBe(0)
   })
 
   it('reports the longest scheduled wait', () => {

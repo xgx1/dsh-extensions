@@ -34,6 +34,12 @@ pub struct MockState {
     pub model_catalog: Vec<ModelCatalogEntry>,
     /// When set, probe_session waits on this permit before answering (concurrency tests).
     pub probe_gate: Option<Arc<tokio::sync::Semaphore>>,
+    pub probe_err: bool,
+    pub subagent_start_override_id: Option<String>,
+    pub subagent_start_err_code: Option<ErrorCode>,
+    pub managed_snapshot: Option<Value>,
+    pub session_events: Vec<Value>,
+    pub read_session_events_calls: Vec<String>,
     pub deliver_calls: Vec<DeliverMessageRequest>,
     pub create_session_calls: Vec<CreateSessionRequest>,
     pub followup_calls: Vec<SubagentFollowupRequest>,
@@ -58,6 +64,12 @@ impl Default for MockState {
             next_session_seq: 1,
             model_catalog: Vec::new(),
             probe_gate: None,
+            probe_err: false,
+            subagent_start_override_id: None,
+            subagent_start_err_code: None,
+            managed_snapshot: None,
+            session_events: Vec::new(),
+            read_session_events_calls: Vec::new(),
             deliver_calls: Vec::new(),
             create_session_calls: Vec::new(),
             followup_calls: Vec::new(),
@@ -157,10 +169,10 @@ impl HostBridge for MockBridge {
 
     fn probe_session(&self, session_id: String) -> BoxFuture<'_, Result<ProbeSessionResponse>> {
         Box::pin(async move {
-            let (live, last, gate) = {
+            let (live, last, gate, probe_err) = {
                 let mut st = self.st();
                 st.probe_calls.push(session_id);
-                (st.live, st.last_activity_ms, st.probe_gate.clone())
+                (st.live, st.last_activity_ms, st.probe_gate.clone(), st.probe_err)
             };
             if let Some(gate) = gate {
                 let permit = gate
@@ -168,6 +180,9 @@ impl HostBridge for MockBridge {
                     .await
                     .map_err(|_| OrchestratorError::new(ErrorCode::InternalError, "probe gate closed"))?;
                 permit.forget();
+            }
+            if probe_err {
+                return Err(mock_err("mock probe_session failed"));
             }
             Ok(ProbeSessionResponse { live, last_activity_ms: last })
         })
@@ -204,17 +219,31 @@ impl HostBridge for MockBridge {
     }
 
     fn read_managed_snapshot(&self) -> BoxFuture<'_, Result<Option<serde_json::Value>>> {
-        Box::pin(async move { Ok(None) })
+        Box::pin(async move { Ok(self.st().managed_snapshot.clone()) })
     }
 
-    fn read_session_events(&self, _session_id: String) -> BoxFuture<'_, Result<Vec<serde_json::Value>>> {
-        Box::pin(async move { Ok(Vec::new()) })
+    fn read_session_events(&self, session_id: String) -> BoxFuture<'_, Result<Vec<serde_json::Value>>> {
+        Box::pin(async move {
+            let mut st = self.st();
+            st.read_session_events_calls.push(session_id);
+            Ok(st.session_events.clone())
+        })
     }
 
     fn subagent_start(&self, req: SubagentStartRequest) -> BoxFuture<'_, Result<SubagentStartResponse>> {
         Box::pin(async move {
-            self.st().subagent_starts.push(req);
-            Ok(SubagentStartResponse { session_id: "session-captain-new".to_string() })
+            let mut st = self.st();
+            let reserved = req.child_id.clone();
+            st.subagent_starts.push(req);
+            if let Some(code) = st.subagent_start_err_code {
+                return Err(OrchestratorError::new(code, "mock subagent_start failed"));
+            }
+            let session_id = st
+                .subagent_start_override_id
+                .clone()
+                .or(reserved)
+                .unwrap_or_else(|| "session-captain-new".to_string());
+            Ok(SubagentStartResponse { session_id })
         })
     }
 
@@ -519,9 +548,9 @@ async fn reconcile_single_flight() {
 
 // ---------------------------------------------------------------- answer_question (C4)
 
-fn seed_questions(engine: &TaskManagerEngine, task_id: &str) -> (String, String) {
-    let q1 = engine.add_question(task_id, "question one?", Some("rec one")).expect("q1");
-    let q2 = engine.add_question(task_id, "question two?", None).expect("q2");
+async fn seed_questions(engine: &TaskManagerEngine, task_id: &str) -> (String, String) {
+    let q1 = engine.add_question(task_id, "question one?", Some("rec one")).await.expect("q1");
+    let q2 = engine.add_question(task_id, "question two?", None).await.expect("q2");
     (q1.id, q2.id)
 }
 
@@ -537,7 +566,7 @@ async fn answer_harness(id: &str) -> Harness {
 #[tokio::test]
 async fn answer_question_defaults_to_first_open() {
     let h = answer_harness("task-answer").await;
-    let (first_id, second_id) = seed_questions(&h.engine, "task-answer");
+    let (first_id, second_id) = seed_questions(&h.engine, "task-answer").await;
 
     // Omitted id answers the first open question.
     let r = h.engine.answer_question("task-answer", None, "yes", None).await.expect("answer");
@@ -569,7 +598,7 @@ async fn answer_question_defaults_to_first_open() {
 #[tokio::test]
 async fn answer_question_blank_id_lands_on_first_open_not_answered() {
     let h = answer_harness("task-answer-blank").await;
-    let (first_id, second_id) = seed_questions(&h.engine, "task-answer-blank");
+    let (first_id, second_id) = seed_questions(&h.engine, "task-answer-blank").await;
     let r1 = h.engine
         .answer_question("task-answer-blank", Some(&first_id), "first", None)
         .await
@@ -601,8 +630,7 @@ async fn dispatch_ignores_url_and_file_path_in_body() {
             path_str(&real_file)
         ),
         project: Some(path_str(&project)),
-        sources: None,
-        situation: None,
+        ..Default::default()
     };
     let r = h.engine.dispatch_to_project(input).await.expect("dispatch");
     assert_eq!(r.project, path_str(&project), "explicit project must win over body text");
@@ -629,8 +657,7 @@ async fn dispatch_does_not_nest_git_init() {
         .dispatch_to_project(DispatchProjectInput {
             text: "work inside the sub directory".to_string(),
             project: Some(path_str(&sub)),
-            sources: None,
-            situation: None,
+            ..Default::default()
         })
         .await
         .expect("dispatch");
@@ -649,8 +676,7 @@ async fn dispatch_reuses_open_task_and_creates_after_done() {
         .dispatch_to_project(DispatchProjectInput {
             text: text.clone(),
             project: Some(path_str(&project)),
-            sources: None,
-            situation: None,
+            ..Default::default()
         })
         .await
         .expect("first");
@@ -658,8 +684,7 @@ async fn dispatch_reuses_open_task_and_creates_after_done() {
         .dispatch_to_project(DispatchProjectInput {
             text: text.clone(),
             project: Some(path_str(&project)),
-            sources: None,
-            situation: None,
+            ..Default::default()
         })
         .await
         .expect("second");
@@ -672,8 +697,7 @@ async fn dispatch_reuses_open_task_and_creates_after_done() {
         .dispatch_to_project(DispatchProjectInput {
             text,
             project: Some(path_str(&project)),
-            sources: None,
-            situation: None,
+            ..Default::default()
         })
         .await
         .expect("third");
@@ -688,9 +712,7 @@ async fn dispatch_rejects_body_with_only_url_and_missing_project() {
     let err = h.engine
         .dispatch_to_project(DispatchProjectInput {
             text: "see https://example.com/a/b for details".to_string(),
-            project: None,
-            sources: None,
-            situation: None,
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -1053,17 +1075,25 @@ async fn reply_falls_back_to_subagent_followup_when_delivery_fails() {
 }
 
 #[tokio::test]
-async fn nudge_rejects_task_without_captain_or_category() {
+async fn nudge_allows_execution_session_without_category_and_rejects_undispatched() {
     let h = Harness::new();
     let dir = h.plain_dir("work");
-    let mut task = new_task("task-nudge-bare", &dir);
-    task.captain_session_id = Some("session-bare".to_string());
-    // category missing -> still not dispatched to a captain category.
+    let mut task = new_task("task-nudge-exec", &dir);
+    task.captain_session_id = Some("session-exec".to_string());
     task.category = None;
     seed(&h.engine, task);
+    let nudged = h.engine.nudge("task-nudge-exec", None).await.expect("nudge exec task");
+    assert_eq!(nudged.task_id, "task-nudge-exec");
+    assert!(nudged.last_nudge_at > 0);
+    assert_eq!(h.bridge.delivers().len(), 1);
+
+    let mut bare = new_task("task-nudge-bare", &dir);
+    bare.captain_session_id = None;
+    bare.category = None;
+    seed(&h.engine, bare);
     let err = h.engine.nudge("task-nudge-bare", None).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::NotDispatched);
-    assert_eq!(h.bridge.delivers().len(), 0);
+    assert_eq!(h.bridge.delivers().len(), 1);
 }
 
 // ---------------------------------------------------------------- set_test_doc / open_test_round (I5)
@@ -1590,8 +1620,7 @@ async fn concurrent_dispatch_to_project_does_not_duplicate_cards() {
         e1.dispatch_to_project(DispatchProjectInput {
             text: t1,
             project: Some(p1),
-            sources: None,
-            situation: None,
+            ..Default::default()
         })
         .await
     });
@@ -1599,8 +1628,7 @@ async fn concurrent_dispatch_to_project_does_not_duplicate_cards() {
         e2.dispatch_to_project(DispatchProjectInput {
             text: t2,
             project: Some(p2),
-            sources: None,
-            situation: None,
+            ..Default::default()
         })
         .await
     });
@@ -1662,5 +1690,684 @@ fn extract_abs_path_skips_url_segments_and_existing_files() {
 
     // No absolute path at all.
     assert_eq!(extract_abs_path("fix the login button"), None);
+}
+
+// ---------------------------------------------------------------- C1 / B4 / C4 / C5 / A1-A5 / B1-B5 regressions
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_auto_retry_does_not_self_deadlock() {
+    let h = Harness::new();
+    let repo = h.repo("reconcile-retry").await;
+    commit_file(&repo, "base.txt", "base
+", "base").await;
+
+    let mut task = new_task("task-reconcile-retry", &path_str(&repo));
+    task.status = Status::InProgress;
+    task.project = Some(path_str(&repo));
+    task.captain_session_id = Some("session-dead".to_string());
+    task.execution_started_at = Some(now_ms());
+    task.auto_retries = None;
+    seed(&h.engine, task);
+    h.bridge.config(|st| {
+        st.live = false;
+        st.deliver_ok = true;
+    });
+
+    // Previously deadlocked forever by locking task_locks in reconcile() then calling start_execution().
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        h.engine.reconcile(Some(0), None),
+    )
+    .await
+    .expect("reconcile must not self-deadlock on auto-retry")
+    .expect("reconcile succeeds");
+
+    assert_eq!(report.examined, 1);
+    assert_eq!(report.retried, 1);
+    assert_eq!(report.blocked, 0);
+    let after = h.engine.load_task("task-reconcile-retry").expect("load");
+    assert_eq!(after.auto_retries, Some(1));
+    assert_eq!(after.status, Status::InProgress);
+}
+
+#[tokio::test]
+async fn reconcile_probe_error_is_conservative_and_deleted_task_continues() {
+    let h = Harness::new();
+    let dir = h.plain_dir("probe-err");
+    let mut t1 = new_task("task-probe-err", &dir);
+    t1.status = Status::InProgress;
+    t1.captain_session_id = Some("session-flaky".to_string());
+    t1.execution_started_at = Some(now_ms());
+    seed(&h.engine, t1);
+    h.bridge.config(|st| st.probe_err = true);
+
+    let report = h.engine.reconcile(Some(0), None).await.expect("reconcile");
+    assert_eq!(report.examined, 1);
+    assert_eq!(report.left, 1, "probe error must conservatively leave task in-progress");
+    assert_eq!(report.retried, 0);
+    assert_eq!(report.blocked, 0);
+    assert_eq!(h.engine.load_task("task-probe-err").unwrap().status, Status::InProgress);
+
+    // Concurrent deletion between snapshot and lock: loop skips TaskNotFound and processes next task.
+    let h2 = Harness::new();
+    let dir2 = h2.plain_dir("concurrent-del");
+    let mut gone = new_task("task-a-gone", &dir2);
+    gone.status = Status::InProgress;
+    gone.captain_session_id = Some("s-gone".to_string());
+    let mut kept = new_task("task-b-kept", &dir2);
+    kept.status = Status::InProgress;
+    kept.captain_session_id = Some("s-kept".to_string());
+    kept.execution_started_at = Some(now_ms());
+    kept.report = Some(TaskReport {
+        text: "done".to_string(),
+        at: now_ms() + 1,
+        evidence: None,
+        status: Some(Status::WaitingCheck),
+    });
+    seed(&h2.engine, gone);
+    seed(&h2.engine, kept);
+
+    // Hold task-a-gone's lock while reconcile starts, delete task-a-gone from store, then release.
+    let lock_guard = h2.engine.task_locks.lock("task-a-gone").await;
+    let e_rec = h2.engine.clone();
+    let rec_handle = tokio::spawn(async move { e_rec.reconcile(Some(0), None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    h2.engine
+        .store
+        .mutate_tasks(|tasks| {
+            tasks.retain(|t| t.id != "task-a-gone");
+            Ok(())
+        })
+        .expect("remove task-a-gone");
+    drop(lock_guard);
+
+    let r2 = rec_handle.await.expect("join").expect("reconcile must not abort on TaskNotFound");
+    assert_eq!(r2.to_waiting_check, 1, "subsequent task-b-kept still processed");
+    assert_eq!(h2.engine.load_task("task-b-kept").unwrap().status, Status::WaitingCheck);
+}
+
+#[tokio::test]
+async fn add_question_transitions_to_waiting_reply_and_rejects_done() {
+    let h = Harness::new();
+    let dir = h.plain_dir("q-status");
+    let mut task = new_task("task-q", &dir);
+    task.status = Status::InProgress;
+    seed(&h.engine, task);
+
+    let q = h.engine.add_question("task-q", "Use Dracula?", Some("Yes")).await.expect("add_question");
+    assert_eq!(q.text, "Use Dracula?");
+    let after = h.engine.load_task("task-q").expect("load");
+    assert_eq!(after.status, Status::WaitingReply);
+    assert_eq!(after.questions.as_ref().map(Vec::len), Some(1));
+
+    h.engine.set_status("task-q", Status::Done, None).await.expect("close");
+    let err = h.engine.add_question("task-q", "Too late?", None).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidStatus);
+}
+
+#[tokio::test]
+async fn delete_task_enforces_in_progress_and_missing_guards() {
+    let h = Harness::new();
+    let dir = h.plain_dir("del");
+    let mut task = new_task("task-del", &dir);
+    task.status = Status::InProgress;
+    seed(&h.engine, task);
+
+    let err = h.engine.delete_task("task-del").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::TaskInProgress);
+
+    let err = h.engine.delete_task("task-missing").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::TaskNotFound);
+
+    h.engine.set_status("task-del", Status::Done, None).await.expect("done");
+    let deleted = h.engine.delete_task("task-del").await.expect("delete");
+    assert_eq!(deleted, "task-del");
+    assert_eq!(h.engine.load_task("task-del").unwrap_err().code, ErrorCode::TaskNotFound);
+}
+
+#[tokio::test]
+async fn report_and_apply_report_human_merge_skip_human_clamp_and_return_test_doc() {
+    // 1. Captain report with needs_final_review=true clamps to waiting-check and returns refreshed testDoc/testStartedAt.
+    let h = Harness::new();
+    let repo = h.repo("report-merge").await;
+    commit_file(&repo, "base.txt", "base
+", "base").await;
+    let wt1 = h.path("report-wt-1");
+    git::add_worktree(&repo, &wt1, "task/rep1").await.expect("wt1");
+    commit_file(&wt1, "f1.txt", "from wt1
+", "feat 1").await;
+
+    let mut t1 = new_task("task-rep-review", &path_str(&wt1));
+    t1.status = Status::InProgress;
+    t1.run_mode = RunMode::NewWorktree;
+    t1.worktree_branch = Some("task/rep1".to_string());
+    t1.project = Some(path_str(&repo));
+    t1.captain_session_id = Some("cap-1".to_string());
+    t1.needs_final_review = true;
+    seed(&h.engine, t1);
+
+    let clamped = h.engine
+        .report("cap-1", "task-rep-review", Status::Done, "implemented f1", Some(vec!["f1.txt".into()]))
+        .await
+        .expect("captain report");
+    assert_eq!(clamped.status, Status::WaitingCheck, "captain done is clamped when needs_final_review");
+    assert!(clamped.test_doc.is_some(), "returned task includes generated test_doc");
+    assert!(clamped.test_started_at.is_some(), "returned task includes test_started_at");
+    assert!(!repo.join("f1.txt").exists(), "clamped task must not merge yet");
+
+    // 2. Human apply_report_human with needs_final_review=true does NOT clamp and DOES merge the branch!
+    let human_done = h.engine
+        .apply_report_human("task-rep-review", Status::Done, "approved by human", None)
+        .await
+        .expect("human approve");
+    assert_eq!(human_done.status, Status::Done, "human report must not be clamped");
+    assert!(human_done.merge_commit.is_some(), "human done merges worktree branch");
+    assert_eq!(human_done.merge_error, None);
+    assert_eq!(fs::read_to_string(repo.join("f1.txt")).expect("merged"), "from wt1
+");
+
+    // 3. Captain report with needs_final_review=false and Status::Done merges directly!
+    let wt2 = h.path("report-wt-2");
+    git::add_worktree(&repo, &wt2, "task/rep2").await.expect("wt2");
+    commit_file(&wt2, "f2.txt", "from wt2
+", "feat 2").await;
+    let mut t2 = new_task("task-rep-direct", &path_str(&wt2));
+    t2.status = Status::InProgress;
+    t2.run_mode = RunMode::NewWorktree;
+    t2.worktree_branch = Some("task/rep2".to_string());
+    t2.project = Some(path_str(&repo));
+    t2.captain_session_id = Some("cap-2".to_string());
+    t2.needs_final_review = false;
+    seed(&h.engine, t2);
+
+    let direct_done = h.engine
+        .report("cap-2", "task-rep-direct", Status::Done, "done direct", None)
+        .await
+        .expect("direct report");
+    assert_eq!(direct_done.status, Status::Done);
+    assert!(direct_done.merge_commit.is_some(), "non-final-review report done merges branch");
+    assert_eq!(fs::read_to_string(repo.join("f2.txt")).expect("merged f2"), "from wt2
+");
+
+    // 4. set_status -> WaitingCheck returns refreshed task with test_doc/test_started_at attached.
+    let dir = h.plain_dir("set-wc");
+    let mut t3 = new_task("task-set-wc", &dir);
+    t3.status = Status::InProgress;
+    t3.captain_session_id = Some("cap-3".to_string());
+    seed(&h.engine, t3);
+    let wc = h.engine.set_status("task-set-wc", Status::WaitingCheck, None).await.expect("set wc");
+    assert_eq!(wc.status, Status::WaitingCheck);
+    assert!(wc.test_doc.is_some(), "set_status returns refreshed test_doc");
+    assert!(wc.test_started_at.is_some(), "set_status returns refreshed test_started_at");
+}
+
+#[tokio::test]
+async fn reuse_done_worktree_skips_merge_error_and_start_execution_reuses_session_and_rolls_back() {
+    let h = Harness::new();
+    let repo = h.repo("skip-conflict-repo").await;
+    commit_file(&repo, "base.txt", "base
+", "base").await;
+
+    // Done worktree with an unresolved merge_error must NEVER be reused.
+    let conflict_wt = h.path("conflict-wt-skip");
+    git::add_worktree(&repo, &conflict_wt, "task/conflicted").await.expect("wt");
+    let mut conflicted = new_task("task-conflicted-done", &path_str(&conflict_wt));
+    conflicted.status = Status::Done;
+    conflicted.run_mode = RunMode::NewWorktree;
+    conflicted.project = Some(path_str(&repo));
+    conflicted.worktree_branch = Some("task/conflicted".to_string());
+    conflicted.merge_error = Some("CONFLICT in shared.txt".to_string());
+    seed(&h.engine, conflicted);
+
+    let mut fresh = new_task("task-fresh-1", &path_str(&repo));
+    fresh.project = Some(path_str(&repo));
+    seed(&h.engine, fresh);
+
+    let started = h.engine.start_execution("task-fresh-1", None).await.expect("start fresh");
+    assert_ne!(
+        Path::new(&started.directory).canonicalize().unwrap(),
+        conflict_wt.canonicalize().unwrap(),
+        "must not reuse a done worktree with merge_error"
+    );
+    let after_conflict = h.engine.load_task("task-conflicted-done").expect("load");
+    assert_eq!(
+        after_conflict.worktree_branch.as_deref(),
+        Some("task/conflicted"),
+        "conflicted task keeps its branch untouched"
+    );
+
+    // Existing live session is reused BEFORE allocating a new worktree.
+    let mut existing_sess = new_task("task-existing-sess", &path_str(&repo));
+    existing_sess.project = Some(path_str(&repo));
+    existing_sess.captain_session_id = Some("session-live-1".to_string());
+    seed(&h.engine, existing_sess);
+    let reused = h.engine.start_execution("task-existing-sess", None).await.expect("reuse");
+    assert!(reused.reused_session);
+    assert_eq!(reused.session_id, "session-live-1");
+    assert_eq!(reused.worktree_branch, None, "must not allocate a new worktree when reusing session");
+    assert_eq!(reused.directory, path_str(&repo));
+
+    // Delivery failure rolls back a newly created worktree cleanly.
+    let mut rollback_card = new_task("task-rb-1", &path_str(&repo));
+    rollback_card.project = Some(path_str(&repo));
+    seed(&h.engine, rollback_card);
+    h.bridge.config(|st| st.deliver_ok = false);
+    let err = h.engine.start_execution("task-rb-1", None).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::DeliveryUnavailable);
+    let expected_rb_dir = repo.parent().unwrap().join("skip-conflict-repo-task-rb-");
+    assert!(
+        !expected_rb_dir.exists(),
+        "newly allocated worktree must be removed when delivery fails: {}",
+        expected_rb_dir.display()
+    );
+}
+
+#[tokio::test]
+async fn assign_persists_returned_session_id_and_preserves_error_codes() {
+    let h = Harness::new();
+    let dir = h.plain_dir("assign-resp");
+    let task = new_task("task-assign-resp", &dir);
+    seed(&h.engine, task);
+    h.bridge.config(|st| st.subagent_start_override_id = Some("session-host-real".to_string()));
+
+    let res = h.engine
+        .assign("task-assign-resp", "backend", Some("be careful"), Some("mgr-1"))
+        .await
+        .expect("assign");
+    assert_eq!(res.captain_session_id, "session-host-real");
+    let after = h.engine.load_task("task-assign-resp").expect("load");
+    assert_eq!(after.captain_session_id.as_deref(), Some("session-host-real"));
+    let captains = h.engine.captains().expect("captains");
+    assert_eq!(captains[0].session_id.as_deref(), Some("session-host-real"));
+    let starts = h.bridge.config(|st| st.subagent_starts.clone());
+    assert_eq!(starts[0].label.as_deref(), Some("队长·backend"));
+
+    // Preserve ManagerAgentRequired / DeliveryUnavailable error codes instead of overwriting with CreationFailed.
+    let task2 = new_task("task-assign-err", &dir);
+    seed(&h.engine, task2);
+    h.bridge.config(|st| {
+        st.subagent_start_override_id = None;
+        st.subagent_start_err_code = Some(ErrorCode::ManagerAgentRequired);
+    });
+    let err = h.engine
+        .assign("task-assign-err", "frontend", None, Some("mgr-dead"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ManagerAgentRequired);
+
+    h.bridge.config(|st| st.subagent_start_err_code = Some(ErrorCode::DeliveryUnavailable));
+    let err2 = h.engine
+        .assign("task-assign-err", "frontend", None, Some("mgr-dead"))
+        .await
+        .unwrap_err();
+    assert_eq!(err2.code, ErrorCode::DeliveryUnavailable);
+}
+
+#[tokio::test]
+async fn http_router_c4_utf8_malformed_query_all_18_routes_405_and_create_fallback() {
+    use crate::http_router::{handle_http, HttpRequest, BASE, ROUTE_SUFFIXES};
+
+    let h = Harness::new();
+    let dir = h.plain_dir("http-all");
+    let repo = h.repo("http-repo").await;
+    commit_file(&repo, "a.txt", "a
+", "init").await;
+
+    // Seed CJK task id and managed snapshot for full 18-route + C4 coverage.
+    let mut cjk = new_task("中文", &dir);
+    cjk.captain_session_id = Some("cap-cjk".to_string());
+    seed(&h.engine, cjk);
+    let _ = h.engine.add_question("中文", "确认吗？", None).await.expect("q");
+
+    h.bridge.config(|st| {
+        st.session_cwd = Some(dir.clone());
+        st.managed_snapshot = Some(serde_json::json!({
+            "links": {
+                "wrk-1": {
+                    "workerId": "wrk-1",
+                    "managerId": "mgr-1",
+                    "workspaceId": "ws-1",
+                    "agentPreset": "task-exec",
+                    "generation": 0,
+                    "paused": false,
+                    "detached": false
+                }
+            },
+            "creations": {
+                "wrk-1": {
+                    "managerId": "mgr-1",
+                    "workerId": "wrk-1",
+                    "message": "managed job"
+                }
+            }
+        }));
+        st.session_events = vec![];
+    });
+
+    let req = |method: &str, suffix: &str, query: &str, accept: Option<&str>, body: &str| HttpRequest {
+        method: method.to_string(),
+        path: format!("{BASE}{suffix}"),
+        query: query.to_string(),
+        accept: accept.map(ToString::to_string),
+        body: body.to_string(),
+    };
+
+    // C4: UTF-8 CJK percent-decoding + malformed %中 must never panic!
+    let cjk_res = handle_http(&h.engine, req("GET", "/report", "taskId=%E4%B8%AD%E6%96%87", None, "")).await;
+    assert_eq!(cjk_res.status, 200);
+    assert!(cjk_res.body.contains("task 中文"));
+    let malformed = handle_http(&h.engine, req("GET", "/report", "taskId=%中", None, "")).await;
+    assert_eq!(malformed.status, 404);
+
+    // GET must ignore non-JSON body!
+    let get_non_json = handle_http(&h.engine, req("GET", "/state", "", None, "not json at all")).await;
+    assert_eq!(get_non_json.status, 200);
+
+    // C3 backend fallback: /create resolves directory from sessionId when directory/worktreePath omitted.
+    let created = handle_http(
+        &h.engine,
+        req(
+            "POST",
+            "/create",
+            "",
+            None,
+            r#"{"runMode":"cwd","content":"fallback cwd task","sessionId":"sess-1"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 200, "create fallback failed: {}", created.body);
+    let created_json: Value = serde_json::from_str(&created.body).unwrap();
+    let created_id = created_json["id"].as_str().unwrap().to_string();
+    assert_eq!(created_json["directory"], dir);
+
+    // Exercise ALL remaining routes (all 18 total).
+    assert_eq!(handle_http(&h.engine, req("GET", "/context", "sessionId=sess-1", None, "")).await.status, 200);
+    assert_eq!(handle_http(&h.engine, req("GET", "/console", "", None, "")).await.status, 200);
+    assert_eq!(
+        handle_http(&h.engine, req("POST", "/dispatch", "", None, r#"{"text":"run task"}"#)).await.status,
+        200
+    );
+    assert_eq!(
+        handle_http(&h.engine, req("POST", "/answer", "", None, r#"{"taskId":"中文","text":"可以"}"#)).await.status,
+        200
+    );
+    assert_eq!(
+        handle_http(
+            &h.engine,
+            req("POST", "/start-execution", "", None, &serde_json::json!({ "taskId": created_id }).to_string())
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        handle_http(
+            &h.engine,
+            req("POST", "/set-status", "", None, &serde_json::json!({ "id": created_id, "status": "done" }).to_string())
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        handle_http(
+            &h.engine,
+            req("POST", "/delete", "", None, &serde_json::json!({ "id": created_id }).to_string())
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(handle_http(&h.engine, req("GET", "/settings", "", None, "")).await.status, 200);
+    assert_eq!(
+        handle_http(&h.engine, req("POST", "/settings", "", None, r#"{"allowedModels":["p/m"]}"#)).await.status,
+        200
+    );
+    assert_eq!(handle_http(&h.engine, req("POST", "/reconcile", "", None, "")).await.status, 200);
+    assert_eq!(handle_http(&h.engine, req("GET", "/managed", "", None, "")).await.status, 200);
+    assert_eq!(
+        handle_http(&h.engine, req("POST", "/managed-reply", "", None, r#"{"managerSessionId":"mgr-1","text":"hi"}"#))
+            .await
+            .status,
+        200
+    );
+    // Verify managed-report reads session events only ONCE (no double read).
+    h.bridge.config(|st| st.read_session_events_calls.clear());
+    let mrep = handle_http(
+        &h.engine,
+        req("GET", "/managed-report", "managerSessionId=mgr-1&workerSessionId=wrk-1", Some("text/html"), ""),
+    )
+    .await;
+    assert_eq!(mrep.status, 200);
+    assert!(mrep.body.contains("#282a36"));
+    assert_eq!(
+        h.bridge.config(|st| st.read_session_events_calls.len()),
+        1,
+        "managed_report must read session events only once"
+    );
+    assert_eq!(handle_http(&h.engine, req("GET", "/captains", "", None, "")).await.status, 200);
+    assert_eq!(
+        handle_http(&h.engine, req("PUT", "/captains", "", None, r#"{"category":"ops","charter":"ok"}"#)).await.status,
+        200
+    );
+    assert_eq!(
+        handle_http(
+            &h.engine,
+            req("POST", "/assign", "", None, r#"{"taskId":"中文","category":"ops","managerSessionId":"mgr-1"}"#)
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        handle_http(&h.engine, req("POST", "/reply", "", None, r#"{"taskId":"中文","text":"continue"}"#)).await.status,
+        200
+    );
+    assert_eq!(
+        handle_http(
+            &h.engine,
+            req("POST", "/report", "", None, r#"{"taskId":"中文","status":"done","text":"finished"}"#)
+        )
+        .await
+        .status,
+        200
+    );
+
+    // Every one of the 18 routes must reject disallowed HTTP methods with 405 + Allow header!
+    assert_eq!(ROUTE_SUFFIXES.len(), 18);
+    for suffix in ROUTE_SUFFIXES {
+        let bad = handle_http(&h.engine, req("DELETE", suffix, "", None, "")).await;
+        assert_eq!(bad.status, 405, "DELETE {suffix} should be 405");
+        let parsed: Value = serde_json::from_str(&bad.body).unwrap();
+        assert_eq!(parsed["code"], "METHOD_NOT_ALLOWED");
+        assert!(
+            bad.headers.iter().any(|(k, v)| k == "allow" && !v.is_empty()),
+            "DELETE {suffix} missing Allow header: {:?}",
+            bad.headers
+        );
+    }
+    let post_state = handle_http(&h.engine, req("POST", "/state", "", None, "{}")).await;
+    assert_eq!(post_state.status, 405);
+    assert!(post_state.headers.iter().any(|(k, v)| k == "allow" && v == "GET"));
+    let get_delete = handle_http(&h.engine, req("GET", "/delete", "", None, "")).await;
+    assert_eq!(get_delete.status, 405);
+    assert!(get_delete.headers.iter().any(|(k, v)| k == "allow" && v == "POST"));
+}
+
+#[tokio::test]
+async fn call_tool_exercises_all_14_tools_and_validates_task_list_contract() {
+    use crate::tools_api::{call_tool, tool_specs};
+
+    let specs = tool_specs();
+    assert_eq!(specs.len(), 14);
+    for sp in &specs {
+        assert_eq!(
+            sp.output_schema["properties"]["text"]["required"], true,
+            "tool {} output_schema must require text",
+            sp.name
+        );
+    }
+
+    let h = Harness::new();
+    let repo = h.repo("all-tools-repo").await;
+    commit_file(&repo, "f.txt", "hello
+", "init").await;
+
+    // 1. task_console_state
+    let r1 = call_tool(&h.engine, "task_console_state", serde_json::json!({}), None).await.unwrap();
+    assert!(!r1.text.is_empty());
+
+    // 2. task_dispatch_project (verifies title + situation wired!)
+    let r2 = call_tool(
+        &h.engine,
+        "task_dispatch_project",
+        serde_json::json!({
+            "text": "build feature",
+            "title": "Custom Dispatch Title",
+            "project": path_str(&repo),
+            "situation": "complex"
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    let dispatched_id = r2.data["taskId"].as_str().unwrap().to_string();
+    let dispatched_task = h.engine.load_task(&dispatched_id).unwrap();
+    assert_eq!(dispatched_task.title, "Custom Dispatch Title");
+    assert_eq!(dispatched_task.situation, Some(TaskSituation::Complex));
+
+    // 3. task_project_sources
+    let r3 = call_tool(
+        &h.engine,
+        "task_project_sources",
+        serde_json::json!({ "project": path_str(&repo), "sources": ["inbox", "gh"] }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r3.data["sources"], serde_json::json!(["inbox", "gh"]));
+
+    // 4. task_create
+    let r4 = call_tool(
+        &h.engine,
+        "task_create",
+        serde_json::json!({ "title": "Bare Card", "content": "plain content", "directory": path_str(&repo) }),
+        None,
+    )
+    .await
+    .unwrap();
+    let bare_id = r4.data["id"].as_str().unwrap().to_string();
+
+    // 5. task_list: omits None optional keys (no nulls!) AND rejects invalid status
+    let bad_list = call_tool(&h.engine, "task_list", serde_json::json!({ "status": "bogus" }), None)
+        .await
+        .unwrap_err();
+    assert_eq!(bad_list.code, ErrorCode::InvalidStatus);
+
+    let r5 = call_tool(&h.engine, "task_list", serde_json::json!({}), None).await.unwrap();
+    let bare_row = r5.data["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == bare_id)
+        .expect("bare task listed");
+    assert!(bare_row.get("category").is_none(), "category must be omitted, not null");
+    assert!(bare_row.get("captainSessionId").is_none(), "captainSessionId must be omitted, not null");
+    assert!(bare_row.get("reportText").is_none(), "reportText must be omitted, not null");
+
+    // 6. task_question -> transitions to waiting-reply
+    let r6 = call_tool(
+        &h.engine,
+        "task_question",
+        serde_json::json!({ "taskId": dispatched_id, "text": "Which API?" }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r6.data["status"], "waiting-reply");
+    assert_eq!(r6.data["openQuestions"], 1);
+
+    // 7. task_next_step
+    let r7 = call_tool(
+        &h.engine,
+        "task_next_step",
+        serde_json::json!({ "taskId": dispatched_id, "text": "Ship fix", "decidedBy": "human" }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r7.data["nextSteps"], 1);
+
+    // 8. task_start_execution
+    let r8 = call_tool(
+        &h.engine,
+        "task_start_execution",
+        serde_json::json!({ "taskId": dispatched_id }),
+        None,
+    )
+    .await
+    .unwrap();
+    let exec_sid = r8.data["sessionId"].as_str().unwrap().to_string();
+
+    // 9. task_nudge (works on start_execution task without category!)
+    let r9 = call_tool(&h.engine, "task_nudge", serde_json::json!({ "taskId": dispatched_id }), None)
+        .await
+        .unwrap();
+    assert_eq!(r9.data["taskId"], dispatched_id);
+
+    // 10. task_assign
+    let r10 = call_tool(
+        &h.engine,
+        "task_assign",
+        serde_json::json!({ "taskId": bare_id, "category": "qa", "charter": "check all" }),
+        Some("mgr-session"),
+    )
+    .await
+    .unwrap();
+    let cap_sid = r10.data["captainSessionId"].as_str().unwrap().to_string();
+
+    // 11. task_claim
+    let r11 = call_tool(&h.engine, "task_claim", serde_json::json!({}), Some(&cap_sid)).await.unwrap();
+    assert_eq!(r11.data["tasks"].as_array().unwrap().len(), 1);
+
+    // 12. task_report
+    let r12 = call_tool(
+        &h.engine,
+        "task_report",
+        serde_json::json!({
+            "taskId": dispatched_id,
+            "status": "waiting-check",
+            "text": "ready for QA",
+            "evidence": ["commit abc"]
+        }),
+        Some(&exec_sid),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r12.data["status"], "waiting-check");
+    assert_eq!(r12.data["evidenceCount"], 1);
+
+    // 13. task_test_doc
+    let r13 = call_tool(
+        &h.engine,
+        "task_test_doc",
+        serde_json::json!({ "taskId": dispatched_id, "text": "# Manual QA
+1. Verify." }),
+        Some(&exec_sid),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r13.data["id"], dispatched_id);
+
+    // 14. task_set_status
+    let r14 = call_tool(
+        &h.engine,
+        "task_set_status",
+        serde_json::json!({ "taskId": bare_id, "status": "done" }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r14.data["status"], "done");
 }
 

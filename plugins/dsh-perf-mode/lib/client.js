@@ -4,94 +4,112 @@ window.__ModuleLoader__.load({
 		var module = { exports: {} };
 		var exports = module.exports;
 		//#region src/client/index.js
+		const STYLE_ATTR = "data-dsh-perf-mode";
+
 		/**
-		 * Global stylesheet that removes the GUI's animated and translucent
-		 * presentation without editing any component.
-		 *
-		 * Three families are spread across dozens of CSS modules, so one global
-		 * sheet is smaller and more complete than per-component edits:
-		 *
-		 * - animation/transition/scroll-behavior: every element and pseudo-element.
-		 * - backdrop blur: the `--dsw-menu-backdrop-filter` token (blur(40px)
-		 *   saturate(150%)) plus the handful of rules that hardcode a blur.
-		 * - translucent surfaces: menus and popovers fill with a see-through
-		 *   color and rely on the blur behind them. Each is redefined as its own
-		 *   composite over the theme's opaque base, `color-mix(<fill> <alpha>%,
-		 *   <base>)`, so the result is the same color with no transparency.
+		 * Global stylesheet disabling animations, transitions, smooth scrolling,
+		 * and backdrop blur, while rebinding translucent menu/toolbar surfaces to
+		 * opaque semantic theme tokens so light, dark, and custom themes stay harmonized.
 		 */
 		const STYLE = [
-			'/* dsh-perf-mode: animation, transition, and smooth scrolling off */',
-			'*, *::before, *::after {',
-			'  animation: none !important;',
-			'  transition: none !important;',
-			'  scroll-behavior: auto !important;',
-			'}',
-			'/* dsh-perf-mode: backdrop blur off, token consumers and hardcoded rules */',
-			':root { --dsw-menu-backdrop-filter: none; }',
-			'*, *::before, *::after {',
-			'  backdrop-filter: none !important;',
-			'  -webkit-backdrop-filter: none !important;',
-			'}',
-			'/* dsh-perf-mode: menu surfaces composite over the opaque base instead of showing through */',
-			'html body {',
-			'  --dsw-menu-surface-fill: color-mix(in srgb, rgb(248 249 250) 58%, var(--dsw-alias-bg-base));',
-			'  --dsw-alias-menu-group-header-fill: color-mix(in srgb, rgb(248 249 250) 94%, var(--dsw-alias-bg-base));',
-			'  --dsw-alias-button-tool-bar-fill: color-mix(in srgb, rgb(84 85 87) 50%, var(--dsw-alias-bg-base));',
-			'  --dsw-alias-button-tool-bar-fill-invisible: color-mix(in srgb, rgb(31 31 31) 36%, var(--dsw-alias-bg-base));',
-			'  --dsw-alias-button-tool-bar-hover: color-mix(in srgb, rgb(84 85 87) 60%, var(--dsw-alias-bg-base));',
-			'}',
-			'html body[data-ds-dark-theme] {',
-			'  --dsw-menu-surface-fill: color-mix(in srgb, rgb(67 69 74) 45%, var(--dsw-alias-bg-base));',
-			'  --dsw-alias-menu-group-header-fill: color-mix(in srgb, rgb(48 49 54) 94%, var(--dsw-alias-bg-base));',
-			'  --dsw-alias-button-tool-bar-fill: color-mix(in srgb, rgb(84 85 87) 50%, var(--dsw-alias-bg-base));',
-			'  --dsw-alias-button-tool-bar-fill-invisible: color-mix(in srgb, rgb(31 31 31) 36%, var(--dsw-alias-bg-base));',
-			'  --dsw-alias-button-tool-bar-hover: color-mix(in srgb, rgb(84 85 87) 60%, var(--dsw-alias-bg-base));',
-			'}',
-		].join('\n')
-		/**
-		 * Force every scripted scroll and element animation to its end state:
-		 * stylesheets cannot reach `element.animate` or `{ behavior: 'smooth' }`.
-		 */
+			"/* dsh-perf-mode: animation, transition, and smooth scrolling off */",
+			"*, *::before, *::after {",
+			"  animation: none !important;",
+			"  transition: none !important;",
+			"  scroll-behavior: auto !important;",
+			"}",
+			"/* dsh-perf-mode: backdrop blur off (html body beats body in gradient-shadow-text.css) */",
+			"html body {",
+			"  --dsw-menu-backdrop-filter: none;",
+			"}",
+			"*, *::before, *::after {",
+			"  backdrop-filter: none !important;",
+			"  -webkit-backdrop-filter: none !important;",
+			"}",
+			"/* dsh-perf-mode: opaque theme-token surfaces when backdrop blur is off */",
+			"html body,",
+			"html body[data-ds-dark-theme] {",
+			"  --dsw-menu-surface-fill: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-layer-2));",
+			"  --dsw-alias-menu-group-header-fill: var(--dsw-alias-bg-layer-2);",
+			"  --dsw-alias-button-tool-bar-fill: var(--dsw-alias-bg-layer-2);",
+			"  --dsw-alias-button-tool-bar-fill-invisible: var(--dsw-alias-bg-layer-1);",
+			"  --dsw-alias-button-tool-bar-hover: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-layer-2));",
+			"}",
+		].join("\n");
+
+		function wrapMethod(target, method, makeWrapper) {
+			if (!target || typeof target[method] !== "function") return null;
+			const hadOwn = Object.prototype.hasOwnProperty.call(target, method);
+			const native = target[method];
+			const wrapper = makeWrapper(native);
+			target[method] = wrapper;
+			return () => {
+				if (target[method] !== wrapper) return;
+				if (hadOwn) target[method] = native;
+				else delete target[method];
+			};
+		}
+
+		function wrapScroll(target, method) {
+			return wrapMethod(target, method, (native) => function (arg) {
+				if (arguments.length === 0) return native.call(this);
+				// Preserve WebIDL 1-arg dictionary vs 2-arg (x, y) overload resolution.
+				if (arguments.length === 1) {
+					const instant = arg !== null && typeof arg === "object" && "behavior" in arg
+						? { ...arg, behavior: "auto" }
+						: arg;
+					return native.call(this, instant);
+				}
+				return native.apply(this, arguments);
+			});
+		}
+
 		function installScriptOverrides() {
-			const animate = Element.prototype.animate
-			Element.prototype.animate = function (keyframes, options) {
-				const zeroed = typeof options === 'number' || options === undefined
-					? { duration: 0 }
-					: { ...options, duration: 0, delay: 0, endDelay: 0 }
-				return animate.call(this, keyframes, zeroed)
+			const restorers = [];
+			const add = (r) => { if (r) restorers.push(r); };
+
+			if (typeof Element !== "undefined" && Element.prototype) {
+				add(wrapMethod(Element.prototype, "animate", (native) => function (keyframes, options) {
+					const zeroed = typeof options !== "object" || options === null
+						? { duration: 0 }
+						: { ...options, duration: 0, delay: 0, endDelay: 0 };
+					return native.call(this, keyframes, zeroed);
+				}));
+				for (const method of ["scrollIntoView", "scroll", "scrollTo", "scrollBy"]) {
+					add(wrapScroll(Element.prototype, method));
+				}
 			}
-			const patched = new Map()
-			for (const method of ['scrollIntoView', 'scrollTo', 'scrollBy']) {
-				const native = Element.prototype[method]
-				if (typeof native !== 'function') continue
-				patched.set(method, native)
-				Element.prototype[method] = function (arg, rest) {
-					const instant = arg !== null && typeof arg === 'object' && 'behavior' in arg
-						? { ...arg, behavior: 'auto' }
-						: arg
-					return native.call(this, instant, rest)
+			if (typeof window !== "undefined") {
+				for (const method of ["scroll", "scrollTo", "scrollBy"]) {
+					add(wrapScroll(window, method));
 				}
 			}
 			return () => {
-				Element.prototype.animate = animate
-				for (const [method, native] of patched) Element.prototype[method] = native
-			}
+				for (let i = restorers.length - 1; i >= 0; i--) restorers[i]();
+			};
 		}
-		/**
-		 * Inject the stylesheet and the script overrides; `ctx.effect` removes both
-		 * when the plugin unloads.
-		 * @param ctx - client plugin context providing `effect`.
-		 */
+
+		function installStyle() {
+			if (typeof document === "undefined" || !document.head) return () => {};
+			if (typeof document.head.querySelectorAll === "function") {
+				for (const stale of document.head.querySelectorAll(`style[${STYLE_ATTR}]`)) stale.remove();
+			}
+			const style = document.createElement("style");
+			style.setAttribute(STYLE_ATTR, "");
+			style.textContent = STYLE;
+			document.head.append(style);
+			return () => { style.remove(); };
+		}
+
 		function apply(ctx) {
-			const style = document.createElement('style')
-			style.dataset.dshPerfMode = ''
-			style.textContent = STYLE
-			document.head.append(style)
-			const restore = installScriptOverrides()
-			ctx.effect(() => () => {
-				style.remove()
-				restore()
-			})
+			ctx.effect(() => {
+				const removeStyle = installStyle();
+				const restoreScripts = installScriptOverrides();
+				return () => {
+					removeStyle();
+					restoreScripts();
+				};
+			}, "dsh-perf-mode: disable animations and blur");
 		}
 		//#endregion
 		exports.apply = apply;

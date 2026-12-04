@@ -66,6 +66,7 @@ export const DEFAULT_JITTER_RATIO = 0
  */
 export const DEFAULT_RETRYABLE_CODES: readonly string[] = Object.freeze([
   'EMPTY_RESPONSE',
+  'INVALID_TOOL_ARGUMENTS',
   'RATE_LIMIT',
   'SERVER',
   'TIMEOUT',
@@ -82,7 +83,9 @@ const CONFIG_KEYS: ReadonlySet<string> = new Set([
 const TIER_KEYS: ReadonlySet<string> = new Set(['fromRetry', 'delayMs'])
 
 function isPlainObject(value: unknown): boolean {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+  if (typeof value !== 'object' || value === null) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
 }
 
 function rejectUnknownKeys(value: object, allowed: ReadonlySet<string>, path: string): void {
@@ -169,12 +172,13 @@ export function resolveRetrySchedule(
     throw new Error(`${path}.jitterRatio must be a number between 0 and 1`)
   }
 
+  const sortedCodes = retryableCodes === undefined ? null : [...retryableCodes].sort()
   return Object.freeze({
     maxRetries,
     tiers,
     retryableCodes,
     jitterRatio,
-    policyKey: JSON.stringify([maxRetries, tiers.map(tier => [tier.fromRetry, tier.delayMs]), jitterRatio]),
+    policyKey: JSON.stringify([maxRetries, tiers.map(tier => [tier.fromRetry, tier.delayMs]), sortedCodes, jitterRatio]),
   })
 }
 
@@ -195,8 +199,10 @@ export function delayForRetry(
     if (retry < candidate.fromRetry) break
     tier = candidate
   }
-  const jitter = 1 - schedule.jitterRatio + 2 * schedule.jitterRatio * random()
-  return Math.min(tier.delayMs * jitter, MAX_TIMER_DELAY_MS)
+  const raw = random()
+  const sample = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5
+  const jitter = 1 - schedule.jitterRatio + 2 * schedule.jitterRatio * sample
+  return Math.min(Math.max(0, tier.delayMs * jitter), MAX_TIMER_DELAY_MS)
 }
 
 /**

@@ -11,8 +11,9 @@ shipped `sessionController.resolveAgent` cold-resume seam after startup.
 
 ## What it does
 
-- `turn/start` → the session id enters `<DSH_HOME>/resume.db` (subagent children
-  are never tracked: their lifecycle belongs to subagent routing).
+- `turn/start` → the session id enters `<DSH_HOME>/resume.db` (non-root sessions
+  with `header.origin !== undefined`, such as `subagent` and `side`, are never
+  tracked).
 - `turn/end` → the row leaves, except for a host stop: `aborted` with reason
   `disposed` (that is what the loop appends when the process is torn down
   mid-turn). A completion, a failure, and a human cancel all drop the row.
@@ -29,11 +30,11 @@ boot:
 | Skip | Why |
 | --- | --- |
 | stored header absent | the session no longer exists |
-| `header.origin === 'subagent'` | subagent routing owns that session |
+| `header.origin !== undefined` (`subagent`, `side`, etc.) | non-root sessions are not resumed independently |
 | archived session | the user archived the conversation |
 | goal paused or blocked | a paused/blocked goal is a deliberate hold (`complete` is not: work that kept running after a finished goal is still work) |
-| already-live agent | nothing to resume |
-| `SessionAlreadyOwnedError` / lock held | another writer owns it; skipped with a warning |
+| already-live agent | nothing to resume; row is preserved (HMR & concurrent open safe) |
+| `session/writer-held` / `SessionAlreadyOwnedError` | another writer owns it; skipped with a warning and row is preserved |
 | any thrown error in one conversation | contained per conversation |
 
 ## Configuration

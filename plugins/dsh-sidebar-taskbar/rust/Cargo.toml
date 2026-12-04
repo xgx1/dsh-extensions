@@ -1,6 +1,6 @@
 [package]
 name = "dsh-sidebar-taskbar-core"
-version = "0.1.0"
+version = "0.6.1"
 edition = "2024"
 description = "Host-side persistence for the sidebar task bar finished group (NDJSON over stdio + rusqlite)."
 publish = false

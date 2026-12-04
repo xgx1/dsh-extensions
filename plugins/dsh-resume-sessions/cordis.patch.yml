@@ -4,7 +4,7 @@
 # After the host reports startup readiness the row cold-resumes every session
 # whose turn was still open when the last host stopped and hands it one
 # follow-up message. The deployment switch is this config:
-#   enabled: false  — keep tracking nothing and resume nothing
+#   enabled: false  — keep tracking turn boundaries, resume nothing on boot
 #   delayMs         — spacing between two resumed sessions (serial, one at a time)
 - insert:
     - id: resume-sessions
