@@ -71,9 +71,11 @@ interface PersistenceSlice {
   list(): Promise<readonly PersistenceSnapshot[]>
 }
 
-/** A live conversation this plugin can wake; only the delivery method is used. */
+/** A live conversation this plugin can wake; only the delivery state and method are used. */
 interface ResumeTarget {
   followup(message: unknown): void
+  /** The loop's liveness flag: `running` covers maintenance, `idle` has no driver. */
+  readonly status?: string
 }
 /** The cold-resume slice, the same one a reply delivery uses. */
 interface SessionControllerSlice {
@@ -88,11 +90,6 @@ interface WorkspaceSlice {
 /** The live goal view the sweep honors. */
 interface GoalsSlice {
   get(agent: ResumeTarget): { readonly phase: string } | undefined
-}
-
-/** The Agents registry slice: a session that is already live needs no resume. */
-interface AgentsSlice {
-  get(sessionId: string): unknown
 }
 
 /** A `turn/end` reason, read only for the host-stop case. */
@@ -118,6 +115,22 @@ const RESUME_TEXT = [
  */
 export function goalBlocksResume(phase: string | undefined): boolean {
   return phase === 'paused' || phase === 'blocked'
+}
+
+/**
+ * Whether a live agent still needs the boot resume delivery. Being live is not
+ * proof of working: another startup plugin loads a stored conversation and parks
+ * a seed on the next-step queue, which opens no turn at all, so the row would be
+ * retired with nothing ever running. Only `running` — a turn, or the
+ * post-turn maintenance the loop counts as running — is real work in progress.
+ * An agent whose status this composition does not expose is resumed, because a
+ * missed delivery parks the conversation forever while a spare one only queues
+ * one message.
+ * @param status - the live agent's `status`, when the composition exposes it.
+ * @returns whether the sweep must still deliver the resume follow-up.
+ */
+export function liveAgentNeedsResume(status: string | undefined): boolean {
+  return status !== 'running'
 }
 
 /**
@@ -211,16 +224,23 @@ async function retire(ctx: Context, store: ActiveStore, id: string): Promise<voi
 /**
  * Resume one tracked conversation and hand it the follow-up. Every outcome is
  * contained here so one conversation can never fail the boot.
+ *
+ * Exported for tests: the sweep is the only production caller.
  * @param ctx - the plugin context.
  * @param controller - the cold-resume seam.
  * @param id - the tracked session id.
  */
-async function resumeOne(ctx: Context, controller: SessionControllerSlice, id: string): Promise<void> {
-  if ((ctx.get('agents') as AgentsSlice | undefined)?.get(id) !== undefined) return
+export async function resumeOne(ctx: Context, controller: SessionControllerSlice, id: string): Promise<void> {
   const resolved = await controller.resolveAgent(id)
   const agent = resolved.error === undefined ? resolved.agent : undefined
   if (agent === undefined) {
     ctx.logger.warn(`resume-sessions: could not resume conversation "${id}": ${renderThrown(resolved.error ?? 'no agent')}`)
+    return
+  }
+  // A live agent stays untouched while its turn runs; an idle one is what a
+  // startup seed or a finished turn leaves behind, and still needs the delivery.
+  if (!liveAgentNeedsResume(agent.status)) {
+    ctx.logger.info(`resume-sessions: conversation "${id}" already has a live agent; leaving it to its own turn`)
     return
   }
   const goals = ctx.get('goals') as GoalsSlice | undefined

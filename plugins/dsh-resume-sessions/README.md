@@ -32,7 +32,7 @@ boot:
 | `header.origin === 'subagent'` | subagent routing owns that session |
 | archived session | the user archived the conversation |
 | goal paused or blocked | a paused/blocked goal is a deliberate hold (`complete` is not: work that kept running after a finished goal is still work) |
-| already-live agent | nothing to resume |
+| live agent whose turn is running | it is already working, so a second delivery would only queue behind it (merely being *loaded* is not a skip: a startup seed sits on the next-step queue and opens no turn, so it would otherwise park the conversation) |
 | `SessionAlreadyOwnedError` / lock held | another writer owns it; skipped with a warning |
 | any thrown error in one conversation | contained per conversation |
 

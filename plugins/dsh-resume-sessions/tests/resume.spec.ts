@@ -3,7 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ActiveStore } from '../src/store.ts'
-import { goalBlocksResume, interruptedByShutdown, resolveConfig, selectResumes } from '../src/index.ts'
+import {
+  goalBlocksResume,
+  interruptedByShutdown,
+  liveAgentNeedsResume,
+  resolveConfig,
+  resumeOne,
+  selectResumes,
+} from '../src/index.ts'
 
 const dirs: string[] = []
 const stores: ActiveStore[] = []
@@ -37,6 +44,42 @@ describe('goalBlocksResume', () => {
     expect(goalBlocksResume('complete')).toBe(false)
     expect(goalBlocksResume('paused')).toBe(true)
     expect(goalBlocksResume('blocked')).toBe(true)
+  })
+})
+
+describe('liveAgentNeedsResume', () => {
+  it('leaves only an agent whose turn is already running', () => {
+    expect(liveAgentNeedsResume('idle')).toBe(true)
+    expect(liveAgentNeedsResume('running')).toBe(false)
+    // An unreadable status resumes rather than risks parking the work forever.
+    expect(liveAgentNeedsResume(undefined)).toBe(true)
+  })
+})
+
+describe('resumeOne', () => {
+  function scenario(status: string | undefined, phase?: string) {
+    const delivered: unknown[] = []
+    const agent = { id: 's', status, followup: (message: unknown) => { delivered.push(message) } }
+    const ctx = {
+      get: (key: string) => key === 'goals' ? { get: () => phase === undefined ? undefined : { phase } } : undefined,
+      logger: { info: () => {}, warn: () => {} },
+    }
+    return { ctx, delivered, controller: { resolveAgent: async () => ({ agent }) } }
+  }
+
+  it('delivers to a live agent another startup plugin only seeded', async () => {
+    const { ctx, delivered, controller } = scenario('idle')
+    await resumeOne(ctx as never, controller as never, 's')
+    expect(delivered).toHaveLength(1)
+  })
+
+  it('leaves a working agent and a held goal alone', async () => {
+    const running = scenario('running')
+    await resumeOne(running.ctx as never, running.controller as never, 's')
+    expect(running.delivered).toEqual([])
+    const held = scenario('idle', 'paused')
+    await resumeOne(held.ctx as never, held.controller as never, 's')
+    expect(held.delivered).toEqual([])
   })
 })
 
