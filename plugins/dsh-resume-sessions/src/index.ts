@@ -109,6 +109,18 @@ const RESUME_TEXT = [
 ].join(' ')
 
 /**
+ * Whether a live goal overrides the fact that this conversation was working when
+ * the host stopped. `complete` does not: a finished goal followed by more work
+ * leaves a running turn, which is exactly what this plugin resumes. Only a
+ * paused or blocked goal is a deliberate hold.
+ * @param phase - the live goal phase, if the conversation has one.
+ * @returns whether the goal is a decision the resume must respect.
+ */
+export function goalBlocksResume(phase: string | undefined): boolean {
+  return phase === 'paused' || phase === 'blocked'
+}
+
+/**
  * Whether this turn ending was the host going away mid-turn rather than the turn
  * reaching its own end. Only `cancel({ kind: 'disposed' })` marks a host stop;
  * a human stop, a failure, and a completion all finish the work.
@@ -220,7 +232,7 @@ async function resumeOne(ctx: Context, controller: SessionControllerSlice, id: s
     ctx.logger.warn(`resume-sessions: could not read the goal of conversation "${id}": ${renderThrown(error)}`)
     return
   }
-  if (phase !== undefined && phase !== 'active') {
+  if (goalBlocksResume(phase)) {
     ctx.logger.info(`resume-sessions: conversation "${id}" has a ${phase} goal; leaving it stopped`)
     return
   }

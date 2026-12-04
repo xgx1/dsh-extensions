@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ActiveStore } from '../src/store.ts'
-import { interruptedByShutdown, resolveConfig, selectResumes } from '../src/index.ts'
+import { goalBlocksResume, interruptedByShutdown, resolveConfig, selectResumes } from '../src/index.ts'
 
 const dirs: string[] = []
 const stores: ActiveStore[] = []
@@ -27,6 +27,16 @@ describe('interruptedByShutdown', () => {
     expect(interruptedByShutdown({ kind: 'aborted', reason: { kind: 'user' } })).toBe(false)
     expect(interruptedByShutdown({ kind: 'completed' })).toBe(false)
     expect(interruptedByShutdown({ kind: 'interrupted' })).toBe(false)
+  })
+})
+
+describe('goalBlocksResume', () => {
+  it('blocks only a goal that holds the work, not one that finished', () => {
+    expect(goalBlocksResume(undefined)).toBe(false)
+    expect(goalBlocksResume('active')).toBe(false)
+    expect(goalBlocksResume('complete')).toBe(false)
+    expect(goalBlocksResume('paused')).toBe(true)
+    expect(goalBlocksResume('blocked')).toBe(true)
   })
 })
 

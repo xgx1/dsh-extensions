@@ -31,7 +31,7 @@ boot:
 | stored header absent | the session no longer exists |
 | `header.origin === 'subagent'` | subagent routing owns that session |
 | archived session | the user archived the conversation |
-| live goal with phase other than `active` | a paused/blocked/completed goal is a decision |
+| goal paused or blocked | a paused/blocked goal is a deliberate hold (`complete` is not: work that kept running after a finished goal is still work) |
 | already-live agent | nothing to resume |
 | `SessionAlreadyOwnedError` / lock held | another writer owns it; skipped with a warning |
 | any thrown error in one conversation | contained per conversation |
