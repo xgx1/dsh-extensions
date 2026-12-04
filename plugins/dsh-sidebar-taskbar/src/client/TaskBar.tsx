@@ -121,8 +121,8 @@ const HOVER_CSS = [
   'color:var(--dsw-alias-label-primary)}',
 ].join('')
 
-/** One group of rows. */
-function Group({
+/** One group of rows (exported so the render tests can pin its row markup). */
+export function Group({
   label,
   rows,
   color,
@@ -144,6 +144,7 @@ function Group({
           <button
             type="button"
             data-taskbar-row=""
+            data-session-id={row.id}
             style={styles.row}
             onClick={() => { onJump(row.id) }}
             title={row.title}
@@ -155,6 +156,7 @@ function Group({
             <button
               type="button"
               data-taskbar-close=""
+              data-session-id={row.id}
               style={styles.close}
               onClick={() => { onDismiss(row.id) }}
               title={CLOSE_LABEL}

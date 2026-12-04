@@ -22,7 +22,7 @@ systemctl --user restart dsh-web
 | 部件 | 机制 |
 |---|---|
 | `src/client/mount.tsx` | 等待官方 `[data-slot="sidebar.workspaces"]` 容器（MutationObserver），在它之前插入任务栏锚点并 `createRoot` 挂载（aionui-panel 同款 DOM 挂载先例） |
-| `src/client/TaskBar.tsx` | `useSyncExternalStore` 订阅官方 sessions 快照与统一 UI 状态快照；三组分类渲染；点击 `uiWorkspace.openSession(id)` 跳转；ResizeObserver 检测侧边栏折叠（宽度 < 100px 隐藏） |
+| `src/client/TaskBar.tsx` | `useSyncExternalStore` 订阅官方 sessions 快照与统一 UI 状态快照；三组分类渲染；点击 `uiWorkspace.openSession(id)` 跳转；ResizeObserver 检测侧边栏折叠（宽度 < 100px 隐藏）。每个行按钮与关闭按钮都带 `data-session-id`（同名会话也能按 id 区分），行 `title` 用完整标题 |
 | `src/client/tasks.ts` | 纯函数分类：`runningRoots` 沿 `parentId` 把「自己或任一后代在跑」的根会话算作运行中；等待回复优先于运行中，运行中优先于绿色结束态；结束组按 `updatedAt` 最新在前，运行/等待组最旧在前；`origin === 'subagent'` 的会话三组全排除 |
 | `src/client/dismissals.ts` | 「运行结束」组的确认态：官方 `completionUnread` 上升**或**会话的 `running` 由真变假（本浏览器见过它运行）时入列、点 ✕ 出列，另在会话重新运行或离开列表时出列；子树还在跑时（`runningRoots`）暂不入列。持久化走宿主路由（`GET` / `PUT` 同一路径） |
 | `src/index.ts` | 宿主侧：提供 `/plugins/dsh-sidebar-taskbar/done` 路由（`GET` 读、`PUT` 写，写前校验 body），背后是 `store.ts` |
@@ -77,6 +77,7 @@ cargo test --manifest-path rust/Cargo.toml              # 侧车单测（不开�
 
 ## 变更记录
 
+- **0.6.1** — 任务栏行带会话标识：每个行按钮与其 ✕ 按钮加 `data-session-id="<会话 id>"`（行上仍有 `data-taskbar-row` 空值标记）。此前行上只有 `title`（如实的会话标题），同名会话（例如两个都叫「启用智能体团队持续运行」）在 DOM 上无法区分，只能靠所属分组猜；现在可按下发 id 精确断言/定位。`title` 仍用完整标题（宿主标题本身就有字节上限，不额外截断）。补 `tests/taskbar-render.spec.tsx`（4 项渲染断言）并把 `Group` 导出以便测试直接钉住行标记。
 - **0.6.0** — ① 子 agent 是本轮没做完的活：主会话 `running` 变假但还有 subagent 在跑时，这一行留在「运行中」，且结束组要等整棵子树静下来才入列（`tasks.ts` 新增 `runningRoots`，沿 `parentId` 归并到根会话）。只看运行不看等待，子会话实时状态优先于行上的标志。② 宿主持久化改 Rust：新增 `rust/` 侧车（`dsh-sidebar-taskbar-core`，rusqlite bundled + NDJSON over stdio），`src/store.ts` 变成侧车客户端，去掉 `@tursodatabase/database` 依赖；表结构与库文件路径不变，老 `taskbar.db` 直接可读。**升级后要重启 dsh-web**，并且先 `cargo build --release`（`nub run build` 已含）。
 
 - **0.5.1** — 修复「在主视图里跑完的会话不进入运行结束组」，并修复刷新页面会把结束组抹掉。根因：官方 `completionUnread` 对可见且聚焦的主视图会话是抑制的（`ui-session-status` 的 `publishStatus` 里 `id !== viewing` 才升旗标），而旧实现只认旗标上升，于是你盯着跑的那一轮结束后绿组一直是空的。现在入列信号改为「`completionUnread` 上升 **或** `running` 由真变假（本浏览器见过它运行）」；其余三条出列规则（点 ✕、重新运行、离开列表）不变。浏览器半在内存里记住「见过运行」的会话（不持久化：页面关着时错过的完成仍靠官方旗标），`DoneState.unread` 的字段名与库表不变，语义从「旗标已升过」变成「本轮完成已宣布」。同版修掉一个连带 bug：`sessions.list.phase` 还是 `pending`（刷新后刚到、列表还没回来）时不再折叠，否则空快照会立刻把宿主里已存的结束行覆盖成空——刷新之后结束组整组消失。
