@@ -38,7 +38,7 @@ TS 侧提供的方法只有四个：`tool.specs`、`tool.call`、`http.handle`�
 | 项 | 解析顺序 |
 |---|---|
 | 核心二进制 | `DSH_TASK_MANAGER_CORE_BIN` → `<plugin>/rust/target/release/dsh-task-manager-core` → `.../target/debug/...` → `PATH` |
-| 状态目录 | `DSH_TASK_MANAGER_STATE_DIR` → `$DSH_HOME/task-manager` → `$HOME/task-manager` |
+| 状态目录 | `DSH_TASK_MANAGER_STATE_DIR` → `$DSH_HOME/task-manager` → `$HOME/.dsh/task-manager` |
 
 构建：`cd rust && cargo build --release`（产物约 8 MB，静态链接 SQLite）。
 
