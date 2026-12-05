@@ -432,6 +432,9 @@ describe('Group & TaskBar static markup + Dracula design tokens', () => {
     expect(TASKBAR_CSS).toContain('--dsw-alias-brand-primary')
     // Pure CSS collapse rule hides taskbar immediately when sidebar collapses, even in throttled tabs.
     expect(TASKBAR_CSS).toContain('[data-sidebar-collapsed="true"] [data-dsh-taskbar-anchor]')
+    // Taskbar expands naturally without a max-height scroll cap clipping running rows.
+    expect(TASKBAR_CSS).not.toContain('max-height:')
+    expect(TASKBAR_CSS).not.toContain('overflow-y:auto')
   })
 
   it('renders semantic <nav> landmark and <section>/<ul>/<li> structure for full TaskBar', () => {
