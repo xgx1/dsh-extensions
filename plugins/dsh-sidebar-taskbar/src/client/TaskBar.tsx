@@ -9,6 +9,7 @@ import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/c
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { classifyTasks, type TaskRow } from './tasks.ts'
+import { TaskBarPrefetcher, type RetainedSessionRef } from './prefetch.ts'
 import {
   createSaveQueue,
   dismissAllDone,
@@ -36,6 +37,8 @@ export interface TaskBarSessions {
   /** Unified UI status snapshot from the `uiSession` client service. */
   status: SnapshotSource<SessionStatusSnapshot>
   open(id: SessionId): void
+  /** Optional non-activating background retention keeping visible taskbar sessions warm. */
+  retain?(id: SessionId): RetainedSessionRef
 }
 
 /** Semantic group identifier. */
@@ -552,6 +555,26 @@ export function TaskBar({ sessions, host }: TaskBarProps) {
   const groups = classifyTasks(list, status, new Set(done.shown))
   const doneRowsRef = useRef(groups.done)
   doneRowsRef.current = groups.done
+
+  const prefetchIds = [
+    ...groups.waiting.map(row => row.id),
+    ...groups.running.map(row => row.id),
+    ...groups.done.map(row => row.id),
+  ]
+  const prefetchKey = prefetchIds.join('\n')
+  const prefetcherRef = useRef<TaskBarPrefetcher | null>(null)
+  useEffect(() => {
+    if (sessions.retain === undefined) return
+    const prefetcher = new TaskBarPrefetcher(sessions.retain)
+    prefetcherRef.current = prefetcher
+    return () => {
+      if (prefetcherRef.current === prefetcher) prefetcherRef.current = null
+      prefetcher.dispose()
+    }
+  }, [sessions.retain])
+  useEffect(() => {
+    prefetcherRef.current?.sync(prefetchIds, list.phase === 'ready' && persistence !== 'loading')
+  }, [prefetchKey, list.phase, persistence, sessions.retain])
 
   const navRef = useRef<HTMLElement>(null)
   const pendingFocusRef = useRef<PendingFocus | null>(null)

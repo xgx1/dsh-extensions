@@ -10,6 +10,13 @@ import { DoneStore } from './store.ts'
 export const inject = ['webServer']
 export const DONE_PATH = '/plugins/dsh-sidebar-taskbar/done'
 const MAX_BODY_BYTES = 512 * 1024
+const WARMUP_DELAY_MS = 1500
+const WARMUP_CONCURRENCY = 2
+const WARMUP_MAX_SESSIONS = 25
+
+interface WarmSessionController {
+  warmSessionTail?(sessionId: string, signal?: AbortSignal): Promise<boolean>
+}
 
 interface WebServer {
   register(route: {
@@ -23,6 +30,7 @@ type HomePath = (...segments: string[]) => string
 
 export interface TaskbarHostConfig {
   readonly core?: string
+  readonly warmupDelayMs?: number
 }
 
 async function readRawBody(req: IncomingMessage): Promise<{ body: string; bodyTooLarge: boolean }> {
@@ -46,6 +54,44 @@ export function apply(ctx: Context, config?: TaskbarHostConfig): void {
   }
   const store = new DoneStore(home('taskbar.db'), config?.core)
   ctx.effect(() => () => store.close(), 'dsh-sidebar-taskbar: close the done store')
+  ctx.inject(['sessionController'], (warmCtx) => {
+    const controller = warmCtx.get('sessionController') as WarmSessionController | undefined
+    if (typeof controller?.warmSessionTail !== 'function') return
+    const abort = new AbortController()
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const state = await store.read()
+          if (abort.signal.aborted) return
+          const ids = state.shown.slice(0, WARMUP_MAX_SESSIONS)
+          if (ids.length === 0) return
+          let cursor = 0
+          let warmed = 0
+          const worker = async (): Promise<void> => {
+            while (!abort.signal.aborted && cursor < ids.length) {
+              const id = ids[cursor++]!
+              try {
+                if (await controller.warmSessionTail!(id, abort.signal)) warmed++
+              } catch {
+                // Best-effort startup warmup: ignore missing/corrupt sessions.
+              }
+            }
+          }
+          await Promise.all(Array.from({ length: Math.min(WARMUP_CONCURRENCY, ids.length) }, worker))
+          if (!abort.signal.aborted && warmed > 0) {
+            ctx.logger.info(`dsh-sidebar-taskbar: warmed ${String(warmed)}/${String(ids.length)} taskbar sessions`)
+          }
+        } catch {
+          // Best-effort startup warmup; route handler remains authoritative.
+        }
+      })()
+    }, config?.warmupDelayMs ?? WARMUP_DELAY_MS)
+    timer.unref?.()
+    warmCtx.effect(() => () => {
+      clearTimeout(timer)
+      abort.abort()
+    }, 'dsh-sidebar-taskbar: cancel startup warmup')
+  })
   ctx.effect(() => webServer.register({
     kind: 'exact',
     path: DONE_PATH,
