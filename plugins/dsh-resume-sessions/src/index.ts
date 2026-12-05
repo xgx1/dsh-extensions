@@ -16,6 +16,7 @@ import {
   resolveDefaultCore,
   type Config,
   type EventAction,
+  type LiveAgent,
   type ResolvedConfig,
   type ResumeCoreOptions,
   type ResumeSelection,
@@ -28,6 +29,7 @@ export {
   resolveDefaultCore,
   type Config,
   type EventAction,
+  type LiveAgent,
   type ResolvedConfig,
   type ResumeCoreOptions,
   type ResumeSelection,
@@ -67,9 +69,11 @@ export interface PersistenceSlice {
   list(): Promise<readonly PersistenceSnapshot[]>
 }
 
-/** A live conversation this plugin can wake; only the delivery method is used. */
+/** A live conversation this plugin can wake; only the delivery state and method are used. */
 export interface ResumeTarget {
   followup(message: unknown): void
+  /** The loop's liveness flag: `running` covers maintenance, `idle` has no driver. */
+  readonly status?: string
 }
 
 /** The cold-resume slice, the same one a reply delivery uses. */
@@ -87,9 +91,9 @@ interface GoalsSlice {
   get(agent: ResumeTarget): { readonly phase: string } | undefined
 }
 
-/** The Agents registry slice: a session that is already live needs no resume. */
+/** The Agents registry slice: only a live agent whose turn is `running` skips resume. */
 interface AgentsSlice {
-  get(sessionId: string): unknown
+  get(sessionId: string): { readonly status?: string } | undefined
 }
 
 /** A `turn/end` reason, forwarded verbatim to the Rust core. */
@@ -146,11 +150,32 @@ async function classifyResolveError(
   }
 }
 
+/** Check whether a live agent still needs boot resume; returns `'abort'` fail-safe on core errors. */
+async function checkLiveNeedsResume(
+  ctx: Context,
+  core: ResumeCoreClient,
+  id: string,
+  status: string | undefined,
+  signal: AbortSignal,
+): Promise<'resume' | 'running' | 'abort'> {
+  if (signal.aborted) return 'abort'
+  try {
+    const needs = await core.liveAgentNeedsResume(status)
+    if (signal.aborted) return 'abort'
+    return needs ? 'resume' : 'running'
+  } catch (error: unknown) {
+    if (!signal.aborted) {
+      ctx.logger.warn(`resume-sessions: could not check agent status for "${id}"; keeping row: ${renderThrown(error)}`)
+    }
+    return 'abort'
+  }
+}
+
 /**
  * Resume one tracked conversation and deliver the follow-up message.
- * Preserves the row when the session is already live, the sweep aborts, or
- * `resolveAgent` reports a writer-held lock; retires immediately before
- * `followup(...)` and restores on abort between retire and delivery.
+ * Preserves the row when the session already has a `running` agent, the sweep
+ * aborts, or `resolveAgent` reports a writer-held lock; retires immediately
+ * before `followup(...)` and restores on abort between retire and delivery.
  */
 export async function resumeOne(
   ctx: Context,
@@ -160,8 +185,17 @@ export async function resumeOne(
   prompt: string,
   signal: AbortSignal,
 ): Promise<void> {
-  // Live session (HMR reload or opened during delayMs): preserve its row.
-  if ((ctx.get('agents') as AgentsSlice | undefined)?.get(id) !== undefined) return
+  // Running live session (HMR reload or opened during delayMs): preserve its row.
+  // An idle or status-less live agent (e.g. startup hook seed) still needs resume.
+  const preLive = (ctx.get('agents') as AgentsSlice | undefined)?.get(id)
+  if (preLive !== undefined) {
+    const preDecision = await checkLiveNeedsResume(ctx, core, id, preLive.status, signal)
+    if (preDecision === 'abort') return
+    if (preDecision === 'running') {
+      ctx.logger.info(`resume-sessions: conversation "${id}" already has a live agent; leaving it to its own turn`)
+      return
+    }
+  }
   if (signal.aborted) return
 
   let resolved: { agent?: ResumeTarget; error?: unknown }
@@ -194,6 +228,15 @@ export async function resumeOne(
   }
 
   const agent = resolved.agent
+  // A live agent stays untouched while its turn runs; an idle one is what a
+  // startup seed or a finished turn leaves behind, and still needs the delivery.
+  const liveDecision = await checkLiveNeedsResume(ctx, core, id, agent.status, signal)
+  if (liveDecision === 'abort') return
+  if (liveDecision === 'running') {
+    ctx.logger.info(`resume-sessions: conversation "${id}" already has a live agent; leaving it to its own turn`)
+    return
+  }
+
   const goals = ctx.get('goals') as GoalsSlice | undefined
   let phase: string | undefined
   try {
@@ -272,9 +315,20 @@ export async function sweep(
   }
 
   const agents = ctx.get('agents') as AgentsSlice | undefined
-  const liveIds = agents === undefined ? [] : tracked.filter(id => agents.get(id) !== undefined)
+  const liveAgents: LiveAgent[] = []
+  if (agents !== undefined) {
+    for (const id of tracked) {
+      const live = agents.get(id)
+      if (live !== undefined) {
+        liveAgents.push({
+          id,
+          ...(live.status !== undefined ? { status: live.status } : {}),
+        })
+      }
+    }
+  }
 
-  const selected = await core.selectResumes({ headers, archivedIds, liveIds })
+  const selected = await core.selectResumes({ headers, archivedIds, liveAgents })
   if (signal.aborted) return
   try {
     await core.dropAll(selected.drop)

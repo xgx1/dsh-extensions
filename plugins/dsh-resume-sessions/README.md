@@ -17,7 +17,7 @@ process management.
 
 - **Rust core (`rust/`)**:
   - `src/config.rs`: strict plain-object config validation (`enabled`, `delayMs`, `prompt`, `dbPath`), rejecting unknown keys and out-of-range values.
-  - `src/policy.rs`: `interrupted_by_shutdown`, `goal_blocks_resume`, `is_writer_held_error`, `decide_session_event`, and `partition_resumes`.
+  - `src/policy.rs`: `interrupted_by_shutdown`, `goal_blocks_resume`, `live_agent_needs_resume`, `is_writer_held_error`, `decide_session_event`, and `partition_resumes_with_agents`.
   - `src/store.rs`: bundled `rusqlite` SQLite store keeping 100% schema compatibility with `active(session_id TEXT PRIMARY KEY) STRICT` in `<DSH_HOME>/resume.db` (WAL mode, `busy_timeout = 5s`, `PRAGMA synchronous = NORMAL`, `0700` parent dir on Unix, `PRAGMA wal_checkpoint(TRUNCATE)` on EOF/`close`).
   - `src/lib.rs` & `src/main.rs`: bounded 1 MiB NDJSON stdin reader, persistent stdio server (`dsh-resume-sessions-core <db path>`), and one-shot `--resolve-config` validator. Startup and fatal I/O errors write strictly to `stderr`.
 - **TypeScript DSH boundary (`src/`)**:
@@ -48,7 +48,7 @@ boot:
 | `header.origin !== undefined` (`subagent`, `side`, etc.) | non-root sessions are not resumed independently |
 | archived session | the user archived the conversation |
 | goal paused or blocked | a paused/blocked goal is a deliberate hold (`complete` is not: work that kept running after a finished goal is still work) |
-| already-live agent | nothing to resume; row is preserved (HMR & concurrent open safe) |
+| live agent whose turn is running | it is already working, so a second delivery would only queue behind it; row is preserved (merely being *loaded* is not a skip: a startup seed sits idle and opens no turn, so skipping it would park the conversation) |
 | `session/writer-held` / `SessionAlreadyOwnedError` | another writer owns it; skipped with a warning and row is preserved |
 | any thrown error in one conversation | contained per conversation |
 

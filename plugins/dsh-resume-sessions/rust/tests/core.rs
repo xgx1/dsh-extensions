@@ -551,6 +551,47 @@ fn binary_resolve_config_oneshot_mode() {
     assert!(ans_bad["error"].as_str().unwrap().contains("unknown config key"));
 }
 
+#[test]
+fn live_agent_needs_resume_and_partition_status() {
+    use dsh_resume_sessions_core::{LiveAgent, live_agent_needs_resume, partition_resumes_with_agents};
+
+    assert!(live_agent_needs_resume(Some("idle")));
+    assert!(!live_agent_needs_resume(Some("running")));
+    assert!(live_agent_needs_resume(None));
+
+    let tracked: Vec<String> = ["s-run", "s-idle", "s-unknown", "s-cold"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let live_agents = vec![
+        LiveAgent { id: "s-run".into(), status: Some("running".into()) },
+        LiveAgent { id: "s-idle".into(), status: Some("idle".into()) },
+        LiveAgent { id: "s-unknown".into(), status: None },
+    ];
+    let sel = partition_resumes_with_agents(&tracked, None, &[], &[], &live_agents);
+    assert_eq!(sel.live, vec!["s-run"]);
+    assert_eq!(sel.resume, vec!["s-idle", "s-unknown", "s-cold"]);
+    assert!(sel.drop.is_empty());
+
+    let dir = tempdir().expect("tempdir");
+    let mut store = Store::open(&dir.path().join("live-status.db")).expect("open");
+    store.keep("s-run").unwrap();
+    store.keep("s-idle").unwrap();
+    let step_run = dsh_resume_sessions_core::step(&mut store, r#"{"cmd":"live_agent_needs_resume","status":"running"}"#);
+    assert_eq!(parse(&step_run.response)["needsResume"], false);
+    let step_idle = dsh_resume_sessions_core::step(&mut store, r#"{"cmd":"live_agent_needs_resume","status":"idle"}"#);
+    assert_eq!(parse(&step_idle.response)["needsResume"], true);
+    let step_none = dsh_resume_sessions_core::step(&mut store, r#"{"cmd":"live_agent_needs_resume"}"#);
+    assert_eq!(parse(&step_none.response)["needsResume"], true);
+    let step_sel = dsh_resume_sessions_core::step(
+        &mut store,
+        r#"{"cmd":"select_resumes","archivedIds":[],"liveAgents":[{"id":"s-run","status":"running"},{"id":"s-idle","status":"idle"}]}"#,
+    );
+    let sel_json = parse(&step_sel.response);
+    assert_eq!(sel_json["live"], json!(["s-run"]));
+    assert_eq!(sel_json["resume"], json!(["s-idle"]));
+}
+
 #[cfg(unix)]
 #[test]
 fn binary_exits_1_on_genuine_stdin_io_error() {

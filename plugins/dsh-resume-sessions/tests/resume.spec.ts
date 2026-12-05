@@ -128,6 +128,14 @@ describe('metadata and Rust policy RPC', () => {
     expect(await core.goalBlocksResume('blocked')).toBe(true)
   })
 
+  it('leaves only a live agent whose turn is already running', async () => {
+    const { core } = await openCore()
+    expect(await core.liveAgentNeedsResume('idle')).toBe(true)
+    expect(await core.liveAgentNeedsResume('running')).toBe(false)
+    // An unreadable status resumes rather than risks parking the work forever.
+    expect(await core.liveAgentNeedsResume(undefined)).toBe(true)
+  })
+
   it('detects session/writer-held and SessionAlreadyOwnedError', async () => {
     const { core } = await openCore()
     expect(await core.isWriterHeldError({ code: 'session/writer-held' })).toBe(true)
@@ -266,18 +274,52 @@ describe('scheduleSweep', () => {
 })
 
 describe('resumeOne', () => {
-  it('preserves row and skips resolveAgent when session is already live (HMR safety)', async () => {
+  it('preserves row and skips resolveAgent when session already has a running live agent (HMR safety)', async () => {
     const { core } = await openCore()
     await core.keep('s-live')
     const resolveAgent = vi.fn()
     const f = makeFakeCtx({
-      services: { agents: { get: (id: string) => (id === 's-live' ? {} : undefined) } },
+      services: { agents: { get: (id: string) => (id === 's-live' ? { status: 'running' } : undefined) } },
     })
 
     await resumeOne(f.ctx as never, core, { resolveAgent }, 's-live', DEFAULT_PROMPT, new AbortController().signal)
 
     expect(resolveAgent).not.toHaveBeenCalled()
     expect(await core.list()).toEqual(['s-live'])
+  })
+
+  it('delivers to an idle or unreadable-status live agent (e.g. startup seed) while leaving a running resolved agent alone', async () => {
+    const { core } = await openCore()
+    await core.keep('s-seeded-idle')
+    await core.keep('s-unknown-status')
+    await core.keep('s-running-resolved')
+    const delivered: string[] = []
+    const statuses = new Map<string, string | undefined>([
+      ['s-seeded-idle', 'idle'],
+      ['s-unknown-status', undefined],
+      ['s-running-resolved', 'running'],
+    ])
+    const f = makeFakeCtx({
+      services: {
+        agents: { get: (id: string) => (id === 's-seeded-idle' ? { status: 'idle' } : undefined) },
+      },
+    })
+    const controller: SessionControllerSlice = {
+      resolveAgent: async (id) => ({
+        agent: {
+          status: statuses.get(id),
+          followup: () => { delivered.push(id) },
+        },
+      }),
+    }
+
+    await resumeOne(f.ctx as never, core, controller, 's-seeded-idle', DEFAULT_PROMPT, new AbortController().signal)
+    await resumeOne(f.ctx as never, core, controller, 's-unknown-status', DEFAULT_PROMPT, new AbortController().signal)
+    await resumeOne(f.ctx as never, core, controller, 's-running-resolved', DEFAULT_PROMPT, new AbortController().signal)
+
+    expect(delivered).toEqual(['s-seeded-idle', 's-unknown-status'])
+    // Running agent preserves its row; idle & unknown-status agents were resumed and retired.
+    expect(await core.list()).toEqual(['s-running-resolved'])
   })
 
   it('preserves row on session/writer-held return or throw and SessionAlreadyOwnedError', async () => {
@@ -410,17 +452,22 @@ describe('resumeOne', () => {
 })
 
 describe('sweep', () => {
-  it('proceeds when workspaceRegistry.archivedSessionIds throws, and preserves rows opened during delayMs', async () => {
+  it('proceeds when workspaceRegistry.archivedSessionIds throws, resumes idle seeded agents, and preserves running rows opened during delayMs', async () => {
     const { core } = await openCore()
     await core.keep('s1')
+    await core.keep('s-seeded-idle')
     await core.keep('s2')
     await core.keep('s-side')
     await core.keep('s-pre-live')
 
-    const liveAgents = new Set<string>(['s-pre-live'])
+    const liveAgents = new Map<string, { status?: string }>([
+      ['s-pre-live', { status: 'running' }],
+      ['s-seeded-idle', { status: 'idle' }],
+    ])
     const resumed: string[] = []
     const snapshots: PersistenceSnapshot[] = [
       { header: { id: 's1' } },
+      { header: { id: 's-seeded-idle' } },
       { header: { id: 's2' } },
       { header: { id: 's-side', origin: 'side' } },
       { header: { id: 's-pre-live' } },
@@ -431,15 +478,16 @@ describe('sweep', () => {
         sessionController: {
           resolveAgent: async (id: string) => ({
             agent: {
+              status: liveAgents.get(id)?.status,
               followup: () => {
                 resumed.push(id)
-                // Simulate user opening s2 during the delay between s1 and s2.
-                liveAgents.add('s2')
+                // Simulate user starting a turn in s2 during the delay between s1 and s2.
+                liveAgents.set('s2', { status: 'running' })
               },
             },
           }),
         },
-        agents: { get: (id: string) => (liveAgents.has(id) ? {} : undefined) },
+        agents: { get: (id: string) => liveAgents.get(id) },
         workspaceRegistry: {
           get archivedSessionIds() {
             throw new Error('registry not initialized')
@@ -450,9 +498,9 @@ describe('sweep', () => {
 
     await sweep(f.ctx as never, core, 10, DEFAULT_PROMPT, new AbortController().signal)
 
-    expect(resumed).toEqual(['s1'])
+    expect(resumed).toEqual(['s1', 's-seeded-idle'])
     expect(f.warn).toHaveBeenCalledTimes(1)
-    // s-side was dropped; s1 was retired; s-pre-live and s2 stay preserved.
+    // s-side was dropped; s1 and s-seeded-idle were retired; running s-pre-live and s2 stay preserved.
     expect((await core.list()).sort()).toEqual(['s-pre-live', 's2'])
   })
 

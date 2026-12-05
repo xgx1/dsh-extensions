@@ -10,7 +10,8 @@ use serde_json::Value;
 
 use crate::Error;
 use crate::policy::{
-    EventDecision, ResumeSelection, StoredHeader, decide_session_event, partition_resumes,
+    EventDecision, LiveAgent, ResumeSelection, StoredHeader, decide_session_event,
+    partition_resumes_with_agents,
 };
 
 /// Maximum length of one session ID in Unicode scalar values.
@@ -155,8 +156,26 @@ impl Store {
         archived_ids: &[String],
         live_ids: &[String],
     ) -> Result<ResumeSelection, Error> {
+        self.select_resumes_with_agents(headers, archived_ids, live_ids, &[])
+    }
+
+    /// Read tracked rows and partition them using both explicit running IDs and
+    /// live agent status entries (skipping only agents with `status == "running"`).
+    pub fn select_resumes_with_agents(
+        &self,
+        headers: Option<&[StoredHeader]>,
+        archived_ids: &[String],
+        live_ids: &[String],
+        live_agents: &[LiveAgent],
+    ) -> Result<ResumeSelection, Error> {
         let tracked = self.list()?;
-        Ok(partition_resumes(&tracked, headers, archived_ids, live_ids))
+        Ok(partition_resumes_with_agents(
+            &tracked,
+            headers,
+            archived_ids,
+            live_ids,
+            live_agents,
+        ))
     }
 
     /// Apply policy + SQLite mutation for one `session/event`.

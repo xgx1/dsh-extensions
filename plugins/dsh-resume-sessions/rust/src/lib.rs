@@ -15,9 +15,10 @@ pub use config::{
     ResolvedConfig, resolve_config, resolve_config_with_undefined_keys,
 };
 pub use policy::{
-    EventDecision, InnerReason, ResumeSelection, StoredHeader, TurnEndReason,
+    EventDecision, InnerReason, LiveAgent, ResumeSelection, StoredHeader, TurnEndReason,
     decide_session_event, goal_blocks_resume, interrupted_by_shutdown,
-    interrupted_by_shutdown_value, is_writer_held_error, partition_resumes,
+    interrupted_by_shutdown_value, is_writer_held_error, live_agent_needs_resume,
+    partition_resumes, partition_resumes_with_agents,
 };
 pub use store::{MAX_ID_CHARS, MAX_IDS_BATCH, Store, validate_session_id, validate_session_ids};
 
@@ -133,6 +134,10 @@ enum Request {
         #[serde(default)]
         phase: Option<String>,
     },
+    LiveAgentNeedsResume {
+        #[serde(default)]
+        status: Option<String>,
+    },
     IsWriterHeldError {
         #[serde(default)]
         code: Option<String>,
@@ -148,6 +153,8 @@ enum Request {
         archived_ids: Vec<String>,
         #[serde(default, rename = "liveIds")]
         live_ids: Vec<String>,
+        #[serde(default, rename = "liveAgents")]
+        live_agents: Vec<LiveAgent>,
     },
     RecordSessionEvent {
         #[serde(rename = "sessionId")]
@@ -270,6 +277,10 @@ pub fn step(store: &mut Store, line: &str) -> Step {
             serde_json::json!({ "ok": true, "blocks": goal_blocks_resume(phase.as_deref()) }),
             false,
         ),
+        Request::LiveAgentNeedsResume { status } => ok_step(
+            serde_json::json!({ "ok": true, "needsResume": live_agent_needs_resume(status.as_deref()) }),
+            false,
+        ),
         Request::IsWriterHeldError {
             code,
             name,
@@ -282,7 +293,13 @@ pub fn step(store: &mut Store, line: &str) -> Step {
             headers,
             archived_ids,
             live_ids,
-        } => match store.select_resumes(headers.as_deref(), &archived_ids, &live_ids) {
+            live_agents,
+        } => match store.select_resumes_with_agents(
+            headers.as_deref(),
+            &archived_ids,
+            &live_ids,
+            &live_agents,
+        ) {
             Ok(sel) => ok_step(
                 serde_json::json!({ "ok": true, "resume": sel.resume, "drop": sel.drop, "live": sel.live }),
                 false,

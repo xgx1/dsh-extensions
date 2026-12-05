@@ -37,6 +37,12 @@ export interface StoredHeader {
   readonly origin?: string
 }
 
+/** Live agent entry observed in the host's Agents registry. */
+export interface LiveAgent {
+  readonly id: string
+  readonly status?: string
+}
+
 /** Partitioned sweep candidates returned by Rust `select_resumes`. */
 export interface ResumeSelection {
   readonly resume: string[]
@@ -60,6 +66,7 @@ type OkReply = {
   config?: ResolvedConfig
   interrupted?: boolean
   blocks?: boolean
+  needsResume?: boolean
   writerHeld?: boolean
   resume?: string[]
   drop?: string[]
@@ -220,6 +227,14 @@ export class ResumeCoreClient {
     return Boolean(reply.blocks)
   }
 
+  async liveAgentNeedsResume(status: string | undefined): Promise<boolean> {
+    const reply = assertOk(
+      await this.request({ cmd: 'live_agent_needs_resume', ...(status !== undefined ? { status } : {}) }),
+      'live_agent_needs_resume',
+    )
+    return Boolean(reply.needsResume)
+  }
+
   async isWriterHeldError(error: unknown): Promise<boolean> {
     const body: Record<string, unknown> = { cmd: 'is_writer_held_error' }
     if (typeof error === 'object' && error !== null) {
@@ -235,14 +250,16 @@ export class ResumeCoreClient {
   async selectResumes(input: {
     readonly headers?: readonly StoredHeader[]
     readonly archivedIds: readonly string[]
-    readonly liveIds: readonly string[]
+    readonly liveIds?: readonly string[]
+    readonly liveAgents?: readonly LiveAgent[]
   }): Promise<ResumeSelection> {
     const reply = assertOk(
       await this.request({
         cmd: 'select_resumes',
         ...(input.headers !== undefined ? { headers: input.headers } : {}),
         archivedIds: input.archivedIds,
-        liveIds: input.liveIds,
+        ...(input.liveIds !== undefined ? { liveIds: input.liveIds } : {}),
+        ...(input.liveAgents !== undefined ? { liveAgents: input.liveAgents } : {}),
       }),
       'select_resumes',
     )
