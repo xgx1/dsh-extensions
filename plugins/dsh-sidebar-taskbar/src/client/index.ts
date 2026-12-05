@@ -17,6 +17,16 @@ import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-s
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { mountTaskBar } from './mount.tsx'
 
+declare module '@deepseek-ai/dsh-api-session-controller/client' {
+  interface SessionReferenceSourceMap {
+    /** Task-bar background retention keeping visible tasks warm for instant switches. */
+    taskbar: unknown
+  }
+  interface SessionRetainFacetMap {
+    conversation: unknown
+  }
+}
+
 /**
  * Required services: the Session list, the `uiSession` status sub-service, and navigation.
  * `uiSession.sessionStatus` is a Cordis sub-service of its own (provided by
@@ -42,5 +52,6 @@ export function apply(ctx: ClientContext): void {
     list: ctx.sessions.list,
     status: ctx.uiSession.sessionStatus,
     open: (id) => { uiWorkspace.openSession(id) },
+    retain: (id) => ctx.sessions.retain(id, { source: 'taskbar', facets: { conversation: true } }),
   }), 'dsh-sidebar-taskbar: mount')
 }
