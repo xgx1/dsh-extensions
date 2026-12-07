@@ -41,6 +41,15 @@ export interface TaskBarSessions {
   retain?(id: SessionId): RetainedSessionRef
 }
 
+/** A right-clicked task row, shaped for the shell's `contextMenus` session target. */
+export interface SessionMenuTarget {
+  kind: 'session'
+  value: { sessionId: SessionId; displayTitle: string }
+}
+
+/** Opens the shell context menu for one task row; false keeps the browser default menu. */
+export type OpenRowMenu = (target: SessionMenuTarget, point: { x: number; y: number }) => boolean
+
 /** Semantic group identifier. */
 export type TaskGroupKind = 'done' | 'running' | 'waiting'
 
@@ -238,6 +247,8 @@ export interface GroupProps {
   onJump: (id: SessionId) => void
   onDismiss?: (id: SessionId, index: number) => void
   onClear?: () => void
+  /** Right-click hook for rows; omitted keeps the browser menu. */
+  openMenu?: OpenRowMenu
 }
 
 /** One collapsible group of task rows (exported for static and interactive render tests). */
@@ -250,6 +261,7 @@ export function Group({
   onJump,
   onDismiss,
   onClear,
+  openMenu,
 }: GroupProps) {
   if (rows.length === 0) return null
   const headingId = `dsh-tb-heading-${kind}`
@@ -320,6 +332,10 @@ export function Group({
                   aria-label={`${row.title}，${desc}`}
                   title={row.title}
                   onClick={() => { onJump(row.id) }}
+                  onContextMenu={openMenu === undefined ? undefined : (event) => {
+                    const handled = openMenu({ kind: 'session', value: { sessionId: row.id, displayTitle: row.title } }, { x: event.clientX, y: event.clientY })
+                    if (handled) event.preventDefault()
+                  }}
                 >
                   <StatusIcon kind={kind} failed={isFailed} />
                   <span className="dsh-tb-title">{row.title}</span>
@@ -375,13 +391,15 @@ export interface TaskBarProps {
   sessions: TaskBarSessions
   /** Stable anchor element owned by `mount.tsx`, observed unconditionally for collapse. */
   host?: HTMLElement | null
+  /** Right-click hook for rows; omitted keeps the browser menu. */
+  openMenu?: OpenRowMenu
 }
 
 /**
  * Render the task bar from the live sessions snapshot.
  * Returns `null` when nothing signals or the sidebar is collapsed.
  */
-export function TaskBar({ sessions, host }: TaskBarProps) {
+export function TaskBar({ sessions, host, openMenu }: TaskBarProps) {
   const subscribeList = useCallback(
     (callback: () => void) => sessions.list.subscribe(callback),
     [sessions.list],
@@ -649,6 +667,7 @@ export function TaskBar({ sessions, host }: TaskBarProps) {
         onJump={jump}
         onDismiss={dismiss}
         onClear={clearDone}
+        openMenu={openMenu}
       />
       <Group
         kind="running"
@@ -657,6 +676,7 @@ export function TaskBar({ sessions, host }: TaskBarProps) {
         collapsed={collapsedGroups.running}
         onToggle={toggleRunning}
         onJump={jump}
+        openMenu={openMenu}
       />
       <Group
         kind="waiting"
@@ -665,6 +685,7 @@ export function TaskBar({ sessions, host }: TaskBarProps) {
         collapsed={collapsedGroups.waiting}
         onToggle={toggleWaiting}
         onJump={jump}
+        openMenu={openMenu}
       />
     </nav>
   )

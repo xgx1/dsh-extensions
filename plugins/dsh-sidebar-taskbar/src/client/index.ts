@@ -16,6 +16,7 @@ import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { mountTaskBar } from './mount.tsx'
+import type { SessionMenuTarget } from './TaskBar.tsx'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
@@ -40,6 +41,26 @@ interface UiWorkspaceNavigation {
   openSession(sessionId: SessionId): void
 }
 
+/** The shell `contextMenus` face this package calls (open only). */
+interface ContextMenusService {
+  open(target: SessionMenuTarget, point: { x: number; y: number }): void
+}
+
+/**
+ * Read the optional `contextMenus` service: hosts without it keep the browser menu.
+ * @param ctx - client root context.
+ * @returns the service face, or undefined when the host provides none.
+ */
+function readContextMenus(ctx: ClientContext): ContextMenusService | undefined {
+  try {
+    const viaGet = (ctx as unknown as { get?: (name: string) => unknown }).get?.('contextMenus')
+    if (viaGet !== undefined) return viaGet as ContextMenusService
+    return (ctx as unknown as { contextMenus?: ContextMenusService }).contextMenus
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Mount the browser half.
  * @param ctx - client root context.
@@ -53,5 +74,11 @@ export function apply(ctx: ClientContext): void {
     status: ctx.uiSession.sessionStatus,
     open: (id) => { uiWorkspace.openSession(id) },
     retain: (id) => ctx.sessions.retain(id, { source: 'taskbar', facets: { conversation: true } }),
+  }, (target, point) => {
+    // Resolve per click: the host provides `contextMenus` after this plugin mounts.
+    const contextMenus = readContextMenus(ctx)
+    if (contextMenus === undefined) return false
+    contextMenus.open(target, point)
+    return true
   }), 'dsh-sidebar-taskbar: mount')
 }

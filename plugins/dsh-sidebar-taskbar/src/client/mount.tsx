@@ -7,7 +7,7 @@
  */
 import { Component, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { TASKBAR_CSS, TaskBar, type TaskBarSessions } from './TaskBar.tsx'
+import { TASKBAR_CSS, TaskBar, type OpenRowMenu, type TaskBarSessions } from './TaskBar.tsx'
 
 /** The official workspace-browser slot container (rendered with data-slot). */
 const WORKSPACES_SELECTOR = '[data-slot="sidebar.workspaces"]'
@@ -59,9 +59,10 @@ export class TaskBarErrorBoundary extends Component<{ children: ReactNode }, { h
 /**
  * Mount the task bar above the workspace browser.
  * @param sessions - the sessions face for the bar.
+ * @param openMenu - optional right-click hook for rows; absent keeps the browser menu.
  * @returns a disposer unmounting the tree, removing the anchor, and cleaning up styles/observers.
  */
-export function mountTaskBar(sessions: TaskBarSessions): () => void {
+export function mountTaskBar(sessions: TaskBarSessions, openMenu?: OpenRowMenu): () => void {
   let root: Root | undefined
   let anchor: HTMLDivElement | undefined
   let disposed = false
@@ -106,7 +107,7 @@ export function mountTaskBar(sessions: TaskBarSessions): () => void {
     root = createRoot(anchor)
     root.render(
       <TaskBarErrorBoundary>
-        <TaskBar sessions={sessions} host={anchor} />
+        <TaskBar sessions={sessions} host={anchor} openMenu={openMenu} />
       </TaskBarErrorBoundary>,
     )
     // Watch only the slot's direct parent (non-subtree) to re-attach if the slot remounts.
