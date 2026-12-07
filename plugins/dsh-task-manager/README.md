@@ -20,7 +20,7 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
 
 `queued`（已派发）→ `running`（执行中）→ `waiting`（待回复）→ `paused`（已暂停，含级联阻塞下游）→ `done`（已完成，带未读绿点直至确认）｜ `failed`（失败，支持一键重试或打回升级返工）。
 
-## 7 个 LLM 工具（Rust 角色过滤 + 硬鉴权）
+## 8 个 LLM 工具（Rust 角色过滤 + 硬鉴权，ADR-0018 三会话闭环）
 
 | 工具 | 允许角色 | 说明 |
 |---|---|---|
@@ -29,7 +29,8 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
 | `task_refactor` | `project`, `general` | 跨批次原子重构项目目标圈、验收圈、任务去重合并与插队重排 |
 | `task_start` | `project`, `general` | 启动或唤醒全功能执行会话（`cwd` / 并发自动 `worktree`，零自动 merge） |
 | `task_question` | `global`, `project`, `exec`, `general` | 向卡片挂问题与推荐答案（支持 `blocking: true` 级联暂停下游） |
-| `task_report` | `exec`, `project`, `general` | 提交/追加多轮 Markdown 执行汇报（保留历史 `reports`；若会话直接答复未调本工具，正常 `turn/end` 也会兜底同步最新答复到面板） |
+| `task_report` | `exec`, `project`, `general` | 开发提交执行汇报（自动交由更高一档模型的独立测试会话）；测试会话传 `verdict: "pass" \| "reject"` 放行下游或打回开发（内环上限 3 轮） |
+| `task_acceptance_submit` | `exec`, `project`, `general` | 验收圈独立验收会话提交逐模块冒烟裁决：`pass` 硬校验必填 6 项人工测试文档并直通人工验收面板，`reject` 打回测试会话补复现用例再返工开发（外环上限 2 轮） |
 | `task_list` | 全部角色 | 查询任务清单、项目编排图、模型路由配置与管理器注册表 |
 
 ## 12 条 HTTP 路由（`/plugins/dsh-task-manager`）

@@ -499,7 +499,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
     finally { setBusyAction(null) }
   }
 
-  const handleStatusAction = async (task: TaskRecord, action: 'acknowledge' | 'fail' | 'retry' | 'pause' | 'resume' | 'rework' | 'delete', reason?: string): Promise<void> => {
+  const handleStatusAction = async (task: TaskRecord, action: 'acknowledge' | 'fail' | 'retry' | 'pause' | 'resume' | 'rework' | 'delete' | 'continue_test' | 'skip_test', reason?: string): Promise<void> => {
     setBusyAction(action); setDetailError(null)
     pollGuardRef.current.invalidate()
     try {
@@ -568,6 +568,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
   const globalSid = selectedTask?.globalSessionId ?? consoleState.global?.sessionId
   const projectSid = selectedTask ? (selectedTask.projectSessionId ?? consoleState.projects[selectedTask.project]?.sessionId) : undefined
   const execSid = selectedTask?.execSessionId
+  const testSid = selectedTask?.testSessionId
 
   const handleSelectTab = (tab: FilterTab): void => {
     setStatusTab(tab)
@@ -612,6 +613,27 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
         body: JSON.stringify({ project, action: 'reject', gateId, goalId, note }),
       })
       setAcceptanceNotice(t('rejectionSentNotice'))
+      await fetchState(false)
+      return true
+    } catch (err) {
+      setDetailError(formatError(err))
+      return false
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleGateEscape = async (project: string, gateId: string, action: 'rerun_acceptance' | 'skip_acceptance'): Promise<boolean> => {
+    setBusyAction(`${action}:${gateId}`)
+    setDetailError(null)
+    setAcceptanceNotice(null)
+    pollGuardRef.current.invalidate()
+    try {
+      await apiJson('/graph/action', {
+        method: 'POST',
+        body: JSON.stringify({ project, action, gateId }),
+      })
+      setAcceptanceNotice(t(action === 'rerun_acceptance' ? 'rerunAcceptanceNotice' : 'skipAcceptanceNotice'))
       await fetchState(false)
       return true
     } catch (err) {
@@ -759,8 +781,16 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                     </div>
                     <div className="dsh-taskm-card-meta">
                       <span>{shortPath(task.project || task.directory)}</span>
+                      {task.status === 'running' && task.phase === 'testing' ? (
+                        <span className="dsh-taskm-pill is-await-accept" data-task-phase="testing">
+                          {task.testRound && task.testRound > 0 ? `${t('phaseTesting')} #${task.testRound}` : t('phaseTesting')}
+                        </span>
+                      ) : task.status === 'running' ? (
+                        <span className="dsh-taskm-pill" data-task-phase="dev">{t('phaseDev')}</span>
+                      ) : null}
                       {task.batch ? <span className="dsh-taskm-pill">{task.batch}</span> : null}
                       {task.model ? <span className="dsh-taskm-pill" title={task.model}>{shortModelName(task.model)}</span> : null}
+                      {task.testModel ? <span className="dsh-taskm-pill" title={task.testModel}>{`${t('openTest')}: ${shortModelName(task.testModel)}`}</span> : null}
                       {openQ.length > 0 ? <span className="dsh-taskm-pill is-warn" data-open-questions={openQ.length}>{`${t('questionsTitle')} ${openQ.length}`}</span> : null}
                       {awaitingAcceptance ? (
                         <span className={task.needsReview && readyGateCount === 0 ? 'dsh-taskm-pill is-warn' : 'dsh-taskm-pill is-await-accept'} data-awaiting-acceptance="true">
@@ -789,6 +819,8 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                 onDismissNotice={() => setAcceptanceNotice(null)}
                 onAcceptGate={handleAcceptGate}
                 onRejectGoal={handleRejectGoal}
+                onRerunAcceptance={(proj, gid) => handleGateEscape(proj, gid, 'rerun_acceptance')}
+                onSkipAcceptance={(proj, gid) => handleGateEscape(proj, gid, 'skip_acceptance')}
                 onSelectTask={(tid) => { setSelectedGateKey(null); setSelectedId(tid); setMobileDetailOpen(true) }}
                 onOpenSession={openSession}
                 onOpenGraph={(proj) => { setProjectFilter(proj); setViewMode('graph') }}
@@ -803,6 +835,14 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
               <div className="dsh-taskm-detail-head">
                 <div className="dsh-taskm-meta-row">
                   <StatusBadge status={selectedTask.status} localeId={localeId} />
+                  {selectedTask.status === 'running' && selectedTask.phase === 'testing' ? (
+                    <span className="dsh-taskm-pill is-await-accept" data-detail-phase="testing">
+                      {selectedTask.testRound && selectedTask.testRound > 0 ? `${t('phaseTesting')} #${selectedTask.testRound}` : t('phaseTesting')}
+                    </span>
+                  ) : selectedTask.status === 'running' ? (
+                    <span className="dsh-taskm-pill" data-detail-phase="dev">{t('phaseDev')}</span>
+                  ) : null}
+                  {selectedTask.testModel ? <span className="dsh-taskm-pill" title={selectedTask.testModel}>{`${t('openTest')}: ${shortModelName(selectedTask.testModel)}`}</span> : null}
                   {isAwaitingAcceptance(selectedTask, readyGoalKeys) ? (
                     <span className={selectedTask.needsReview ? 'dsh-taskm-pill is-warn' : 'dsh-taskm-pill is-await-accept'} data-awaiting-acceptance="true">
                       {selectedTask.needsReview ? t('needsReview') : t('filterAwaitingAcceptance')}
@@ -830,6 +870,12 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                   ) : selectedTask.status === 'queued' || selectedTask.status === 'running' ? (
                     <button type="button" data-action="pause" className="dsh-taskm-btn" disabled={busyAction !== null} onClick={() => { void handleStatusAction(selectedTask, 'pause') }}>{t('pauseTask')}</button>
                   ) : null}
+                  {(selectedTask.status === 'paused' && selectedTask.testSessionId) ? (
+                    <button type="button" data-action="continue_test" className="dsh-taskm-btn" disabled={busyAction !== null} onClick={() => { void handleStatusAction(selectedTask, 'continue_test') }}>{t('continueTest')}</button>
+                  ) : null}
+                  {(selectedTask.phase === 'testing' && selectedTask.status !== 'done') ? (
+                    <button type="button" data-action="skip_test" className="dsh-taskm-btn" disabled={busyAction !== null} onClick={() => { void handleStatusAction(selectedTask, 'skip_test') }}>{t('skipTest')}</button>
+                  ) : null}
                   {selectedTask.status === 'done' || selectedTask.status === 'failed' ? (
                     <button type="button" data-action="rework-toggle" className="dsh-taskm-btn" disabled={busyAction !== null} onClick={() => setReworkOpen((v) => !v)}>{t('reworkEscalateBtn')}</button>
                   ) : null}
@@ -841,11 +887,12 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                   ) : null}
                   <button type="button" data-action="delete" className="dsh-taskm-btn dsh-taskm-btn-danger" disabled={busyAction !== null} onClick={() => { void handleStatusAction(selectedTask, 'delete') }}>{t('deleteTask')}</button>
                 </div>
-                {(globalSid || projectSid || execSid) ? (
+                {(globalSid || projectSid || execSid || testSid) ? (
                   <div className="dsh-taskm-sessions">
                     {globalSid ? <button type="button" className="dsh-taskm-btn" data-session-id={globalSid} onClick={() => openSession(globalSid)}>{t('openGlobal')}</button> : null}
                     {projectSid ? <button type="button" className="dsh-taskm-btn" data-session-id={projectSid} onClick={() => openSession(projectSid)}>{t('openProject')}</button> : null}
                     {execSid ? <button type="button" className="dsh-taskm-btn" data-session-id={execSid} onClick={() => openSession(execSid)}>{t('openExec')}</button> : null}
+                    {testSid ? <button type="button" className="dsh-taskm-btn" data-session-id={testSid} onClick={() => openSession(testSid)}>{t('openTest')}</button> : null}
                   </div>
                 ) : null}
               </div>

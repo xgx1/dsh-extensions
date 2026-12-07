@@ -75,11 +75,11 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
     expect(ping.version).toBe('0.8.0')
   })
 
-  it('tool.specs serves the 7 frozen tools filtered by role and compatible with defineTool', async () => {
+  it('tool.specs serves the 8 frozen tools filtered by role and compatible with defineTool', async () => {
     type Spec = { name: string; description: string; parameters: Record<string, unknown>; outputSchema: Record<string, unknown> }
     const general = await client.call<Spec[]>('tool.specs', { role: 'general' })
     expect(general.map((s) => s.name).sort()).toEqual([
-      'task_create', 'task_dispatch', 'task_list', 'task_question', 'task_refactor', 'task_report', 'task_start',
+      'task_acceptance_submit', 'task_create', 'task_dispatch', 'task_list', 'task_question', 'task_refactor', 'task_report', 'task_start',
     ])
 
     const globalSpecs = await client.call<Spec[]>('tool.specs', { role: 'global' })
@@ -87,11 +87,11 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
 
     const projectSpecs = await client.call<Spec[]>('tool.specs', { role: 'project' })
     expect(projectSpecs.map((s) => s.name).sort()).toEqual([
-      'task_create', 'task_list', 'task_question', 'task_refactor', 'task_report', 'task_start',
+      'task_acceptance_submit', 'task_create', 'task_list', 'task_question', 'task_refactor', 'task_report', 'task_start',
     ])
 
     const execSpecs = await client.call<Spec[]>('tool.specs', { role: 'exec' })
-    expect(execSpecs.map((s) => s.name).sort()).toEqual(['task_list', 'task_question', 'task_report'])
+    expect(execSpecs.map((s) => s.name).sort()).toEqual(['task_acceptance_submit', 'task_list', 'task_question', 'task_report'])
 
     const registered: Array<{ name: string }> = []
     await registerTaskTools(

@@ -1,6 +1,9 @@
 //! Plain-text / Markdown prompt builders for two-layer managers and execution sessions.
 
-use crate::models::{GoalNode, TaskQuestion, TaskRecord, TaskReport, WorkspaceBrief};
+use crate::models::{
+    AcceptanceGate, GoalNode, ManualAcceptanceGuide, TaskQuestion, TaskRecord, TaskReport,
+    WorkspaceBrief,
+};
 use std::fmt::Write;
 
 /// Routing brief delivered to the global console manager.
@@ -57,8 +60,9 @@ pub fn project_manager_brief(task: &TaskRecord, reused: bool) -> String {
         "## 执行要求\n\
         1. 先用 `task_list` 查看该项目已有任务清单与编排图（`graphs`），检查与现有批次是否重复、重叠或存在先后依赖。\n\
         2. 用 `task_refactor` 自主重构项目编排图（若发现系统自动生成的 `goal-auto-*` / `gate-auto-accept` 占位节点，可直接用正式功能目标圆圈与软/硬验收圈替换，引擎会自动清理空占位节点）：按功能点合并去重、梳理先后依赖、重排插队顺序并拆分为多执行会话；重构后引擎会自动按依赖链拉起就绪任务。\n\
-        3. 任务与目标标题只写事项本身，不要在标题里追加「（已完成）」「（进行中）」等状态文字（界面会自动展示实时状态徽章）。\n\
-        4. 仅当需求本身存在歧义或冲突时，调用 `task_question`（阻塞问题传 `blocking: true`）挂在卡片上向用户确认。\n",
+        3. 代码任务默认走「开发 ↔ 更高一档模型测试 → 验收圈冒烟与人工测试文档」闭环；仅纯文档/配置改动可对任务传 `skipTest: true`，仅免人工验收的门控可传 `skipAcceptance: true`。\n\
+        4. 任务与目标标题只写事项本身，不要在标题里追加「（已完成）」「（进行中）」等状态文字（界面会自动展示实时状态徽章）。\n\
+        5. 仅当需求本身存在歧义或冲突时，调用 `task_question`（阻塞问题传 `blocking: true`）挂在卡片上向用户确认。\n",
     );
     out
 }
@@ -96,9 +100,14 @@ pub fn execution_brief(task: &TaskRecord, is_retry: bool) -> String {
         "## 约束与交付要求\n\
         1. 多步骤拆解与进度请使用官方 `@deepseek-ai/dsh-timeline` 工具管理；任务台只维护任务清单。\n\
         2. 遇需用户决策的问题调用 `task_question` 挂在卡片上；若问题导致当前及后续依赖无法继续，传 `blocking: true` 暂停当前与下游链条等待用户回复。\n\
-        3. 全部完成后必须调用 `task_report`（`taskId: \"{}\"`, `status: \"done\" | \"failed\"`）提交 Markdown 汇报（含改动、验证命令/结果、证据路径与遗留项）；本工具支持多次/再次汇报，后续每次响应用户追问、回答或返工后都必须再次调用 `task_report`，让最新答复直接展示在任务管理面板。\n\
+        3. 全部完成后必须调用 `task_report`（`taskId: \"{}\"`, `status: \"done\" | \"failed\"`）提交 Markdown 汇报（含改动文件、实现要点、已做自检与未做项）；{}本工具支持多次/再次汇报，每次响应返工后都必须再次调用 `task_report`。\n\
         4. 若在 worktree 分支工作，严禁自动 `git merge` 到主分支。",
-        task.id
+        task.id,
+        if task.skip_test {
+            ""
+        } else {
+            "提交 `done` 后系统会自动拉起更高一档模型的独立测试会话进行测试与补测，发现问题会直接打回本会话修复；"
+        }
     );
     out
 }
@@ -205,6 +214,217 @@ pub fn refactor_request_brief(project: &str, request_text: &str) -> String {
     )
 }
 
+/// Brief delivered to the per-task independent Test Session (strictly higher model tier).
+pub fn test_session_brief(
+    task: &TaskRecord,
+    dev_report: Option<&TaskReport>,
+    diff_summary: Option<&str>,
+    is_followup: bool,
+    acceptance_feedback: Option<&str>,
+) -> String {
+    let heading = if acceptance_feedback.is_some() {
+        "# 验收打回：测试会话补复现与复查"
+    } else if is_followup {
+        "# 开发已返工修复：测试会话复测"
+    } else {
+        "# 独立测试会话简报（开发完成后核验）"
+    };
+    let mut out = format!("{heading}\n\n");
+    let _ = writeln!(out, "- 任务 ID：`{}`", task.id);
+    let _ = writeln!(out, "- 标题：{}", task.title);
+    let _ = writeln!(out, "- 项目目录：`{}`", task.project);
+    let _ = writeln!(out, "- 工作目录：`{}`（与开发会话共享同一工作树，请直接在此目录跑测与补测）", task.directory);
+    if let Some(branch) = task.worktree_branch.as_deref() {
+        let _ = writeln!(out, "- 隔离分支：`{branch}`（严禁自动 `git merge`）");
+    }
+    if let Some(m) = task.test_model.as_deref() {
+        let _ = writeln!(out, "- 测试会话模型：`{m}`");
+    }
+    let _ = writeln!(out, "- 当前测试返工轮次：{}", task.test_round);
+    let _ = writeln!(out, "\n## 任务需求\n{}\n", task.content);
+
+    if let Some(fb) = acceptance_feedback.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = writeln!(
+            out,
+            "## 验收会话打回意见（必须先补复现测试）\n{fb}\n\n\
+            > **硬性要求**：验收会话在用户路径冒烟中发现了上述问题。你必须先定位为何现有测试漏掉了该问题、补写能够稳定复现该缺陷的测试代码并运行确认其暴露问题，再带着复现用例与错误证据调用 `task_report(taskId: \"{}\", status: \"done\", verdict: \"reject\", text: ...)` 打回开发会话修复（切忌只做空转传话）。\n",
+            task.id
+        );
+    }
+
+    if let Some(rep) = dev_report {
+        let _ = writeln!(out, "## 上一阶段（开发会话）完成内容\n{}\n", rep.text);
+        if let Some(ev) = &rep.evidence
+            && !ev.is_empty()
+        {
+            out.push_str("### 开发附带证据\n");
+            for item in ev {
+                let _ = writeln!(out, "- {item}");
+            }
+            out.push('\n');
+        }
+    }
+
+    if let Some(diff) = diff_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = writeln!(out, "## 当前工作区改动摘要（Git）\n```text\n{diff}\n```\n");
+    }
+
+    let _ = writeln!(
+        out,
+        "## 测试会话执行步骤与裁决要求\n\
+        1. **第一步（跑现有测试）**：完整运行本任务相关的既有测试代码与静态检查，核对是否全部通过。\n\
+        2. **第二步（补齐缺漏测试并复测）**：逐项对照需求与改动代码，若有缺少测试覆盖的逻辑、边界条件或回归场景，直接在当前目录补齐测试代码，然后重新完整运行测试。\n\
+        3. **第三步（提交正式裁决）**：\n\
+           - 若发现**任何**测试失败、代码缺陷、行为不符或需求遗漏：调用 `task_report`（`taskId: \"{}\"`, `status: \"done\"`, `verdict: \"reject\"`, `text`: 写清具体失败原因、复现步骤、相关文件/测试名与修复要点），系统会自动打回原开发会话修复后再交回本会话复测。\n\
+           - 若确认**零问题**且所有测试（含新补测试）全绿：调用 `task_report`（`taskId: \"{}\"`, `status: \"done\"`, `verdict: \"pass\"`, `text`: 测试通过摘要与补测清单, `evidence`: 关键命令与结果），系统将正式放行下游任务。\n\
+        4. **严禁**直接输出文字就结束而不调 `task_report`；测试会话可补写测试代码，但业务功能缺陷请打回开发会话修复，不要替开发掩盖问题。",
+        task.id, task.id
+    );
+    out
+}
+
+/// Rework brief sent from Test Session back to the existing Dev Session.
+pub fn test_rejection_to_dev_brief(
+    task: &TaskRecord,
+    test_report: &TaskReport,
+    round: u32,
+    max_rounds: u32,
+    escalated_model: Option<&str>,
+) -> String {
+    let model_line = match escalated_model {
+        Some(m) => format!("- 模型路由：连续返工已自动原地升级至 `{m}`\n"),
+        None => String::new(),
+    };
+    let mut out = format!(
+        "# 测试会话打回返工（第 {round}/{max_rounds} 轮）\n\n\
+        - 任务 ID：`{}`\n\
+        - 标题：{}\n\
+        - 工作目录：`{}`\n\
+        {model_line}\n\
+        ## 测试会话发现的问题与复现信息\n{}\n",
+        task.id, task.title, task.directory, test_report.text
+    );
+    if let Some(ev) = &test_report.evidence
+        && !ev.is_empty()
+    {
+        out.push_str("\n### 测试证据\n");
+        for item in ev {
+            let _ = writeln!(out, "- {item}");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\n## 修复要求\n\
+        1. 请在当前会话完整上下文基础上彻底修复上述全部问题（保留测试会话新补的回归测试，确保它们全部通过）。\n\
+        2. 修复并自检完成后，再次调用 `task_report`（`taskId: \"{}\"`, `status: \"done\"`, `text`: 修复说明与改动文件），系统会自动交回测试会话复测。",
+        task.id
+    );
+    out
+}
+
+/// Summary of one goal handed over into an Acceptance Session.
+pub struct AcceptanceGoalBriefInput {
+    pub goal_id: String,
+    pub goal_title: String,
+    pub tasks_summary: String,
+}
+
+/// Brief delivered to the per-gate Acceptance Session (user-path smoke check + Manual Acceptance Guide).
+pub fn acceptance_session_brief(
+    project: &str,
+    gate: &AcceptanceGate,
+    goals: &[AcceptanceGoalBriefInput],
+    worktree_notes: &[String],
+    diff_summaries: &[(String, String)],
+    is_followup: bool,
+) -> String {
+    let heading = if is_followup {
+        "# 验收会话复验（返工后重新冒烟）"
+    } else {
+        "# 专门验收会话简报（逐模块冒烟与人工测试文档）"
+    };
+    let mut out = format!("{heading}\n\n");
+    let _ = writeln!(out, "- 项目目录：`{project}`");
+    let _ = writeln!(out, "- 验收圈 ID：`{}`", gate.id);
+    let _ = writeln!(out, "- 验收圈名称：{}", gate.title);
+    let _ = writeln!(out, "- 当前外环返工轮次：{}", gate.acceptance_round);
+
+    if !worktree_notes.is_empty() {
+        out.push_str("\n## 多 worktree 提示（严禁自动 git merge）\n");
+        out.push_str("本验收圈包含多个尚未合并的 worktree 分支；请按以下目录分别核验，并在最终人工测试文档中明确标注「各分支尚未合并」：\n");
+        for line in worktree_notes {
+            let _ = writeln!(out, "- {line}");
+        }
+    }
+
+    out.push_str("\n## 本次待验收的功能目标与已完成改动\n");
+    for g in goals {
+        let _ = writeln!(out, "### 目标 `{}` · {}\n{}", g.goal_id, g.goal_title, g.tasks_summary);
+    }
+
+    if !diff_summaries.is_empty() {
+        out.push_str("\n## 工作区改动摘要（Git）\n");
+        for (dir, diff) in diff_summaries {
+            let _ = writeln!(out, "### `{dir}`\n```text\n{diff}\n```");
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\n## 验收会话严格纪律与执行步骤\n\
+        1. **不跑单元测试**：前置测试会话已完成单测与补测，本会话专注按真实用户路径逐模块冒烟。\n\
+        2. **逐模块简单点一遍**：针对上面每个新增/改动模块，在隔离的 **agent 桌面**（网页优先 `ego-browser`，原生窗口用 `agent-seat-probe`/`scoped-shot`；纯后端/CLI 做黑盒命令冒烟）把核心用户入口简单点一遍、跑一遍，确认无报错、无明显断链即可，不必重复做细粒度全覆盖测试。\n\
+        3. **若发现任何问题**：立即调用 `task_acceptance_submit`（`project: \"{project}\"`, `gateId: \"{}\"`, `verdict: \"reject\"`, `rejectGoals: [{{ \"goalId\": \"...\", \"reason\": \"清晰的问题描述与复现操作\" }}]`），系统会自动打回对应测试会话补复现用例并返工开发。\n\
+        4. **若全部模块冒烟通过**：\n\
+           - **提前在用户生产桌面静默运行好**：把需要用户亲手验收的程序/服务提前在用户的**生产桌面后台**启动好（`env -u AGENT_DESKTOP WAYLAND_DISPLAY=$PROD_WAYLAND_DISPLAY DISPLAY=$PROD_DISPLAY NIRI_SOCKET=$PROD_NIRI_SOCKET setsid nohup <命令> >/tmp/<日志> 2>&1 &`，切勿抢占用户当前聚焦窗口；若交付属于已有 dev 服务如 `:3081`，仅确认它在运行即可，**严禁重启生产 `:3080`**）。\n\
+           - 调用 `task_acceptance_submit`（`project: \"{project}\"`, `gateId: \"{}\"`, `verdict: \"pass\"`, `manualGuide: {{ ... }}`）提交**人工测试文档**，以下 6 项全部必填且不得留空：\n\
+             - `startup`：这次验收要如何启动、需要运行哪几个东西。\n\
+             - `runningServices`：已经提前在用户桌面运行好的程序/服务/窗口/访问地址（若无需新开进程，写明现有已运行服务及地址）。\n\
+             - `restartGuide`：如果不小心关掉了或发生异常，用户如何手动重启这些东西。\n\
+             - `userSteps`：**纯用户视角**的验收操作步骤（只写用户怎么点、怎么看、预期看到什么；**严禁**写编译、跑测试等 AI 自己能走的步骤）。\n\
+             - `changedFiles`：本次改动了哪些文件。\n\
+             - `notDone`：本次哪些东西没有做或存在未覆盖范围（若无请明确写「无」）。\n\
+        5. **严禁**只发文字而不调用 `task_acceptance_submit`。",
+        gate.id, gate.id
+    );
+    out
+}
+
+/// One-shot reminder when Test or Acceptance session ends a turn without submitting its formal verdict.
+pub fn verdict_nudge_brief(is_acceptance: bool, id_desc: &str) -> String {
+    if is_acceptance {
+        format!(
+            "# 提醒：请提交正式验收裁决\n\n\
+            你刚结束本轮回复，但尚未调用 `task_acceptance_submit`（{id_desc}）。系统不会把纯文本回复当作验收通过。\n\
+            请立即调用 `task_acceptance_submit` 提交 `verdict: \"pass\"`（附完整 6 项 `manualGuide`）或 `verdict: \"reject\"`（附 `rejectGoals`）。"
+        )
+    } else {
+        format!(
+            "# 提醒：请提交正式测试裁决\n\n\
+            你刚结束本轮回复，但尚未调用 `task_report` 提交 `verdict`（{id_desc}）。系统不会把纯文本回复当作测试通过。\n\
+            请立即调用 `task_report` 并显式传入 `verdict: \"pass\"` 或 `verdict: \"reject\"`。"
+        )
+    }
+}
+
+/// Notification delivered to Project Manager when Acceptance Session passes and Manual Acceptance Guide is ready.
+pub fn acceptance_ready_pm_brief(
+    project: &str,
+    gate: &AcceptanceGate,
+    guide: &ManualAcceptanceGuide,
+) -> String {
+    format!(
+        "# 验收会话通过：人工测试文档已就绪\n\n\
+        - 项目目录：`{project}`\n\
+        - 验收圈：`{}` · {}\n\n\
+        验收会话已完成逐模块冒烟、在用户桌面准备好待验收环境，并提交了人工测试文档。当前验收圈已进入「待人工验收」，无需再打扰开发会话。\n\n\
+        ## 已运行项\n{}\n\n\
+        ## 改动文件\n{}\n\n\
+        ## 未做项\n{}\n",
+        gate.id, gate.title, guide.running_services, guide.changed_files, guide.not_done
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +444,13 @@ mod tests {
             global_session_id: None,
             project_session_id: Some("pm-1".into()),
             exec_session_id: Some("exec-1".into()),
+            phase: crate::models::TaskPhase::Dev,
+            test_session_id: None,
+            test_model: None,
+            test_round: 0,
+            test_nudge_count: 0,
+            skip_test: false,
+            pending_acceptance_feedback: None,
             source: Some("inbox:demo.md".into()),
             goal_id: None,
             batch: None,

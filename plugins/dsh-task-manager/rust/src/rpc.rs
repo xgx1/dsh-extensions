@@ -614,13 +614,15 @@ pub async fn dispatch_rpc(
         "resume.event" => {
             let p: ResumeEventParams = parse_params(method, params)?;
             let origin = p.origin.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            let decision = engine.record_session_event(
-                &p.session_id,
-                origin,
-                &p.event_type,
-                p.reason.as_ref(),
-                p.reply_text.as_deref(),
-            )?;
+            let decision = engine
+                .record_session_event(
+                    &p.session_id,
+                    origin,
+                    &p.event_type,
+                    p.reason.as_ref(),
+                    p.reply_text.as_deref(),
+                )
+                .await?;
             Ok(json!({ "decision": decision }))
         }
         "resume.sweep_select" => {

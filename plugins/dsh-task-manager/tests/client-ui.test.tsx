@@ -1063,6 +1063,93 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     expect(graphActions[1]).toEqual({ project: '/p/ss', action: 'reject', gateId: 'gate-final', goalId: 'g-flow', note: '补齐 VR 双端录屏证据' })
   })
 
+  it('renders 6-section Manual Acceptance Guide, acceptance escape hatches, and testing-phase controls (ADR-0018)', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const statusActions: Array<Record<string, unknown>> = []
+    const graphActions: Array<Record<string, unknown>> = []
+    const openedSessions: string[] = []
+    const tasks: TaskRecord[] = [
+      makeTask({
+        id: 't-ready', title: '设置面板', status: 'done', phase: 'done', acknowledged: false, goalId: 'g-set',
+        project: '/p/demo', directory: '/p/demo', execSessionId: 'dev-1', testSessionId: 'test-1',
+        model: 'sensenova/deepseek-flash', testModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro', updatedAt: 300,
+        report: { text: '单测 12/12 全绿', at: 280 },
+      }),
+      makeTask({
+        id: 't-testing', title: '支付接口', status: 'paused', phase: 'testing', acknowledged: false,
+        project: '/p/demo', directory: '/p/demo', execSessionId: 'dev-2', testSessionId: 'test-2',
+        model: 'sensenova/deepseek-flash', testModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro', testRound: 3,
+        pauseReason: '开发↔测试往返达到熔断上限（3 轮）', updatedAt: 250,
+      }),
+    ]
+    const graphs = [{
+      project: '/p/demo', updatedAt: 320,
+      goals: [{ id: 'g-set', title: '设置页闭环', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 }],
+      gates: [{
+        id: 'gate-1', title: '阶段验收', goalIds: ['g-set'], blocking: true, decisions: {}, order: 1,
+        acceptanceSessionId: 'acc-1', acceptanceModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro',
+        acceptanceState: 'ready-for-human' as const, acceptanceRound: 1,
+        manualGuide: {
+          startup: '打开 http://127.0.0.1:3081 进入任务台',
+          runningServices: 'dsh-web-dev (:3081) 已在桌面后台运行',
+          restartGuide: 'systemctl --user restart dsh-web-dev.service',
+          userSteps: '1. 点开设置页 2. 修改并保存',
+          changedFiles: 'src/settings.tsx',
+          notDone: '无',
+          updatedAt: 310,
+        },
+        createdAt: 1, updatedAt: 310,
+      }],
+    }]
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) {
+        return jsonResp({
+          tasks, projects: [], console: { projects: {} }, graphs,
+          routing: { aiAutoSelect: true, escalationLadder: ['sensenova/deepseek-flash', 'nvidia-nim/moonshotai/kimi-k3.1-pro'] },
+        })
+      }
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/demo', workspaces: [] })
+      if (url.endsWith('/status')) { statusActions.push(body); return jsonResp({ ok: true, task: tasks[1] }) }
+      if (url.endsWith('/graph/action')) { graphActions.push(body); return jsonResp({ ok: true, graph: graphs[0] }) }
+      return jsonResp({}, 404)
+    })
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={(sid) => openedSessions.push(sid)} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+    // 1. Open 等待验收 -> 6-section Manual Acceptance Guide is rendered prominently + openAcceptance + rerunAcceptance work.
+    await clickNode(container.querySelector('button[data-filter-tab="awaitingAcceptance"]')!)
+    const guide = container.querySelector('[data-manual-guide="true"]')
+    expect(guide).not.toBeNull()
+    expect(guide?.querySelector('[data-guide-field="startup"]')?.textContent).toContain('3081')
+    expect(guide?.querySelector('[data-guide-field="runningServices"]')?.textContent).toContain('dsh-web-dev')
+    expect(guide?.querySelector('[data-guide-field="restartGuide"]')?.textContent).toContain('systemctl')
+    expect(guide?.querySelector('[data-guide-field="userSteps"]')?.textContent).toContain('点开设置页')
+    expect(guide?.querySelector('[data-guide-field="changedFiles"]')?.textContent).toContain('src/settings.tsx')
+    expect(guide?.querySelector('[data-guide-field="notDone"]')?.textContent).toContain('无')
+    expect(container.querySelector('details[data-acceptance-dev-reports]')).not.toBeNull()
+    await clickNode(container.querySelector('button[data-acceptance-open-session="acc-1"]')!)
+    expect(openedSessions).toContain('acc-1')
+    await clickNode(container.querySelector('button[data-acceptance-rerun]')!)
+    expect(graphActions[0]).toEqual({ project: '/p/demo', action: 'rerun_acceptance', gateId: 'gate-1' })
+
+    // 2. Switch to All -> select paused testing task -> test session button + continue_test & skip_test escape hatches work.
+    await clickNode(container.querySelector('button[data-filter-tab="all"]')!)
+    await clickNode(container.querySelector('button[data-task-id="t-testing"]')!)
+    await clickNode(container.querySelector('button[data-session-id="test-2"]')!)
+    expect(openedSessions).toContain('test-2')
+    await clickNode(container.querySelector('button[data-action="continue_test"]')!)
+    expect(statusActions[0]).toEqual({ taskId: 't-testing', action: 'continue_test' })
+    await clickNode(container.querySelector('button[data-action="skip_test"]')!)
+    expect(statusActions[1]).toEqual({ taskId: 't-testing', action: 'skip_test' })
+  })
+
   it('surfaces 401 unauthorized cleanly without crashing', async () => {
     const env = installDomEnv(); cleanups.push(env.restore)
     ;(globalThis as Record<string, unknown>).fetch = vi.fn(async () => jsonResp({ error: 'unauthorized' }, 401))

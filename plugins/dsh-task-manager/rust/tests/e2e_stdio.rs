@@ -139,9 +139,9 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
 
     // 2. tool.specs(role) + hard role enforcement
     assert_eq!(h.call("tool.specs", json!({ "role": "global" })).await.unwrap().as_array().unwrap().len(), 3);
-    assert_eq!(h.call("tool.specs", json!({ "role": "project" })).await.unwrap().as_array().unwrap().len(), 6);
-    assert_eq!(h.call("tool.specs", json!({ "role": "exec" })).await.unwrap().as_array().unwrap().len(), 3);
-    assert_eq!(h.call("tool.specs", json!({})).await.unwrap().as_array().unwrap().len(), 7);
+    assert_eq!(h.call("tool.specs", json!({ "role": "project" })).await.unwrap().as_array().unwrap().len(), 7);
+    assert_eq!(h.call("tool.specs", json!({ "role": "exec" })).await.unwrap().as_array().unwrap().len(), 4);
+    assert_eq!(h.call("tool.specs", json!({})).await.unwrap().as_array().unwrap().len(), 8);
 
     let forbidden = h
         .call(
@@ -297,15 +297,33 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
     assert_eq!(ans_body["delivered"], "live");
     assert_eq!(ans_body["task"]["status"], "running");
 
-    // Report done via tool.call -> notifies project manager
-    let rep = h
+    // Dev reports done -> hands off to independent Test Session
+    let dev_rep = h
         .call(
             "tool.call",
             json!({
                 "name": "task_report",
                 "role": "exec",
                 "callerSessionId": exec_sid,
-                "args": { "taskId": tid, "status": "done", "text": "E2E 全部绿灯", "evidence": ["cargo test"] }
+                "args": { "taskId": tid, "status": "done", "text": "开发完成", "evidence": ["git diff"] }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dev_rep["data"]["status"], "running");
+    assert_eq!(dev_rep["data"]["phase"], "testing");
+    let test_sid = dev_rep["data"]["task"]["testSessionId"].as_str().unwrap().to_string();
+    assert_ne!(test_sid, exec_sid);
+
+    // Test session passes -> Done + notifies PM + starts Acceptance Session on auto-gate
+    let rep = h
+        .call(
+            "tool.call",
+            json!({
+                "name": "task_report",
+                "role": "exec",
+                "callerSessionId": test_sid,
+                "args": { "taskId": tid, "status": "done", "verdict": "pass", "text": "E2E 全部绿灯", "evidence": ["cargo test"] }
             }),
         )
         .await

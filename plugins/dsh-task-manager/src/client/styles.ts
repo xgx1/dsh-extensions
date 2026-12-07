@@ -237,6 +237,9 @@ export const CLIENT_CSS = [
   '.dsh-taskm-acceptance-panel,.dsh-taskm-acceptance-goals,.dsh-taskm-acceptance-tasks{display:flex;flex-direction:column;gap:12px;min-width:0;}',
 
   // --- Responsive single-column stack (zero overflow from 2560x1440 down to 667x375) ---
+  '.dsh-taskm-guide{display:flex;flex-direction:column;gap:10px;border:1px solid var(--dsh-border-subtle);border-radius:var(--dsh-radius-md);padding:12px;background:var(--dsh-surface-2);}',
+  '.dsh-taskm-guide-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;}',
+  '.dsh-taskm-guide-card{display:flex;flex-direction:column;gap:4px;padding:10px;border:1px solid var(--dsh-border-subtle);border-radius:var(--dsh-radius-sm);background:var(--dsh-surface-1);}',
   '@container (max-width: 720px){',
   '.dsh-taskm-split{grid-template-columns:minmax(0,1fr);}',
   '.dsh-taskm-list-pane{border-right:none;}',

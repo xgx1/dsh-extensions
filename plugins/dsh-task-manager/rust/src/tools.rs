@@ -1,4 +1,4 @@
-//! Exact 7 LLM tools (including task_refactor), JSON schemas, role filtering, and hard role checks.
+//! Exact 8 LLM tools (including task_refactor and task_acceptance_submit), JSON schemas, role filtering, and hard role checks.
 
 use crate::graph;
 use crate::models::{
@@ -7,7 +7,10 @@ use crate::models::{
 };
 use crate::orchestrator::RoutingView;
 use std::fmt::Write;
-use crate::orchestrator::{CreateTaskInput, DispatchProjectInput, RefactorPlanInput, TaskManagerEngine};
+use crate::orchestrator::{
+    AcceptanceSubmitInput, CreateTaskInput, DispatchProjectInput, RefactorPlanInput,
+    TaskManagerEngine,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -84,7 +87,8 @@ fn all_specs() -> Vec<ToolSpec> {
                     "goalId": { "type": "string", "description": "所属项目目标圆圈 ID（可选）" },
                     "batch": { "type": "string", "description": "所属批次标识（如 第1批）" },
                     "dependsOn": { "type": "array", "items": { "type": "string" }, "description": "前置依赖任务 ID 列表" },
-                    "model": { "type": "string", "description": "可选执行模型路由（provider/model，开启 AI 自动选模时生效）" }
+                    "model": { "type": "string", "description": "可选执行模型路由（provider/model，开启 AI 自动选模时生效）" },
+                    "skipTest": { "type": "boolean", "description": "仅纯文档/配置类任务传 true 跳过独立测试会话；代码任务请保持默认 false" }
                 },
                 "required": ["project", "text"],
                 "additionalProperties": false
@@ -132,6 +136,7 @@ fn all_specs() -> Vec<ToolSpec> {
                                 "title": { "type": "string" },
                                 "goalIds": { "type": "array", "items": { "type": "string" } },
                                 "blocking": { "type": "boolean" },
+                                "skipAcceptance": { "type": "boolean", "description": "为 true 时该验收圈不自动起验收会话（仅用于免人工验收场景）" },
                                 "order": { "type": "integer" }
                             },
                             "required": ["id", "title"],
@@ -155,7 +160,8 @@ fn all_specs() -> Vec<ToolSpec> {
                                 "needsReview": { "type": "boolean" },
                                 "paused": { "type": "boolean" },
                                 "pauseReason": { "type": "string" },
-                                "model": { "type": "string", "description": "可选执行模型路由（provider/model）" }
+                                "model": { "type": "string", "description": "可选执行模型路由（provider/model）" },
+                                "skipTest": { "type": "boolean", "description": "仅纯文档/配置任务传 true 跳过独立测试会话" }
                             },
                             "additionalProperties": false
                         }
@@ -240,8 +246,9 @@ fn all_specs() -> Vec<ToolSpec> {
                 "properties": {
                     "taskId": { "type": "string", "description": "任务 ID" },
                     "status": { "type": "string", "enum": ["done", "failed"] },
-                    "text": { "type": "string", "description": "Markdown 汇报正文（改动、验证与遗留）" },
-                    "evidence": { "type": "array", "items": { "type": "string" } }
+                    "text": { "type": "string", "description": "Markdown 汇报正文（改动、验证与遗留；测试会话打回时须写清失败原因与复现用例）" },
+                    "evidence": { "type": "array", "items": { "type": "string" } },
+                    "verdict": { "type": "string", "enum": ["pass", "reject"], "description": "独立测试会话必填裁决：pass 放行下游，reject 打回原开发会话返工" }
                 },
                 "required": ["taskId", "status", "text"],
                 "additionalProperties": false
@@ -249,7 +256,56 @@ fn all_specs() -> Vec<ToolSpec> {
             output_schema: text_output_schema(json!({
                 "taskId": { "type": "string" },
                 "status": { "type": "string" },
+                "phase": { "type": "string" },
                 "notifiedProjectManager": { "type": "boolean" }
+            })),
+            roles: vec![ToolRole::Exec, ToolRole::Project, ToolRole::General],
+        },
+        ToolSpec {
+            name: "task_acceptance_submit".into(),
+            description: "验收会话提交逐模块冒烟裁决：pass 时必须提交完整 6 项面向用户的人工测试文档（含已预启动程序、重启方式、纯用户操作步骤、改动文件、未做项），reject 时指定打回目标与原因（自动转回测试会话补复现用例并返工开发）。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "项目目录路径" },
+                    "gateId": { "type": "string", "description": "验收圈 ID" },
+                    "verdict": { "type": "string", "enum": ["pass", "reject"] },
+                    "summary": { "type": "string", "description": "可选简短验收说明" },
+                    "rejectGoals": {
+                        "type": "array",
+                        "description": "verdict=reject 时必填：逐个目标说明验收发现的问题与复现操作",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "goalId": { "type": "string" },
+                                "reason": { "type": "string" }
+                            },
+                            "required": ["goalId", "reason"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "manualGuide": {
+                        "type": "object",
+                        "description": "verdict=pass 时必填：面向用户的 6 项人工测试文档，缺一不可",
+                        "properties": {
+                            "startup": { "type": "string", "description": "如何启动本次验收、要运行哪几个东西" },
+                            "runningServices": { "type": "string", "description": "已提前在用户桌面运行好的程序/服务/窗口/地址" },
+                            "restartGuide": { "type": "string", "description": "意外关闭或异常后的手动重启步骤" },
+                            "userSteps": { "type": "string", "description": "纯用户视角的验收操作步骤（严禁包含编译/单测等 AI 内部操作）" },
+                            "changedFiles": { "type": "string", "description": "本次改动的文件清单" },
+                            "notDone": { "type": "string", "description": "本次未做项或遗留项清单（无则明确写「无」）" }
+                        },
+                        "required": ["startup", "runningServices", "restartGuide", "userSteps", "changedFiles", "notDone"],
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["project", "gateId", "verdict"],
+                "additionalProperties": false
+            }),
+            output_schema: text_output_schema(json!({
+                "gateId": { "type": "string" },
+                "verdict": { "type": "string" },
+                "acceptanceState": { "type": "string" }
             })),
             roles: vec![ToolRole::Exec, ToolRole::Project, ToolRole::General],
         },
@@ -292,6 +348,7 @@ fn allowed_roles(name: &str) -> Option<&'static [ToolRole]> {
         "task_start" => Some(&[ToolRole::Project, ToolRole::General]),
         "task_question" => Some(&[ToolRole::Project, ToolRole::Exec, ToolRole::Global, ToolRole::General]),
         "task_report" => Some(&[ToolRole::Exec, ToolRole::Project, ToolRole::General]),
+        "task_acceptance_submit" => Some(&[ToolRole::Exec, ToolRole::Project, ToolRole::General]),
         "task_list" => Some(&[ToolRole::Global, ToolRole::Project, ToolRole::Exec, ToolRole::General]),
         _ => None,
     }
@@ -331,6 +388,8 @@ struct CreateArgs {
     depends_on: Vec<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    skip_test: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -361,6 +420,8 @@ struct ReportArgs {
     text: String,
     #[serde(default)]
     evidence: Option<Vec<String>>,
+    #[serde(default)]
+    verdict: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -459,6 +520,7 @@ pub async fn call(
                         batch: a.batch,
                         depends_on: a.depends_on,
                         model: a.model,
+                        skip_test: a.skip_test,
                         start_now: false,
                         source: None,
                     },
@@ -564,19 +626,42 @@ pub async fn call(
                 }
             };
             let res = engine
-                .submit_report(&a.task_id, status, &a.text, a.evidence, caller_session_id)
+                .submit_report(
+                    &a.task_id,
+                    status,
+                    &a.text,
+                    a.evidence,
+                    a.verdict.as_deref(),
+                    caller_session_id,
+                )
                 .await?;
-            let text = format!(
-                "已提交任务 {} 汇报（状态 {}，通知项目管理器：{}）。",
-                res.task.id, res.task.status, res.notified_project_manager
-            );
+            let text = res.summary.clone().unwrap_or_else(|| {
+                format!(
+                    "已提交任务 {} 汇报（状态 {}，通知项目管理器：{}）。",
+                    res.task.id, res.task.status, res.notified_project_manager
+                )
+            });
             Ok(ToolOutput {
                 data: json!({
                     "text": text,
                     "taskId": res.task.id,
                     "status": res.task.status,
+                    "phase": res.task.phase,
                     "notifiedProjectManager": res.notified_project_manager,
                     "task": res.task,
+                }),
+            })
+        }
+        "task_acceptance_submit" => {
+            let input: AcceptanceSubmitInput = parse_args(tool_name, args)?;
+            let res = engine.submit_acceptance(input, caller_session_id, role).await?;
+            Ok(ToolOutput {
+                data: json!({
+                    "text": res.summary,
+                    "gateId": res.gate_id,
+                    "verdict": res.verdict,
+                    "acceptanceState": res.acceptance_state,
+                    "graph": res.graph,
                 }),
             })
         }
@@ -788,9 +873,9 @@ mod tests {
             specs(role).into_iter().map(|s| s.name).collect()
         };
         assert_eq!(names(ToolRole::Global), vec!["task_dispatch", "task_question", "task_list"]);
-        assert_eq!(names(ToolRole::Project), vec!["task_create", "task_refactor", "task_start", "task_question", "task_report", "task_list"]);
-        assert_eq!(names(ToolRole::Exec), vec!["task_question", "task_report", "task_list"]);
-        assert_eq!(names(ToolRole::General).len(), 7);
+        assert_eq!(names(ToolRole::Project), vec!["task_create", "task_refactor", "task_start", "task_question", "task_report", "task_acceptance_submit", "task_list"]);
+        assert_eq!(names(ToolRole::Exec), vec!["task_question", "task_report", "task_acceptance_submit", "task_list"]);
+        assert_eq!(names(ToolRole::General).len(), 8);
 
         for spec in specs(ToolRole::General) {
             assert_eq!(spec.parameters["type"], "object");
@@ -865,11 +950,26 @@ mod tests {
         .await
         .unwrap();
 
+        // Dev reports done -> automatically hands off to independent Test Session.
+        let dev_rep = call(
+            &engine,
+            "task_report",
+            json!({ "taskId": tid, "status": "done", "text": "开发已完成" }),
+            Some(&exec_sid),
+            ToolRole::Exec,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dev_rep.data["status"], "running");
+        assert_eq!(dev_rep.data["phase"], "testing");
+        let test_sid = dev_rep.data["task"]["testSessionId"].as_str().unwrap().to_string();
+
+        // Test submits pass verdict -> task finishes Done and notifies PM.
         let rep = call(
             &engine,
             "task_report",
-            json!({ "taskId": tid, "status": "done", "text": "已完成" }),
-            Some(&exec_sid),
+            json!({ "taskId": tid, "status": "done", "verdict": "pass", "text": "测试全绿" }),
+            Some(&test_sid),
             ToolRole::Exec,
         )
         .await

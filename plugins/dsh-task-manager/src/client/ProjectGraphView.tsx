@@ -508,8 +508,8 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
               <button type="button" className="dsh-taskm-btn" onClick={() => { setActiveGateId(null); setRejectTargetGoal(null) }} aria-label={t('close')}>×</button>
             </div>
             <div className="dsh-taskm-dialog-body">
-              {activeGate.readyGoalIds.length > 0 ? (
-                <div className="dsh-taskm-actions">
+              <div className="dsh-taskm-actions">
+                {activeGate.readyGoalIds.length > 0 ? (
                   <button
                     type="button"
                     data-gate-accept-all=""
@@ -519,6 +519,48 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                   >
                     {`${t('acceptAllReady')} (${activeGate.readyGoalIds.length})`}
                   </button>
+                ) : null}
+                {activeGate.gate.acceptanceSessionId ? (
+                  <button
+                    type="button"
+                    className="dsh-taskm-btn"
+                    onClick={() => onOpenSession(activeGate.gate.acceptanceSessionId!)}
+                  >
+                    {t('openAcceptance')}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  data-gate-rerun-acceptance=""
+                  className="dsh-taskm-btn"
+                  disabled={busy !== null}
+                  onClick={() => { void runGraphAction({ action: 'rerun_acceptance', gateId: activeGate.gate.id }, 'rerun-acc') }}
+                >
+                  {t('rerunAcceptance')}
+                </button>
+                {(activeGate.gate.acceptanceState === 'running' || activeGate.gate.acceptanceState === 'blocked') ? (
+                  <button
+                    type="button"
+                    data-gate-skip-acceptance=""
+                    className="dsh-taskm-btn"
+                    disabled={busy !== null}
+                    onClick={() => { void runGraphAction({ action: 'skip_acceptance', gateId: activeGate.gate.id }, 'skip-acc') }}
+                  >
+                    {t('skipAcceptance')}
+                  </button>
+                ) : null}
+              </div>
+              {activeGate.gate.manualGuide ? (
+                <div className="dsh-taskm-guide" data-gate-manual-guide="true">
+                  <h4 className="dsh-taskm-section-title">{t('manualGuideTitle')}</h4>
+                  <div className="dsh-taskm-guide-grid">
+                    <div className="dsh-taskm-guide-card"><strong>{t('guideStartup')}</strong><div>{activeGate.gate.manualGuide.startup}</div></div>
+                    <div className="dsh-taskm-guide-card"><strong>{t('guideRunningServices')}</strong><div>{activeGate.gate.manualGuide.runningServices}</div></div>
+                    <div className="dsh-taskm-guide-card"><strong>{t('guideRestartGuide')}</strong><div>{activeGate.gate.manualGuide.restartGuide}</div></div>
+                    <div className="dsh-taskm-guide-card"><strong>{t('guideUserSteps')}</strong><div>{activeGate.gate.manualGuide.userSteps}</div></div>
+                    <div className="dsh-taskm-guide-card"><strong>{t('guideChangedFiles')}</strong><div>{activeGate.gate.manualGuide.changedFiles}</div></div>
+                    <div className="dsh-taskm-guide-card"><strong>{t('guideNotDone')}</strong><div>{activeGate.gate.manualGuide.notDone}</div></div>
+                  </div>
                 </div>
               ) : null}
 
@@ -657,6 +699,7 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
   const t = (key: string): string => lookupTranslation(localeId, key)
   const titleId = useId()
   const [managerModel, setManagerModel] = useState(initialRouting.managerModel ?? '')
+  const [acceptanceModel, setAcceptanceModel] = useState(initialRouting.acceptanceModel ?? '')
   const [aiAutoSelect, setAiAutoSelect] = useState(initialRouting.aiAutoSelect)
   const [ladder, setLadder] = useState<string[]>(initialRouting.escalationLadder)
   const [addChoice, setAddChoice] = useState('')
@@ -698,11 +741,11 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
   const allChoices = useMemo(() => {
     const map = new Map<string, string>()
     for (const m of availableModels) map.set(m.route, `${m.providerName || m.provider} · ${m.name} (${m.route})`)
-    for (const r of [managerModel, ...ladder]) {
+    for (const r of [managerModel, acceptanceModel, ...ladder]) {
       if (r && !map.has(r)) map.set(r, r)
     }
     return [...map.entries()]
-  }, [availableModels, managerModel, ladder])
+  }, [availableModels, managerModel, acceptanceModel, ladder])
 
   const handleSave = async (ev: FormEvent): Promise<void> => {
     ev.preventDefault()
@@ -712,6 +755,7 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
         method: 'PUT',
         body: JSON.stringify({
           ...(managerModel.trim() ? { managerModel: managerModel.trim() } : {}),
+          ...(acceptanceModel.trim() ? { acceptanceModel: acceptanceModel.trim() } : {}),
           aiAutoSelect,
           escalationLadder: ladder,
         }),
@@ -742,6 +786,15 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
                 {allChoices.map(([route, label]) => <option key={route} value={route}>{label}</option>)}
               </select>
               <span className="dsh-taskm-hint-inline">{t('routingManagerHint')}</span>
+            </div>
+
+            <div className="dsh-taskm-field">
+              <label htmlFor="tm-acc-model">{t('routingAcceptanceLabel')}</label>
+              <select id="tm-acc-model" data-routing-acceptance="" className="dsh-taskm-select" value={acceptanceModel} onChange={(e) => setAcceptanceModel(e.target.value)}>
+                <option value="">{t('routingAcceptanceAuto')}</option>
+                {allChoices.map(([route, label]) => <option key={route} value={route}>{label}</option>)}
+              </select>
+              <span className="dsh-taskm-hint-inline">{t('routingAcceptanceHint')}</span>
             </div>
 
             <label className="dsh-taskm-check">

@@ -21,11 +21,19 @@ export interface TaskQuestion {
   answer?: { text: string; at: number }
 }
 export interface TaskReport { text: string; at: number; evidence?: string[]; status?: string }
+export type TaskPhase = 'dev' | 'testing' | 'done'
+export type AcceptanceState = 'idle' | 'running' | 'ready-for-human' | 'rejected' | 'blocked'
+export interface ManualAcceptanceGuide {
+  startup: string; runningServices: string; restartGuide: string
+  userSteps: string; changedFiles: string; notDone: string; updatedAt: number
+}
 export interface TaskRecord {
   id: string; title: string; content: string; status: Status
   project: string; directory: string; runMode: RunMode
   worktreeBranch?: string; worktreePath?: string
   globalSessionId?: string; projectSessionId?: string; execSessionId?: string
+  phase?: TaskPhase; testSessionId?: string; testModel?: string
+  testRound?: number; skipTest?: boolean; pendingAcceptanceFeedback?: string
   source?: string; goalId?: string; batch?: string; dependsOn?: string[]; pauseReason?: string
   model?: string; escalationIndex?: number; modelHistory?: ModelAttempt[]
   needsReview: boolean; acknowledged: boolean
@@ -42,7 +50,11 @@ export type GateVerdict = 'accepted' | 'rejected'
 export interface GateDecision { verdict: GateVerdict; note?: string; at: number }
 export interface AcceptanceGate {
   id: string; title: string; goalIds: string[]; blocking: boolean
-  decisions: Record<string, GateDecision>; order: number; createdAt: number; updatedAt: number
+  decisions: Record<string, GateDecision>; order: number
+  acceptanceSessionId?: string; acceptanceModel?: string
+  acceptanceState?: AcceptanceState; acceptanceRound?: number
+  acceptanceLastNote?: string; manualGuide?: ManualAcceptanceGuide; skipAcceptance?: boolean
+  createdAt: number; updatedAt: number
 }
 export interface ProjectGraph {
   project: string; goals: GoalNode[]; gates: AcceptanceGate[]; updatedAt: number
@@ -70,7 +82,7 @@ export interface TimelineSessionSummary {
 }
 export interface ModelAttempt { model: string; reason: string; at: number }
 export interface ModelCatalogEntry { route: string; provider: string; model: string; name: string; providerName?: string }
-export interface ModelRoutingConfig { managerModel?: string; aiAutoSelect: boolean; escalationLadder: string[] }
+export interface ModelRoutingConfig { managerModel?: string; acceptanceModel?: string; aiAutoSelect: boolean; escalationLadder: string[] }
 export interface ManagerEntry { sessionId: string; cwd: string; preset: string; createdAt: number; updatedAt: number }
 export interface ConsoleState { global?: ManagerEntry; projects: Record<string, ManagerEntry> }
 export interface ProjectSummary { project: string; total: number; running: number; waiting: number; unreadDone: number }
@@ -195,6 +207,16 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     acceptanceEmpty: '当前没有待验收的门控或任务。', taskGatesSectionTitle: '门控验收', gateReadyCountLabel: '待验收门控',
     openInGraph: '在编排图中查看', viewTaskDetail: '查看任务详情',
     acceptanceDoneNotice: '已验收通过', rejectionSentNotice: '已打回修改并交接返工',
+    phaseDev: '开发中', phaseTesting: '测试中', testRoundLabel: '测试返工',
+    openTest: '测试会话', openAcceptance: '验收会话',
+    continueTest: '继续再跑 1 轮', skipTest: '跳过测试放行',
+    rerunAcceptance: '重跑验收', skipAcceptance: '跳过自动验收',
+    accStateIdle: '未验收', accStateRunning: '自动验收中', accStateReadyForHuman: '待人工验收', accStateRejected: '验收打回', accStateBlocked: '验收阻塞',
+    manualGuideTitle: '人工测试文档', guideStartup: '如何启动验收', guideRunningServices: '已在桌面预启动的程序/服务',
+    guideRestartGuide: '意外关闭后的重启方式', guideUserSteps: '用户验收操作步骤', guideChangedFiles: '改动文件清单', guideNotDone: '未做项清单',
+    devTestReportsToggle: '展开开发 / 测试原始执行汇报',
+    routingAcceptanceLabel: '验收会话模型（可选）', routingAcceptanceHint: '留空默认自动跟随测试会话最高档（即开发 + 1 档）', routingAcceptanceAuto: '自动跟随测试档位',
+    rerunAcceptanceNotice: '已重新拉起验收会话', skipAcceptanceNotice: '已跳过自动验收，可直接人工验收',
   },
   en: {
     sideLabel: 'Task Manager', navLabel: 'Session Task Bar', groupWaiting: 'Waiting', groupRunning: 'Running',
@@ -258,6 +280,16 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     acceptanceEmpty: 'No gates or tasks awaiting acceptance.', taskGatesSectionTitle: 'Gate Acceptance', gateReadyCountLabel: 'Ready Gates',
     openInGraph: 'View in Graph', viewTaskDetail: 'View Task',
     acceptanceDoneNotice: 'Accepted', rejectionSentNotice: 'Rejected and handed off for rework',
+    phaseDev: 'Developing', phaseTesting: 'Testing', testRoundLabel: 'Test Round',
+    openTest: 'Test Session', openAcceptance: 'Acceptance Session',
+    continueTest: 'Run 1 More Round', skipTest: 'Skip Test & Release',
+    rerunAcceptance: 'Rerun Acceptance', skipAcceptance: 'Skip Auto Acceptance',
+    accStateIdle: 'Idle', accStateRunning: 'Auto-Accepting', accStateReadyForHuman: 'Ready for Human', accStateRejected: 'Rejected', accStateBlocked: 'Blocked',
+    manualGuideTitle: 'Manual Acceptance Guide', guideStartup: 'How to Start Acceptance', guideRunningServices: 'Pre-launched Apps / Services',
+    guideRestartGuide: 'How to Restart if Closed', guideUserSteps: 'User Acceptance Steps', guideChangedFiles: 'Changed Files', guideNotDone: 'Not Done / Gaps',
+    devTestReportsToggle: 'Show Dev / Test Execution Reports',
+    routingAcceptanceLabel: 'Acceptance Session Model (Optional)', routingAcceptanceHint: 'Leave empty to follow the highest test tier (Dev + 1 tier)', routingAcceptanceAuto: 'Auto (follow test tier)',
+    rerunAcceptanceNotice: 'Acceptance session restarted', skipAcceptanceNotice: 'Auto acceptance skipped; ready for manual review',
   },
 }
 
@@ -316,6 +348,7 @@ export function buildSessionTaskMap(tasks: readonly TaskRecord[]): Map<SessionId
   const sorted = [...tasks].sort((a, b) => b.updatedAt - a.updatedAt)
   const map = new Map<SessionId, string>()
   for (const t of sorted) { if (t.execSessionId && !map.has(t.execSessionId)) map.set(t.execSessionId, t.title) }
+  for (const t of sorted) { if (t.testSessionId && !map.has(t.testSessionId)) map.set(t.testSessionId, `测试 · ${t.title}`) }
   for (const t of sorted) { if (t.projectSessionId && !map.has(t.projectSessionId)) map.set(t.projectSessionId, t.title) }
   for (const t of sorted) { if (t.globalSessionId && !map.has(t.globalSessionId)) map.set(t.globalSessionId, t.title) }
   return map

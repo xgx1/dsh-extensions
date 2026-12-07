@@ -158,6 +158,8 @@ struct CreateTaskBody {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    skip_test: Option<bool>,
+    #[serde(default)]
     start_now: bool,
 }
 
@@ -284,6 +286,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                         batch: body.batch,
                         depends_on: body.depends_on,
                         model: body.model,
+                        skip_test: body.skip_test,
                         start_now: body.start_now,
                         source: None,
                     },
