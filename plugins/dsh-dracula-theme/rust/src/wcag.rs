@@ -1,22 +1,20 @@
-//! Exact WCAG 2.1 sRGB relative-luminance contrast engine and ramp-monotonicity verifier.
-
-use std::collections::HashSet;
-use std::fmt;
-
-use serde::Serialize;
+//! WCAG 2.1 sRGB contrast engine and dual-theme M3 surface/ramp monotonicity checks.
 
 use crate::coverage::parse_css_blocks;
-use crate::palette::{SURFACE_STYLE, all_tokens, token_value};
+use crate::palette::{
+    DARK_SCHEME, LIGHT_SCHEME, M3Scheme, all_tokens, dark_token_value, light_token_value,
+    rgba_from_hex, surface_style,
+};
 
-/// WCAG 2.1 AA minimum contrast ratio for normal text.
+/// WCAG 2.1 Level AA minimum contrast ratio for normal text and disabled controls.
 pub const WCAG_AA_TEXT: f64 = 4.5;
-/// WCAG 2.1 AAA minimum contrast ratio for normal text.
+/// WCAG 2.1 Level AAA contrast ratio for normal text (tracked as advisory metric).
 pub const WCAG_AAA_TEXT: f64 = 7.0;
-/// WCAG 2.1 AA minimum contrast ratio for UI components and graphical objects.
+/// WCAG 2.1 Level AA minimum contrast ratio for non-text UI components.
 pub const WCAG_AA_UI: f64 = 3.0;
 
-/// Parsed sRGB color in 0..=255 channel space with alpha in 0..=1.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+/// Parsed sRGB color with alpha channel in `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba {
     pub r: f64,
     pub g: f64,
@@ -24,91 +22,75 @@ pub struct Rgba {
     pub a: f64,
 }
 
-/// Error parsing a CSS color literal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ColorParseError(pub String);
-
-impl fmt::Display for ColorParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unsupported color format: {}", self.0)
-    }
-}
-
-impl std::error::Error for ColorParseError {}
-
 /// Parse `#rrggbb`, `rgb(r, g, b)`, or `rgba(r, g, b, a)`.
-pub fn parse_color(input: &str) -> Result<Rgba, ColorParseError> {
+pub fn parse_color(input: &str) -> Result<Rgba, String> {
     let s = input.trim();
     if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| ColorParseError(s.to_owned()))?;
-            let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| ColorParseError(s.to_owned()))?;
-            let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| ColorParseError(s.to_owned()))?;
-            return Ok(Rgba {
-                r: f64::from(r),
-                g: f64::from(g),
-                b: f64::from(b),
-                a: 1.0,
-            });
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("unsupported hex color: {input}"));
         }
-        return Err(ColorParseError(s.to_owned()));
+        let r = u8::from_str_radix(&hex[0..2], 16).map_err(|e| e.to_string())?;
+        let g = u8::from_str_radix(&hex[2..4], 16).map_err(|e| e.to_string())?;
+        let b = u8::from_str_radix(&hex[4..6], 16).map_err(|e| e.to_string())?;
+        return Ok(Rgba {
+            r: f64::from(r),
+            g: f64::from(g),
+            b: f64::from(b),
+            a: 1.0,
+        });
     }
 
     let lower = s.to_ascii_lowercase();
-    let (inner, expect_alpha) = if let Some(rest) = lower.strip_prefix("rgba(") {
-        (rest.strip_suffix(')').ok_or_else(|| ColorParseError(s.to_owned()))?, true)
-    } else if let Some(rest) = lower.strip_prefix("rgb(") {
-        (rest.strip_suffix(')').ok_or_else(|| ColorParseError(s.to_owned()))?, false)
-    } else {
-        return Err(ColorParseError(s.to_owned()));
-    };
+    let inner = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .ok_or_else(|| format!("unsupported color format: {input}"))?;
 
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    let valid_len = if expect_alpha { parts.len() == 4 || parts.len() == 3 } else { parts.len() == 3 };
-    if !valid_len {
-        return Err(ColorParseError(s.to_owned()));
+    if parts.len() != 3 && parts.len() != 4 {
+        return Err(format!("invalid rgb/rgba component count: {input}"));
     }
 
-    let parse_channel = |part: &str| -> Result<f64, ColorParseError> {
-        let v: f64 = part.parse().map_err(|_| ColorParseError(s.to_owned()))?;
-        if !v.is_finite() || !(0.0..=255.0).contains(&v) {
-            return Err(ColorParseError(s.to_owned()));
+    let parse_chan = |part: &str| -> Result<f64, String> {
+        let v: f64 = part
+            .parse()
+            .map_err(|_| format!("invalid channel `{part}` in {input}"))?;
+        if !(0.0..=255.0).contains(&v) {
+            return Err(format!("channel out of range `{part}` in {input}"));
         }
         Ok(v)
     };
-    let r = parse_channel(parts[0])?;
-    let g = parse_channel(parts[1])?;
-    let b = parse_channel(parts[2])?;
-    let a = if let Some(alpha_str) = parts.get(3) {
-        let v: f64 = alpha_str.parse().map_err(|_| ColorParseError(s.to_owned()))?;
-        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-            return Err(ColorParseError(s.to_owned()));
+    let r = parse_chan(parts[0])?;
+    let g = parse_chan(parts[1])?;
+    let b = parse_chan(parts[2])?;
+    let a = if parts.len() == 4 {
+        let v: f64 = parts[3]
+            .parse()
+            .map_err(|_| format!("invalid alpha `{}` in {input}", parts[3]))?;
+        if !(0.0..=1.0).contains(&v) {
+            return Err(format!("alpha out of range `{}` in {input}", parts[3]));
         }
         v
     } else {
         1.0
     };
-
     Ok(Rgba { r, g, b, a })
 }
 
-/// Porter-Duff source-over alpha compositing of `fg` over `bg`.
+/// Porter-Duff source-over compositing onto an opaque background.
 pub fn composite_over(fg: Rgba, bg: Rgba) -> Rgba {
-    let out_a = fg.a + bg.a * (1.0 - fg.a);
-    if out_a <= 0.0 {
-        return Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
-    }
+    let a = fg.a;
     Rgba {
-        r: (fg.r * fg.a + bg.r * bg.a * (1.0 - fg.a)) / out_a,
-        g: (fg.g * fg.a + bg.g * bg.a * (1.0 - fg.a)) / out_a,
-        b: (fg.b * fg.a + bg.b * bg.a * (1.0 - fg.a)) / out_a,
-        a: out_a,
+        r: fg.r * a + bg.r * (1.0 - a),
+        g: fg.g * a + bg.g * (1.0 - a),
+        b: fg.b * a + bg.b * (1.0 - a),
+        a: 1.0,
     }
 }
 
-/// Linearize one 8-bit sRGB channel per WCAG 2.1 (IEC 61966-2-1 threshold 0.04045).
-pub fn srgb_channel(v: f64) -> f64 {
-    let c = v / 255.0;
+fn srgb_linear(channel_255: f64) -> f64 {
+    let c = channel_255 / 255.0;
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -116,37 +98,37 @@ pub fn srgb_channel(v: f64) -> f64 {
     }
 }
 
-/// WCAG 2.1 relative luminance `L` in `0.0..=1.0`.
+/// WCAG 2.1 relative luminance in `[0.0, 1.0]`.
 pub fn relative_luminance(color: Rgba) -> f64 {
-    0.2126 * srgb_channel(color.r) + 0.7152 * srgb_channel(color.g) + 0.0722 * srgb_channel(color.b)
+    0.2126 * srgb_linear(color.r) + 0.7152 * srgb_linear(color.g) + 0.0722 * srgb_linear(color.b)
 }
 
-/// WCAG 2.1 contrast ratio between `fg` and `bg`, compositing translucent `fg` over `bg`.
-pub fn contrast_ratio_rgba(fg: Rgba, bg: Rgba) -> f64 {
-    let eff_fg = if fg.a < 1.0 { composite_over(fg, bg) } else { fg };
-    let l1 = relative_luminance(eff_fg);
-    let l2 = relative_luminance(bg);
-    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+/// WCAG 2.1 relative luminance of a CSS color string.
+pub fn luminance_of(color: &str) -> Result<f64, String> {
+    Ok(relative_luminance(parse_color(color)?))
 }
 
-/// Parse CSS colors and compute WCAG 2.1 contrast ratio.
-pub fn contrast_ratio(fg_str: &str, bg_str: &str) -> Result<f64, ColorParseError> {
+/// WCAG 2.1 contrast ratio between foreground and background (auto-compositing alpha).
+pub fn contrast_ratio(fg_str: &str, bg_str: &str) -> Result<f64, String> {
     let bg = parse_color(bg_str)?;
-    let fg = parse_color(fg_str)?;
-    Ok(contrast_ratio_rgba(fg, bg))
+    let mut fg = parse_color(fg_str)?;
+    if fg.a < 1.0 {
+        fg = composite_over(fg, bg);
+    }
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    Ok((l1.max(l2) + 0.05) / (l1.min(l2) + 0.05))
 }
 
-/// Category of a WCAG contrast check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairKind {
     Text,
     Ui,
 }
 
-/// Evaluated contrast result for one foreground/background pair.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PairResult {
-    pub label: &'static str,
+    pub label: String,
     pub kind: PairKind,
     pub fg: String,
     pub bg: String,
@@ -156,19 +138,17 @@ pub struct PairResult {
     pub pass_aaa: bool,
 }
 
-/// Summary of all verified WCAG 2.1 contrast pairs.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct WcagReport {
-    pub results: Vec<PairResult>,
     pub text_pairs: usize,
     pub text_aa_passed: usize,
     pub text_aaa_passed: usize,
     pub ui_pairs: usize,
     pub ui_aa_passed: usize,
+    pub results: Vec<PairResult>,
 }
 
-/// Summary of surface elevation, static ramp, and dark-surface style invariants.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct RampReport {
     pub token_count: usize,
     pub surface_ladder_steps: usize,
@@ -177,138 +157,452 @@ pub struct RampReport {
     pub surface_style_rules: usize,
 }
 
-fn require_token(name: &str, failures: &mut Vec<String>) -> Option<&'static str> {
-    match token_value(name) {
-        Some(v) => Some(v),
-        None => {
-            failures.push(format!("missing required token: {name}"));
-            None
+fn composite_rgb_string(fg_str: &str, bg_str: &str) -> Result<String, String> {
+    let c = composite_over(parse_color(fg_str)?, parse_color(bg_str)?);
+    Ok(format!(
+        "rgb({}, {}, {})",
+        c.r.round() as u8,
+        c.g.round() as u8,
+        c.b.round() as u8
+    ))
+}
+
+fn collect_scheme_pairs(
+    mode_tag: &str,
+    s: &M3Scheme,
+    lookup: fn(&str) -> Option<&'static str>,
+    text_pairs: &mut Vec<(String, String, String)>,
+    ui_pairs: &mut Vec<(String, String, String)>,
+    failures: &mut Vec<String>,
+) {
+    let tok = |name: &str, errs: &mut Vec<String>| -> String {
+        match lookup(name) {
+            Some(v) => v.to_owned(),
+            None => {
+                errs.push(format!("{mode_tag}: missing required token {name}"));
+                String::new()
+            }
         }
+    };
+
+    let mut add_text = |label: &str, fg: String, bg: String| {
+        text_pairs.push((format!("{mode_tag}: {label}"), fg, bg));
+    };
+    let mut add_ui = |label: &str, fg: String, bg: String| {
+        ui_pairs.push((format!("{mode_tag}: {label}"), fg, bg));
+    };
+
+    // 1. M3 core role contract pairs (exact parity with ps-tool theme verification).
+    for (label, fg, bg) in [
+        ("role on_surface / surface", s.on_surface, s.surface),
+        (
+            "role on_surface / container_low",
+            s.on_surface,
+            s.surface_container_low,
+        ),
+        (
+            "role on_surface / container",
+            s.on_surface,
+            s.surface_container,
+        ),
+        (
+            "role on_surface / container_high",
+            s.on_surface,
+            s.surface_container_high,
+        ),
+        (
+            "role on_surface_variant / surface",
+            s.on_surface_variant,
+            s.surface,
+        ),
+        (
+            "role on_surface_variant / container",
+            s.on_surface_variant,
+            s.surface_container,
+        ),
+        (
+            "role on_surface_variant / container_high",
+            s.on_surface_variant,
+            s.surface_container_high,
+        ),
+        (
+            "role on_surface_subtle / surface",
+            s.on_surface_subtle,
+            s.surface,
+        ),
+        (
+            "role on_surface_subtle / container",
+            s.on_surface_subtle,
+            s.surface_container,
+        ),
+        (
+            "role on_surface_subtle / container_high",
+            s.on_surface_subtle,
+            s.surface_container_high,
+        ),
+        ("role on_primary / primary", s.on_primary, s.primary),
+        (
+            "role on_primary_container / primary_container",
+            s.on_primary_container,
+            s.primary_container,
+        ),
+        (
+            "role on_secondary_container / secondary_container",
+            s.on_secondary_container,
+            s.secondary_container,
+        ),
+        ("role on_tertiary / tertiary", s.on_tertiary, s.tertiary),
+        (
+            "role on_tertiary_container / tertiary_container",
+            s.on_tertiary_container,
+            s.tertiary_container,
+        ),
+        ("role on_info / info", s.on_info, s.info),
+        (
+            "role on_info_container / info_container",
+            s.on_info_container,
+            s.info_container,
+        ),
+        ("role on_success / success", s.on_success, s.success),
+        (
+            "role on_success_container / success_container",
+            s.on_success_container,
+            s.success_container,
+        ),
+        ("role on_warning / warning", s.on_warning, s.warning),
+        (
+            "role on_warning_container / warning_container",
+            s.on_warning_container,
+            s.warning_container,
+        ),
+        ("role on_caution / caution", s.on_caution, s.caution),
+        (
+            "role on_caution_container / caution_container",
+            s.on_caution_container,
+            s.caution_container,
+        ),
+        ("role on_error / error", s.on_error, s.error),
+        (
+            "role on_error_container / error_container",
+            s.on_error_container,
+            s.error_container,
+        ),
+        (
+            "role on_disabled / disabled_container",
+            s.on_disabled,
+            s.disabled_container,
+        ),
+        ("role on_disabled / surface", s.on_disabled, s.surface),
+        (
+            "role inverse_on_surface / inverse_surface",
+            s.inverse_on_surface,
+            s.inverse_surface,
+        ),
+        (
+            "role inverse_primary / inverse_surface",
+            s.inverse_primary,
+            s.inverse_surface,
+        ),
+    ] {
+        add_text(label, fg.to_owned(), bg.to_owned());
     }
+
+    // 2. Applied DSH token surface/foreground pairs.
+    let base = tok("--dsw-alias-bg-base", failures);
+    let l1 = tok("--dsw-alias-bg-layer-1", failures);
+    let l2 = tok("--dsw-alias-bg-layer-2", failures);
+    let l3 = tok("--dsw-alias-bg-layer-3", failures);
+    let sidebar = tok("--dsw-specific-sidebar-fill", failures);
+    let nav_active = tok("--dsw-specific-sidebar-nav-item-active", failures);
+    let brand = tok("--dsw-alias-brand-primary", failures);
+    let brand_hover = tok("--dsw-alias-button-primary-hover", failures);
+    let label_primary = tok("--dsw-alias-label-primary", failures);
+    let label_secondary = tok("--dsw-alias-label-secondary", failures);
+    let label_tertiary = tok("--dsw-alias-label-tertiary", failures);
+    let label_dimmed = tok("--dsw-alias-label-dimmed", failures);
+    let on_color = tok("--dsw-alias-label-on-color", failures);
+    let primary_fg = tok("--dsw-alias-label-primary-foreground", failures);
+    let toast_bg = tok("--dsw-alias-toast-bg", failures);
+    let tooltip_bg = tok("--dsw-alias-tooltip-bg", failures);
+    let hovercard_bg = tok("--dsw-alias-hovercard-bg", failures);
+    let shiki_bg = tok("--shiki-background", failures);
+
+    let selection_overlay = rgba_from_hex(s.primary, 0.28);
+    let selection_bg = composite_rgb_string(&selection_overlay, &base).unwrap_or_else(|e| {
+        failures.push(format!("{mode_tag}: selection composite failed: {e}"));
+        String::new()
+    });
+    let border_l3 = tok("--dsw-alias-border-l3", failures);
+    let switch_off_track = composite_rgb_string(&border_l3, &l2).unwrap_or_else(|e| {
+        failures.push(format!("{mode_tag}: switch track composite failed: {e}"));
+        String::new()
+    });
+
+    add_text("label-primary on base", label_primary.clone(), base.clone());
+    add_text("label-primary on L1", label_primary.clone(), l1.clone());
+    add_text("label-primary on L2", label_primary.clone(), l2.clone());
+    add_text("label-primary on L3", label_primary.clone(), l3.clone());
+    add_text(
+        "label-secondary on base",
+        label_secondary.clone(),
+        base.clone(),
+    );
+    add_text("label-secondary on L2", label_secondary.clone(), l2.clone());
+    add_text(
+        "label-tertiary on base",
+        label_tertiary.clone(),
+        base.clone(),
+    );
+    add_text("label-tertiary on L2", label_tertiary.clone(), l2.clone());
+    add_text("label-dimmed on base", label_dimmed.clone(), base.clone());
+    add_text("label-dimmed on L1", label_dimmed, l1.clone());
+    add_text(
+        "sidebar label-primary",
+        label_primary.clone(),
+        sidebar.clone(),
+    );
+    add_text("sidebar label-secondary", label_secondary, sidebar.clone());
+    add_text("sidebar label-tertiary", label_tertiary, sidebar);
+    add_text(
+        "sidebar nav-active label",
+        label_primary.clone(),
+        nav_active,
+    );
+    add_text("primary button text", primary_fg, brand.clone());
+    add_text("primary button hover text", on_color.clone(), brand_hover);
+    add_text(
+        "info/send button text",
+        on_color,
+        tok("--dsw-alias-button-info-fill", failures),
+    );
+    add_text(
+        "contrast button inverted label",
+        tok("--dsw-alias-label-primary-inverted", failures),
+        tok("--dsw-alias-button-contrast-fill", failures),
+    );
+    add_text("brand link on base", brand.clone(), base.clone());
+    add_text("brand link on L2", brand, l2.clone());
+    add_text(
+        "state-success on L2",
+        tok("--dsw-alias-state-success-primary", failures),
+        l2.clone(),
+    );
+    add_text(
+        "state-warn on L2",
+        tok("--dsw-alias-state-warn-primary", failures),
+        l2.clone(),
+    );
+    add_text(
+        "state-error on L2",
+        tok("--dsw-alias-state-error-primary", failures),
+        l2.clone(),
+    );
+    add_text(
+        "toast label on toast-bg",
+        tok("--dsw-alias-toast-label", failures),
+        toast_bg.clone(),
+    );
+    add_text(
+        "toast action on toast-bg",
+        tok("--dsw-alias-toast-action", failures),
+        toast_bg,
+    );
+    add_text(
+        "tooltip label on tooltip-bg",
+        tok("--dsw-alias-tooltip-label", failures),
+        tooltip_bg,
+    );
+    add_text(
+        "hovercard primary",
+        tok("--dsw-alias-hovercard-label-primary", failures),
+        hovercard_bg.clone(),
+    );
+    add_text(
+        "hovercard secondary",
+        tok("--dsw-alias-hovercard-label-secondary", failures),
+        hovercard_bg.clone(),
+    );
+    add_text(
+        "hovercard tertiary",
+        tok("--dsw-alias-hovercard-label-tertiary", failures),
+        hovercard_bg.clone(),
+    );
+    add_text(
+        "hovercard state-done",
+        tok("--dsw-alias-hovercard-state-done", failures),
+        hovercard_bg.clone(),
+    );
+    add_text(
+        "hovercard state-error",
+        tok("--dsw-alias-hovercard-state-error", failures),
+        hovercard_bg,
+    );
+    add_text(
+        "shiki foreground",
+        tok("--shiki-foreground", failures),
+        shiki_bg.clone(),
+    );
+    add_text(
+        "shiki string",
+        tok("--shiki-token-string", failures),
+        shiki_bg.clone(),
+    );
+    add_text(
+        "shiki function",
+        tok("--shiki-token-function", failures),
+        shiki_bg.clone(),
+    );
+    add_text(
+        "shiki constant",
+        tok("--shiki-token-constant", failures),
+        shiki_bg.clone(),
+    );
+    add_text(
+        "shiki keyword",
+        tok("--shiki-token-keyword", failures),
+        shiki_bg.clone(),
+    );
+    add_text(
+        "shiki parameter",
+        tok("--shiki-token-parameter", failures),
+        shiki_bg.clone(),
+    );
+    add_text(
+        "shiki link",
+        tok("--shiki-token-link", failures),
+        shiki_bg.clone(),
+    );
+    add_text(
+        "shiki comment",
+        tok("--shiki-token-comment", failures),
+        shiki_bg,
+    );
+    add_text(
+        "diff added marker on added-bg",
+        tok("--dsw-alias-file-diff-added-marker", failures),
+        tok("--dsw-alias-file-diff-added-bg", failures),
+    );
+    add_text(
+        "diff added code text on added-bg",
+        label_primary.clone(),
+        tok("--dsw-alias-file-diff-added-bg", failures),
+    );
+    add_text(
+        "diff deleted marker on deleted-bg",
+        tok("--dsw-alias-file-diff-deleted-marker", failures),
+        tok("--dsw-alias-file-diff-deleted-bg", failures),
+    );
+    add_text(
+        "diff deleted code text on deleted-bg",
+        label_primary.clone(),
+        tok("--dsw-alias-file-diff-deleted-bg", failures),
+    );
+    add_text(
+        "json-tree keyword on L2",
+        tok("--dsw-alias-json-tree-keyword", failures),
+        l2.clone(),
+    );
+    add_text(
+        "json-tree property on L2",
+        tok("--dsw-alias-json-tree-property", failures),
+        l2.clone(),
+    );
+    add_text(
+        "json-tree string on L2",
+        tok("--dsw-alias-json-tree-string", failures),
+        l2.clone(),
+    );
+    add_text(
+        "selection text on composited base",
+        label_primary,
+        selection_bg,
+    );
+
+    // 3. UI component contrast pairs (>= 3.0:1).
+    add_ui(
+        "scrollbar-bg-l1 on base",
+        tok("--dsw-alias-scrollbar-bg-l1", failures),
+        base.clone(),
+    );
+    add_ui(
+        "scrollbar-hover-l1 on base",
+        tok("--dsw-alias-scrollbar-hover-l1", failures),
+        base.clone(),
+    );
+    add_ui(
+        "scrollbar-bg-l2 on L2",
+        tok("--dsw-alias-scrollbar-bg-l2", failures),
+        l2.clone(),
+    );
+    add_ui(
+        "scrollbar-hover-l2 on L2",
+        tok("--dsw-alias-scrollbar-hover-l2", failures),
+        l2.clone(),
+    );
+    add_ui(
+        "focus-ring on base",
+        tok("--dsw-alias-state-business-primary", failures),
+        base,
+    );
+    add_ui(
+        "focus-ring on L2",
+        tok("--dsw-alias-state-business-primary", failures),
+        l2.clone(),
+    );
+    add_ui(
+        "state-idle on L2",
+        tok("--dsw-alias-state-idle-primary", failures),
+        l2.clone(),
+    );
+    add_ui(
+        "border-l4 on L2",
+        tok("--dsw-alias-border-l4", failures),
+        l2,
+    );
+    add_ui(
+        "switch-thumb on off track",
+        tok("--dsw-alias-switch-thumb", failures),
+        switch_off_track,
+    );
 }
 
-fn format_rgb(c: Rgba) -> String {
-    format!("rgb({}, {}, {})", c.r.round() as u8, c.g.round() as u8, c.b.round() as u8)
-}
-
-/// Verify all 57 Dracula text (48 pairs >= 4.5:1 AA) and UI (9 pairs >= 3.0:1 AA) contrast pairs.
+/// Verify all WCAG 2.1 text (>= 4.5:1) and UI (>= 3.0:1) pairs for BOTH Dark and Light.
 pub fn verify_wcag() -> Result<WcagReport, Vec<String>> {
     let mut failures = Vec::new();
+    let mut text_pairs = Vec::new();
+    let mut ui_pairs = Vec::new();
 
-    let tok = |name: &str, failures: &mut Vec<String>| -> String {
-        require_token(name, failures).unwrap_or_default().to_owned()
-    };
-
-    let deep = tok("--dsw-specific-sidebar-fill", &mut failures);
-    let base = tok("--dsw-alias-bg-base", &mut failures);
-    let l1 = tok("--dsw-alias-bg-layer-1", &mut failures);
-    let l2 = tok("--dsw-alias-bg-layer-2", &mut failures);
-    let toast = tok("--dsw-static-neutral-bluish-750", &mut failures);
-    let sel = tok("--dsw-alias-bg-multi-select", &mut failures);
-
-    let selection_bg = match (parse_color("rgba(189, 147, 249, 0.34)"), parse_color(&base)) {
-        (Ok(overlay), Ok(base_c)) => format_rgb(composite_over(overlay, base_c)),
-        _ => {
-            failures.push("failed to composite selection surface over base".to_owned());
-            String::new()
-        }
-    };
-
-    let border_l3 = tok("--dsw-alias-border-l3", &mut failures);
-    let switch_off_track = match (parse_color(&border_l3), parse_color(&l2)) {
-        (Ok(overlay), Ok(l2_c)) => format_rgb(composite_over(overlay, l2_c)),
-        _ => {
-            failures.push("failed to composite switch off track (border-l3 over L2)".to_owned());
-            String::new()
-        }
-    };
-
-    let text_pairs: Vec<(&'static str, String, String)> = vec![
-        // Primary, secondary, tertiary, caption, dimmed text across base / L1 / L2
-        ("label-primary on base", tok("--dsw-alias-label-primary", &mut failures), base.clone()),
-        ("label-primary on L2", tok("--dsw-alias-label-primary", &mut failures), l2.clone()),
-        ("label-primary-dimmed on L2", tok("--dsw-alias-label-primary-dimmed", &mut failures), l2.clone()),
-        ("label-secondary on L2", tok("--dsw-alias-label-secondary", &mut failures), l2.clone()),
-        ("label-tertiary on base", tok("--dsw-alias-label-tertiary", &mut failures), base.clone()),
-        ("label-tertiary on L1", tok("--dsw-alias-label-tertiary", &mut failures), l1.clone()),
-        ("label-tertiary on L2", tok("--dsw-alias-label-tertiary", &mut failures), l2.clone()),
-        ("label-caption on L2", tok("--dsw-alias-label-caption", &mut failures), l2.clone()),
-        ("label-dimmed on base", tok("--dsw-alias-label-dimmed", &mut failures), base.clone()),
-        ("label-dimmed on L1", tok("--dsw-alias-label-dimmed", &mut failures), l1.clone()),
-        ("label-dimmed on L2", tok("--dsw-alias-label-dimmed", &mut failures), l2.clone()),
-        // Saturated buttons, send button, error button, inverted badges
-        ("label-on-color on brand-primary", tok("--dsw-alias-label-on-color", &mut failures), tok("--dsw-alias-brand-primary", &mut failures)),
-        ("label-on-color on send-hover (deepseek-500)", tok("--dsw-alias-label-on-color", &mut failures), tok("--dsw-static-deepseek-500", &mut failures)),
-        ("label-on-color on error-primary", tok("--dsw-alias-label-on-color", &mut failures), tok("--dsw-alias-state-error-primary", &mut failures)),
-        ("label-primary-foreground on brand-primary", tok("--dsw-alias-label-primary-foreground", &mut failures), tok("--dsw-alias-brand-primary", &mut failures)),
-        ("label-primary-foreground on button-primary-hover", tok("--dsw-alias-label-primary-foreground", &mut failures), tok("--dsw-alias-button-primary-hover", &mut failures)),
-        ("label-primary-inverted on contrast-fill (bluish-50)", tok("--dsw-alias-label-primary-inverted", &mut failures), tok("--dsw-static-neutral-bluish-50", &mut failures)),
-        // Links, brand text, semantic states on base / L1 / L2 / badges
-        ("link on base", tok("--dsw-alias-link", &mut failures), base.clone()),
-        ("link on L2", tok("--dsw-alias-link", &mut failures), l2.clone()),
-        ("success on L2", tok("--dsw-alias-state-success-primary", &mut failures), l2.clone()),
-        ("success on success-tertiary", tok("--dsw-alias-state-success-primary", &mut failures), tok("--dsw-static-green-900", &mut failures)),
-        ("warn on L2", tok("--dsw-alias-state-warn-primary", &mut failures), l2.clone()),
-        ("warn-label on warn-tertiary", tok("--dsw-alias-state-warn-label", &mut failures), tok("--dsw-static-amber-900", &mut failures)),
-        ("error on base", tok("--dsw-alias-state-error-primary", &mut failures), base.clone()),
-        ("error on L1", tok("--dsw-alias-state-error-primary", &mut failures), l1.clone()),
-        ("error on L2", tok("--dsw-alias-state-error-primary", &mut failures), l2.clone()),
-        ("done on L2", tok("--dsw-alias-state-done-primary", &mut failures), l2.clone()),
-        ("business on business-tertiary", tok("--dsw-alias-state-business-primary", &mut failures), tok("--dsw-static-deepseek-800", &mut failures)),
-        // Toast, tooltip, sidebar, hovercard
-        ("toast-label on toast-bg", tok("--dsw-static-neutral-bluish-00", &mut failures), toast.clone()),
-        ("toast-action on toast-bg", tok("--dsw-static-deepseek-400", &mut failures), toast),
-        ("sidebar primary ink on sidebar-fill", tok("--dsw-alias-label-primary", &mut failures), deep),
-        ("sidebar active ink on active-accent", tok("--dsw-alias-label-primary", &mut failures), sel),
-        ("hovercard secondary on hovercard-bg", tok("--dsw-static-neutral-bluish-300", &mut failures), l2.clone()),
-        ("hovercard tertiary on hovercard-bg", tok("--dsw-static-neutral-bluish-400", &mut failures), l2.clone()),
-        // Shiki syntax tokens on code block background
-        ("shiki foreground", tok("--shiki-foreground", &mut failures), tok("--shiki-background", &mut failures)),
-        ("shiki string", tok("--shiki-token-string", &mut failures), tok("--shiki-background", &mut failures)),
-        ("shiki function", tok("--shiki-token-function", &mut failures), tok("--shiki-background", &mut failures)),
-        ("shiki constant", tok("--shiki-token-constant", &mut failures), tok("--shiki-background", &mut failures)),
-        ("shiki keyword", tok("--shiki-token-keyword", &mut failures), tok("--shiki-background", &mut failures)),
-        ("shiki parameter", tok("--shiki-token-parameter", &mut failures), tok("--shiki-background", &mut failures)),
-        ("shiki link", tok("--shiki-token-link", &mut failures), tok("--shiki-background", &mut failures)),
-        ("shiki comment", tok("--shiki-token-comment", &mut failures), tok("--shiki-background", &mut failures)),
-        // File diff & JSON tree
-        ("diff added marker on added-bg", tok("--dsw-alias-file-diff-added-marker", &mut failures), tok("--dsw-alias-file-diff-added-bg", &mut failures)),
-        ("diff deleted marker on deleted-bg", tok("--dsw-alias-file-diff-deleted-marker", &mut failures), tok("--dsw-alias-file-diff-deleted-bg", &mut failures)),
-        ("json-tree keyword on L2", tok("--dsw-alias-json-tree-keyword", &mut failures), l2.clone()),
-        ("json-tree property on L2", tok("--dsw-alias-json-tree-property", &mut failures), l2.clone()),
-        ("json-tree string on L2", tok("--dsw-alias-json-tree-string", &mut failures), l2.clone()),
-        // Selection surface
-        ("selection text on composited base", "#f8f8f2".to_owned(), selection_bg),
-    ];
-
-    let ui_pairs: Vec<(&'static str, String, String)> = vec![
-        ("scrollbar-bg-l1 on base", tok("--dsw-alias-scrollbar-bg-l1", &mut failures), base.clone()),
-        ("scrollbar-hover-l1 on base", tok("--dsw-alias-scrollbar-hover-l1", &mut failures), base.clone()),
-        ("scrollbar-bg-l2 on L2", tok("--dsw-alias-scrollbar-bg-l2", &mut failures), l2.clone()),
-        ("scrollbar-hover-l2 on L2", tok("--dsw-alias-scrollbar-hover-l2", &mut failures), l2.clone()),
-        ("focus-ring on base", tok("--dsw-alias-state-business-primary", &mut failures), base),
-        ("focus-ring on L2", tok("--dsw-alias-state-business-primary", &mut failures), l2.clone()),
-        ("state-idle on L2", tok("--dsw-alias-state-idle-primary", &mut failures), l2.clone()),
-        ("border-l4 on L2", tok("--dsw-alias-border-l4", &mut failures), l2),
-        ("switch-thumb on off track (border-l3 over L2)", tok("--dsw-alias-switch-thumb", &mut failures), switch_off_track),
-    ];
+    collect_scheme_pairs(
+        "dark",
+        &DARK_SCHEME,
+        dark_token_value,
+        &mut text_pairs,
+        &mut ui_pairs,
+        &mut failures,
+    );
+    collect_scheme_pairs(
+        "light",
+        &LIGHT_SCHEME,
+        light_token_value,
+        &mut text_pairs,
+        &mut ui_pairs,
+        &mut failures,
+    );
 
     let mut results = Vec::with_capacity(text_pairs.len() + ui_pairs.len());
     let mut text_aa_passed = 0usize;
     let mut text_aaa_passed = 0usize;
     let mut ui_aa_passed = 0usize;
 
-    for (label, fg, bg) in &text_pairs {
-        match contrast_ratio(fg, bg) {
+    for (label, fg, bg) in text_pairs {
+        match contrast_ratio(&fg, &bg) {
             Ok(ratio) => {
                 let pass_aa = ratio >= WCAG_AA_TEXT;
                 let pass_aaa = ratio >= WCAG_AAA_TEXT;
                 if pass_aa {
                     text_aa_passed += 1;
                 } else {
-                    failures.push(format!(
-                        "WCAG AA text contrast failed ({ratio:.2}:1 < 4.5:1) for {label} ({fg} on {bg})"
-                    ));
+                    failures.push(format!("WCAG AA text contrast failed ({ratio:.2}:1 < 4.5:1) for {label} ({fg} on {bg})"));
                 }
                 if pass_aaa {
                     text_aaa_passed += 1;
@@ -316,8 +610,8 @@ pub fn verify_wcag() -> Result<WcagReport, Vec<String>> {
                 results.push(PairResult {
                     label,
                     kind: PairKind::Text,
-                    fg: fg.clone(),
-                    bg: bg.clone(),
+                    fg,
+                    bg,
                     ratio,
                     min_ratio: WCAG_AA_TEXT,
                     pass_aa,
@@ -328,22 +622,20 @@ pub fn verify_wcag() -> Result<WcagReport, Vec<String>> {
         }
     }
 
-    for (label, fg, bg) in &ui_pairs {
-        match contrast_ratio(fg, bg) {
+    for (label, fg, bg) in ui_pairs {
+        match contrast_ratio(&fg, &bg) {
             Ok(ratio) => {
                 let pass_aa = ratio >= WCAG_AA_UI;
                 if pass_aa {
                     ui_aa_passed += 1;
                 } else {
-                    failures.push(format!(
-                        "WCAG AA UI contrast failed ({ratio:.2}:1 < 3.0:1) for {label} ({fg} on {bg})"
-                    ));
+                    failures.push(format!("WCAG AA UI contrast failed ({ratio:.2}:1 < 3.0:1) for {label} ({fg} on {bg})"));
                 }
                 results.push(PairResult {
                     label,
                     kind: PairKind::Ui,
-                    fg: fg.clone(),
-                    bg: bg.clone(),
+                    fg,
+                    bg,
                     ratio,
                     min_ratio: WCAG_AA_UI,
                     pass_aa,
@@ -356,111 +648,187 @@ pub fn verify_wcag() -> Result<WcagReport, Vec<String>> {
 
     if failures.is_empty() {
         Ok(WcagReport {
-            results,
-            text_pairs: text_pairs.len(),
+            text_pairs: results.iter().filter(|r| r.kind == PairKind::Text).count(),
             text_aa_passed,
             text_aaa_passed,
-            ui_pairs: ui_pairs.len(),
+            ui_pairs: results.iter().filter(|r| r.kind == PairKind::Ui).count(),
             ui_aa_passed,
+            results,
         })
     } else {
         Err(failures)
     }
 }
 
-fn is_valid_css_var_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("--") else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-fn check_monotonic_tokens(kind: &str, names: &[&str], failures: &mut Vec<String>) {
-    for pair in names.windows(2) {
-        let prev_name = pair[0];
-        let curr_name = pair[1];
-        let (Some(prev_val), Some(curr_val)) = (token_value(prev_name), token_value(curr_name)) else {
-            failures.push(format!("missing token in {kind}: {prev_name} / {curr_name}"));
+fn check_monotonic_values(
+    label: &str,
+    items: &[(&str, &str)],
+    ascending: bool,
+    strict: bool,
+    failures: &mut Vec<String>,
+) {
+    let mut prev: Option<(&str, f64)> = None;
+    for &(name, val) in items {
+        let Ok(lum) = luminance_of(val) else {
+            failures.push(format!("{label}: invalid color for {name} ({val})"));
             continue;
         };
-        match (parse_color(prev_val), parse_color(curr_val)) {
-            (Ok(p), Ok(c)) => {
-                let lp = relative_luminance(p);
-                let lc = relative_luminance(c);
-                if lp.partial_cmp(&lc) != Some(std::cmp::Ordering::Less) {
-                    failures.push(format!(
-                        "non-monotonic {kind}: {prev_name} ({prev_val}, L={lp:.5}) >= {curr_name} ({curr_val}, L={lc:.5})"
-                    ));
-                }
-            }
-            (Err(e), _) | (_, Err(e)) => {
-                failures.push(format!("unparseable color in {kind} ({prev_name}/{curr_name}): {e}"));
+        if let Some((prev_name, prev_lum)) = prev {
+            let ok = match (ascending, strict) {
+                (true, true) => lum > prev_lum,
+                (true, false) => lum >= prev_lum,
+                (false, true) => lum < prev_lum,
+                (false, false) => lum <= prev_lum,
+            };
+            if !ok {
+                let dir = if ascending { "ascending" } else { "descending" };
+                failures.push(format!(
+                    "{label} must be {dir}: {prev_name} ({prev_lum:.5}) vs {name} ({lum:.5})"
+                ));
             }
         }
+        prev = Some((name, lum));
     }
 }
 
-/// Verify token syntax/uniqueness, strict luminance monotonicity on surface & static ramps,
-/// card fill/hover distinctness, and dark-scoped `SURFACE_STYLE`.
+fn check_monotonic_tokens(
+    label: &str,
+    names: &[&str],
+    lookup: fn(&str) -> Option<&'static str>,
+    ascending: bool,
+    strict: bool,
+    failures: &mut Vec<String>,
+) {
+    let mut items = Vec::with_capacity(names.len());
+    for &name in names {
+        match lookup(name) {
+            Some(val) => items.push((name, val)),
+            None => failures.push(format!("{label}: missing token {name}")),
+        }
+    }
+    check_monotonic_values(label, &items, ascending, strict, failures);
+}
+
+/// Verify dual-theme M3 surface ladders, DSH static ramps, and `surface_style()` hygiene.
 pub fn verify_monotonic_ramps() -> Result<RampReport, Vec<String>> {
     let mut failures = Vec::new();
-    let mut seen = HashSet::new();
-    let mut token_count = 0usize;
+    let token_count = all_tokens().len();
 
-    for entry in all_tokens() {
-        token_count += 1;
-        if !seen.insert(entry.name) {
-            failures.push(format!("duplicate CSS custom property name: {}", entry.name));
-        }
-        if !is_valid_css_var_name(entry.name) {
-            failures.push(format!("invalid CSS custom property name: {}", entry.name));
-        }
-        if entry.value.trim().is_empty() {
-            failures.push(format!("empty value for {}", entry.name));
-        }
-    }
+    // 1. M3 role surface ladders (dark strictly ascending, light strictly descending).
+    let dark_roles = [
+        (
+            "surface_container_lowest",
+            DARK_SCHEME.surface_container_lowest,
+        ),
+        ("surface", DARK_SCHEME.surface),
+        ("surface_container_low", DARK_SCHEME.surface_container_low),
+        ("surface_container", DARK_SCHEME.surface_container),
+        ("surface_container_high", DARK_SCHEME.surface_container_high),
+        (
+            "surface_container_highest",
+            DARK_SCHEME.surface_container_highest,
+        ),
+        ("surface_bright", DARK_SCHEME.surface_bright),
+    ];
+    check_monotonic_values(
+        "dark M3 surface ladder",
+        &dark_roles,
+        true,
+        true,
+        &mut failures,
+    );
 
-    if token_value("--dsw-static-neutral-bluish-750") == Some("#6272a4") {
-        failures.push("750 surface must never be comment blue (#6272a4)".to_owned());
-    }
-    if token_value("--dsw-static-neutral-850") == token_value("--dsw-static-neutral-800") {
-        failures.push("card-fill (neutral-850) must differ from card-fill-hover (neutral-800)".to_owned());
-    }
+    let light_roles = [
+        (
+            "surface_container_lowest",
+            LIGHT_SCHEME.surface_container_lowest,
+        ),
+        ("surface", LIGHT_SCHEME.surface),
+        ("surface_container_low", LIGHT_SCHEME.surface_container_low),
+        ("surface_container", LIGHT_SCHEME.surface_container),
+        (
+            "surface_container_high",
+            LIGHT_SCHEME.surface_container_high,
+        ),
+        (
+            "surface_container_highest",
+            LIGHT_SCHEME.surface_container_highest,
+        ),
+    ];
+    check_monotonic_values(
+        "light M3 surface ladder",
+        &light_roles,
+        false,
+        true,
+        &mut failures,
+    );
 
-    const SURFACE_LADDER: &[&str] = &[
-        "--dsw-static-neutral-bluish-1000",
-        "--dsw-specific-sidebar-fill",
+    // 2. DSH applied surface ladders.
+    const DSH_SURFACE_LADDER: &[&str] = &[
         "--dsw-alias-bg-base",
         "--dsw-alias-bg-layer-1",
         "--dsw-alias-bg-layer-2",
-        "--dsw-static-neutral-bluish-750",
         "--dsw-alias-bg-layer-3",
-        "--dsw-alias-bg-multi-select",
+        "--dsw-alias-bg-overlay",
     ];
-    check_monotonic_tokens("surface elevation ladder", SURFACE_LADDER, &mut failures);
+    check_monotonic_tokens(
+        "dark DSH surface ladder",
+        DSH_SURFACE_LADDER,
+        dark_token_value,
+        true,
+        true,
+        &mut failures,
+    );
+    check_monotonic_tokens(
+        "light DSH surface ladder",
+        DSH_SURFACE_LADDER,
+        light_token_value,
+        false,
+        true,
+        &mut failures,
+    );
 
+    // 3. Static neutral-bluish ramp (1000 darkest -> 00 lightest in both themes).
     const BLUISH_RAMP: &[&str] = &[
         "--dsw-static-neutral-bluish-1000",
-        "--dsw-static-neutral-bluish-900",
         "--dsw-static-neutral-bluish-950",
+        "--dsw-static-neutral-bluish-900",
         "--dsw-static-neutral-bluish-875",
         "--dsw-static-neutral-bluish-850",
-        "--dsw-static-neutral-bluish-750",
         "--dsw-static-neutral-bluish-800",
+        "--dsw-static-neutral-bluish-750",
         "--dsw-static-neutral-bluish-700",
         "--dsw-static-neutral-bluish-600",
         "--dsw-static-neutral-bluish-500",
         "--dsw-static-neutral-bluish-400",
+        "--dsw-static-neutral-bluish-310",
         "--dsw-static-neutral-bluish-300",
         "--dsw-static-neutral-bluish-200",
         "--dsw-static-neutral-bluish-150",
         "--dsw-static-neutral-bluish-100",
+        "--dsw-static-neutral-bluish-90",
+        "--dsw-static-neutral-bluish-75",
+        "--dsw-static-neutral-bluish-60",
+        "--dsw-static-neutral-bluish-55",
         "--dsw-static-neutral-bluish-50",
+        "--dsw-static-neutral-bluish-00",
     ];
-    check_monotonic_tokens("neutral-bluish ramp", BLUISH_RAMP, &mut failures);
+    check_monotonic_tokens(
+        "dark neutral-bluish ramp",
+        BLUISH_RAMP,
+        dark_token_value,
+        true,
+        true,
+        &mut failures,
+    );
+    check_monotonic_tokens(
+        "light neutral-bluish ramp",
+        BLUISH_RAMP,
+        light_token_value,
+        true,
+        true,
+        &mut failures,
+    );
 
     const NEUTRAL_RAMP: &[&str] = &[
         "--dsw-static-neutral-1000",
@@ -469,31 +837,71 @@ pub fn verify_monotonic_ramps() -> Result<RampReport, Vec<String>> {
         "--dsw-static-neutral-700",
         "--dsw-static-neutral-600",
         "--dsw-static-neutral-550",
+        "--dsw-static-neutral-200",
+        "--dsw-static-neutral-100",
+        "--dsw-static-neutral-50",
         "--dsw-static-neutral-00",
     ];
-    check_monotonic_tokens("neutral ramp", NEUTRAL_RAMP, &mut failures);
+    check_monotonic_tokens(
+        "dark neutral ramp",
+        NEUTRAL_RAMP,
+        dark_token_value,
+        true,
+        true,
+        &mut failures,
+    );
+    check_monotonic_tokens(
+        "light neutral ramp",
+        NEUTRAL_RAMP,
+        light_token_value,
+        true,
+        true,
+        &mut failures,
+    );
 
-    let blocks = parse_css_blocks(SURFACE_STYLE);
-    if blocks.len() < 3 {
-        failures.push(format!("SURFACE_STYLE expected >= 3 rules, found {}", blocks.len()));
+    // 4. Verify surface_style() defines both Light and Dark --md-sys-color-* blocks and uses tokens in rules.
+    let css = surface_style();
+    let blocks = parse_css_blocks(css);
+    let has_light_roles = blocks
+        .iter()
+        .any(|b| b.selector == "body" && b.props.len() >= 50);
+    let has_dark_roles = blocks
+        .iter()
+        .any(|b| b.selector == "body[data-ds-dark-theme]" && b.props.len() >= 50);
+    if !has_light_roles {
+        failures.push("surface_style missing light `body` --md-sys-color-* role block".to_owned());
     }
-    for block in &blocks {
-        for part in block.selector.split(',').map(str::trim) {
-            if !part.starts_with("body[data-ds-dark-theme]") {
-                failures.push(format!("unscoped SURFACE_STYLE selector: {part}"));
-            }
-        }
+    if !has_dark_roles {
+        failures.push(
+            "surface_style missing dark `body[data-ds-dark-theme]` --md-sys-color-* role block"
+                .to_owned(),
+        );
     }
-    for needle in ["::selection", "rgba(189, 147, 249, 0.34)", "caret-color: #ff79c6", "text-underline-offset: 0.18em"] {
-        if !SURFACE_STYLE.contains(needle) {
-            failures.push(format!("SURFACE_STYLE missing expected declaration `{needle}`"));
+    for needle in [
+        "--md-sys-color-surface:",
+        "--md-sys-color-on-disabled:",
+        "--md-sys-control-height: 40px",
+        "--md-sys-control-height-compact: 32px",
+        "--md-sys-shape-corner-small: 8px",
+        "body button:disabled",
+        "transition-duration: 0ms",
+        "body nav div:has(> button[aria-current=\"page\"])",
+        "[data-menu-material]",
+        "::selection",
+        "caret-color: var(--md-sys-color-primary)",
+        "text-underline-offset: 0.18em",
+    ] {
+        if !css.contains(needle) {
+            failures.push(format!(
+                "surface_style missing expected declaration `{needle}`"
+            ));
         }
     }
 
     if failures.is_empty() {
         Ok(RampReport {
             token_count,
-            surface_ladder_steps: SURFACE_LADDER.len(),
+            surface_ladder_steps: dark_roles.len(),
             bluish_ramp_steps: BLUISH_RAMP.len(),
             neutral_ramp_steps: NEUTRAL_RAMP.len(),
             surface_style_rules: blocks.len(),
@@ -509,10 +917,42 @@ mod tests {
 
     #[test]
     fn parses_hex_rgb_and_rgba() {
-        assert_eq!(parse_color("#282a36").unwrap(), Rgba { r: 40.0, g: 42.0, b: 54.0, a: 1.0 });
-        assert_eq!(parse_color("#F8F8F2").unwrap(), Rgba { r: 248.0, g: 248.0, b: 242.0, a: 1.0 });
-        assert_eq!(parse_color("rgb(40, 42, 54)").unwrap(), Rgba { r: 40.0, g: 42.0, b: 54.0, a: 1.0 });
-        assert_eq!(parse_color("rgba(189, 147, 249, 0.34)").unwrap(), Rgba { r: 189.0, g: 147.0, b: 249.0, a: 0.34 });
+        assert_eq!(
+            parse_color(DARK_SCHEME.surface).unwrap(),
+            Rgba {
+                r: 21.0,
+                g: 18.0,
+                b: 24.0,
+                a: 1.0
+            }
+        );
+        assert_eq!(
+            parse_color(LIGHT_SCHEME.surface).unwrap(),
+            Rgba {
+                r: 254.0,
+                g: 247.0,
+                b: 255.0,
+                a: 1.0
+            }
+        );
+        assert_eq!(
+            parse_color("rgb(21, 18, 24)").unwrap(),
+            Rgba {
+                r: 21.0,
+                g: 18.0,
+                b: 24.0,
+                a: 1.0
+            }
+        );
+        assert_eq!(
+            parse_color("rgba(215, 186, 255, 0.28)").unwrap(),
+            Rgba {
+                r: 215.0,
+                g: 186.0,
+                b: 255.0,
+                a: 0.28
+            }
+        );
         assert!(parse_color("#fff").is_err());
         assert!(parse_color("rgba(300, 0, 0, 1)").is_err());
         assert!(parse_color("rgba(0, 0, 0, 1.5)").is_err());
@@ -521,36 +961,49 @@ mod tests {
 
     #[test]
     fn wcag_reference_ratios_and_alpha_compositing() {
-        let bw = contrast_ratio("#ffffff", "#000000").unwrap();
-        assert!((bw - 21.0).abs() < 1e-9, "black/white must be 21:1, got {bw}");
-        let same = contrast_ratio("#282a36", "#282a36").unwrap();
-        assert!((same - 1.0).abs() < 1e-9, "same color must be 1:1, got {same}");
+        let bw = contrast_ratio(LIGHT_SCHEME.surface_container_lowest, "rgb(0, 0, 0)").unwrap();
+        assert!(
+            (bw - 21.0).abs() < 1e-9,
+            "white/black must be 21:1, got {bw}"
+        );
+        let same = contrast_ratio(DARK_SCHEME.surface, DARK_SCHEME.surface).unwrap();
+        assert!(
+            (same - 1.0).abs() < 1e-9,
+            "same color must be 1:1, got {same}"
+        );
 
-        // Alpha compositing: 50% white over black == rgb(127.5, 127.5, 127.5)
-        let half = composite_over(parse_color("rgba(255, 255, 255, 0.5)").unwrap(), parse_color("#000000").unwrap());
+        let half = composite_over(
+            parse_color("rgba(255, 255, 255, 0.5)").unwrap(),
+            parse_color("rgb(0, 0, 0)").unwrap(),
+        );
         assert!((half.r - 127.5).abs() < 1e-9);
         assert!((half.a - 1.0).abs() < 1e-9);
 
-        // Translucent foreground composited automatically over background
-        let ratio_translucent = contrast_ratio("rgba(248, 248, 242, 0.5)", "#282a36").unwrap();
-        let ratio_opaque = contrast_ratio("#f8f8f2", "#282a36").unwrap();
-        assert!(ratio_translucent > 1.0 && ratio_translucent < ratio_opaque);
+        let translucent = contrast_ratio(
+            &rgba_from_hex(DARK_SCHEME.on_surface, 0.5),
+            DARK_SCHEME.surface,
+        )
+        .unwrap();
+        let opaque = contrast_ratio(DARK_SCHEME.on_surface, DARK_SCHEME.surface).unwrap();
+        assert!(translucent > 1.0 && translucent < opaque);
     }
 
     #[test]
-    fn all_dracula_wcag_and_ramp_invariants_pass() {
-        let wcag = verify_wcag().expect("all 57 WCAG pairs must pass");
-        assert_eq!(wcag.text_pairs, 48);
-        assert_eq!(wcag.text_aa_passed, 48);
-        assert_eq!(wcag.ui_pairs, 9);
-        assert_eq!(wcag.ui_aa_passed, 9);
-        assert!(wcag.text_aaa_passed > 20, "expected substantial AAA coverage, got {}", wcag.text_aaa_passed);
+    fn all_dual_theme_wcag_and_ramp_invariants_pass() {
+        let wcag = verify_wcag().expect("all dark and light WCAG pairs must pass");
+        assert_eq!(wcag.text_pairs, wcag.text_aa_passed);
+        assert_eq!(wcag.ui_pairs, wcag.ui_aa_passed);
+        assert!(
+            wcag.text_pairs >= 150,
+            "expected dual-theme coverage (>=150 text pairs), got {}",
+            wcag.text_pairs
+        );
+        assert_eq!(wcag.ui_pairs, 18);
 
-        let ramps = verify_monotonic_ramps().expect("all ramp monotonicity checks must pass");
-        assert_eq!(ramps.token_count, 167);
-        assert_eq!(ramps.surface_ladder_steps, 8);
-        assert_eq!(ramps.bluish_ramp_steps, 16);
-        assert_eq!(ramps.neutral_ramp_steps, 7);
-        assert_eq!(ramps.surface_style_rules, 3);
+        let ramps = verify_monotonic_ramps().expect("all dual-theme ramp checks must pass");
+        assert!(ramps.token_count >= 180);
+        assert_eq!(ramps.surface_ladder_steps, 7);
+        assert_eq!(ramps.bluish_ramp_steps, 22);
+        assert_eq!(ramps.neutral_ramp_steps, 10);
     }
 }

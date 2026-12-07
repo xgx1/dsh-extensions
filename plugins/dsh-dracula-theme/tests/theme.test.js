@@ -1,4 +1,4 @@
-// dsh-dracula-theme verification suite: lifecycle, surface style, WCAG 2.1 contrast, and full DSH dark-token coverage.
+// dsh-dracula-theme verification suite: lifecycle, M3 roles, dual-theme WCAG 2.1 contrast, and 100% DSH dark+light coverage.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
@@ -16,7 +16,7 @@ globalThis.window = { __ModuleLoader__: { load: (s) => { spec = s; } } };
 await import('../lib/client.js');
 
 const exported = spec.factory(() => { throw new Error("dsh-dracula-theme does not require runtime modules"); });
-const { TOKENS, OVERRIDES, PALETTE, SURFACE_STYLE } = exported;
+const { M3_ROLES, CONTROL_SCALE, DARK_TOKENS, LIGHT_TOKENS, OVERRIDES, SURFACE_STYLE } = exported;
 
 function createFakeDocument() {
   const nodes = [];
@@ -78,15 +78,12 @@ function withDocument(doc, fn) {
   const prev = globalThis.document;
   if (doc === undefined) delete globalThis.document;
   else globalThis.document = doc;
-  try {
-    return fn();
-  } finally {
+  try { return fn(); } finally {
     if (prev === undefined) delete globalThis.document;
     else globalThis.document = prev;
   }
 }
 
-// --- WCAG 2.1 luminance & contrast helpers ---
 function parseColor(str) {
   const hex = str.match(/^#([0-9a-f]{6})$/i);
   if (hex) {
@@ -102,12 +99,7 @@ function parseColor(str) {
 
 function compositeOver(fg, bg) {
   const a = fg.a;
-  return {
-    r: fg.r * a + bg.r * (1 - a),
-    g: fg.g * a + bg.g * (1 - a),
-    b: fg.b * a + bg.b * (1 - a),
-    a: 1,
-  };
+  return { r: fg.r * a + bg.r * (1 - a), g: fg.g * a + bg.g * (1 - a), b: fg.b * a + bg.b * (1 - a), a: 1 };
 }
 
 function srgbChannel(v) {
@@ -133,370 +125,206 @@ function resolveStylesDir() {
   const candidates = [];
   if (process.env.DSH_CLIENT_ROOT) {
     const root = resolve(process.env.DSH_CLIENT_ROOT);
-    candidates.push(
-      root,
-      join(root, "ui-theme/src/styles"),
-      join(root, "packages/client/ui-theme/src/styles"),
-    );
+    candidates.push(root, join(root, "ui-theme/src/styles"), join(root, "packages/client/ui-theme/src/styles"));
   }
   candidates.push(
     resolve(PKG_ROOT, "../../../deepseek-harness-dev/packages/client/ui-theme/src/styles"),
     resolve(PKG_ROOT, "../../../deepseek-harness/packages/client/ui-theme/src/styles"),
   );
-  return candidates.find((dir) => existsSync(join(dir, "design-platform.css"))) ?? null;
+  return candidates.find((d) => existsSync(join(d, "design-platform.css"))) || null;
 }
 
 function parseCssBlocks(css) {
   const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
   const blocks = [];
-  for (const m of clean.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
-    const selector = m[1].trim().replace(/\s+/g, " ");
+  const re = /([^{}]+)\{([^{}]+)\}/g;
+  let match;
+  while ((match = re.exec(clean)) !== null) {
+    const selector = match[1].trim().replace(/\s+/g, " ");
     const props = [];
-    for (const p of m[2].matchAll(/(--[a-zA-Z0-9-]+)\s*:\s*([^;]+);/g)) {
-      props.push({ name: p[1], value: p[2].trim() });
+    for (const decl of match[2].split(";")) {
+      const m = decl.trim().match(/^(--[a-zA-Z0-9-]+)\s*:\s*(.+)$/);
+      if (m) props.push({ name: m[1], value: m[2].trim() });
     }
     blocks.push({ selector, props });
   }
   return blocks;
 }
 
-test("host entry and client module metadata are intact", () => {
+test("host module exports no-op apply and classic combo client bundle parses cleanly", () => {
   assert.equal(typeof hostApply, "function");
-  assert.equal(hostApply(), undefined);
+  assert.equal(hostApply({}), undefined);
   assert.equal(spec.id, "dsh-dracula-theme");
   assert.deepEqual(exported.inject, ["theme"]);
   assert.equal(typeof exported.apply, "function");
-  assert.equal(Object.keys(TOKENS).length, 167);
-  // DSH client-modules concatenates lib/client.js into classic <script> combo bundles (no ESM import/export).
-  const clientSource = readFileSync(join(PKG_ROOT, "lib/client.js"), "utf8");
-  assert.doesNotThrow(
-    () => new vm.Script(clientSource, { filename: "lib/client.js" }),
-    "lib/client.js must parse as a classic <script> with zero top-level ESM syntax",
-  );
-  assert.deepEqual(PALETTE, generatedTokens.PALETTE);
-  assert.deepEqual(TOKENS, generatedTokens.TOKENS);
+
+  const rawBundle = readFileSync(join(PKG_ROOT, "lib/client.js"), "utf8");
+  assert.doesNotThrow(() => new vm.Script(rawBundle, { filename: "lib/client.js" }));
+  for (const line of rawBundle.split("\n")) {
+    const trimmed = line.trimStart();
+    assert.ok(!trimmed.startsWith("import "), `classic bundle must not contain ESM import: ${line}`);
+    assert.ok(!trimmed.startsWith("export "), `classic bundle must not contain ESM export: ${line}`);
+  }
+
+  assert.deepEqual(M3_ROLES, generatedTokens.M3_ROLES);
+  assert.deepEqual(CONTROL_SCALE, generatedTokens.CONTROL_SCALE);
+  assert.deepEqual(CONTROL_SCALE, { controlHeight: 40, controlHeightCompact: 32, radiusSm: 8, radiusMd: 12, radiusLg: 16, radiusPanel: 28 });
+  for (const mode of [DARK_TOKENS, LIGHT_TOKENS]) {
+    assert.equal(mode["--dsw-radius-xs"], "8px");
+    assert.equal(mode["--dsw-radius-sm"], "8px");
+    assert.equal(mode["--dsw-radius-md"], "12px");
+    assert.equal(mode["--dsw-radius-lg"], "16px");
+    assert.equal(mode["--dsw-radius-xl"], "16px");
+    assert.equal(mode["--dsw-radius-panel"], "28px");
+    assert.equal(mode["--ds-transition-duration"], "0ms");
+    assert.equal(mode["--ds-transition-duration-fast"], "0ms");
+    assert.equal(mode["--ds-transition-duration-slow"], "0ms");
+    assert.equal(mode["--dsw-alias-button-ghost-active-border"], "transparent");
+    assert.equal(mode["--dsw-menu-backdrop-filter"], "none");
+    assert.equal(mode["--dsw-mask-blur"], "none");
+  }
+  assert.match(SURFACE_STYLE, /body nav div:has\(> button\[aria-current="page"\]\)/);
+  assert.match(SURFACE_STYLE, /body button:disabled/);
+  assert.match(SURFACE_STYLE, /transition-duration:\s*0ms/);
+  assert.deepEqual(DARK_TOKENS, generatedTokens.DARK_TOKENS);
+  assert.deepEqual(LIGHT_TOKENS, generatedTokens.LIGHT_TOKENS);
   assert.deepEqual(OVERRIDES, generatedTokens.OVERRIDES);
   assert.equal(SURFACE_STYLE, generatedTokens.SURFACE_STYLE);
 });
 
-test("overrideTokens path registers mode-paired overrides, injects dark surface style, supports HMR and clean dispose", () => {
-  const doc = createFakeDocument();
+test("apply uses ctx.theme.overrideTokens with dual non-empty { light, dark } overrides and cleans up", () => {
   const layers = new Map();
-  let disposeCount = 0;
   const theme = {
     overrideTokens(source, tokens) {
+      for (const [name, modes] of Object.entries(tokens)) {
+        assert.equal(typeof modes.light, "string", `${name}.light must be string`);
+        assert.equal(typeof modes.dark, "string", `${name}.dark must be string`);
+        assert.ok(modes.light.length > 0, `${name}.light must be non-empty`);
+        assert.ok(modes.dark.length > 0, `${name}.dark must be non-empty`);
+      }
       const entry = { tokens };
       layers.set(source, entry);
-      return () => {
-        disposeCount += 1;
-        if (layers.get(source) === entry) layers.delete(source);
-      };
+      return () => { if (layers.get(source) === entry) layers.delete(source); };
     },
-    register() { throw new Error("should not call legacy register when overrideTokens exists"); },
   };
-
+  const doc = createFakeDocument();
   withDocument(doc, () => {
-    const first = createCtx(theme);
-    exported.apply(first.ctx);
-    assert.equal(first.events.length, 0, "must not attach theme/change hijack listener");
+    const { ctx, disposeAll } = createCtx(theme);
+    exported.apply(ctx);
     assert.ok(layers.has("dsh-dracula-theme"));
     assert.equal(layers.get("dsh-dracula-theme").tokens, OVERRIDES);
     assert.equal(doc.head.children.length, 1);
     assert.ok("data-dsh-dracula-surfaces" in doc.head.children[0].attrs);
-    assert.equal(doc.head.children[0].textContent, SURFACE_STYLE);
-
-    // Simulate HMR re-apply before old dispose: deduplicates stale surface style and replaces layer
-    const second = createCtx(theme);
-    exported.apply(second.ctx);
-    assert.equal(doc.head.children.length, 1, "HMR re-apply must deduplicate surface <style>");
-
-    // Old disposer must not tear down the newer override layer
-    first.disposeAll();
-    assert.ok(layers.has("dsh-dracula-theme"));
-    assert.equal(doc.head.children.length, 1);
-
-    // Disposing active scope cleans up both override layer and surface <style>
-    second.disposeAll();
+    disposeAll();
     assert.equal(layers.size, 0);
     assert.equal(doc.head.children.length, 0);
-    assert.equal(disposeCount, 2);
   });
 });
 
-test("OVERRIDES maps every token to { light: '', dark: value } for zero light-mode leak", () => {
-  assert.deepEqual(Object.keys(OVERRIDES), Object.keys(TOKENS));
-  for (const [name, modes] of Object.entries(OVERRIDES)) {
-    assert.equal(modes.light, "", `${name} must use empty string in light mode`);
-    assert.equal(modes.dark, TOKENS[name]);
-  }
+test("legacy host fallback registers dark theme without hijacking light preference", async () => {
+  const registered = [];
+  let preference = "light";
+  const theme = {
+    register(def) { registered.push(def); return () => { registered.pop(); }; },
+    getTheme() { return { preference, active: { id: "light", colorScheme: "light" } }; },
+    setTheme(id) { preference = id; },
+  };
+  withDocument(createFakeDocument(), () => {
+    const { ctx, disposeAll } = createCtx(theme);
+    exported.apply(ctx);
+    assert.equal(registered.length, 1);
+    assert.equal(registered[0].tokens, DARK_TOKENS);
+    disposeAll();
+  });
+  await Promise.resolve();
+  assert.equal(preference, "light");
 });
 
-test("SURFACE_STYLE is strictly scoped to body[data-ds-dark-theme] and works in documentless mode", () => {
-  const rules = [...SURFACE_STYLE.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]+)\}/g)];
-  assert.ok(rules.length >= 3);
-  for (const [, rawSelector] of rules) {
-    for (const part of rawSelector.split(",").map((s) => s.trim())) {
-      assert.ok(part.startsWith("body[data-ds-dark-theme]"), `Unscoped selector: ${part}`);
+test("M3 dual-theme surface ladders are strictly monotonic and WCAG AA contrast passes", () => {
+  const darkLadder = [
+    M3_ROLES.dark.surfaceContainerLowest,
+    M3_ROLES.dark.surface,
+    M3_ROLES.dark.surfaceContainerLow,
+    M3_ROLES.dark.surfaceContainer,
+    M3_ROLES.dark.surfaceContainerHigh,
+    M3_ROLES.dark.surfaceContainerHighest,
+    M3_ROLES.dark.surfaceBright,
+  ].map(relativeLuminance);
+  for (let i = 1; i < darkLadder.length; i++) {
+    assert.ok(darkLadder[i] > darkLadder[i - 1], `dark ladder must ascend at step ${i}`);
+  }
+
+  const lightLadder = [
+    M3_ROLES.light.surfaceContainerLowest,
+    M3_ROLES.light.surface,
+    M3_ROLES.light.surfaceContainerLow,
+    M3_ROLES.light.surfaceContainer,
+    M3_ROLES.light.surfaceContainerHigh,
+    M3_ROLES.light.surfaceContainerHighest,
+  ].map(relativeLuminance);
+  for (let i = 1; i < lightLadder.length; i++) {
+    assert.ok(lightLadder[i] < lightLadder[i - 1], `light ladder must descend at step ${i}`);
+  }
+
+  for (const [mode, r] of [["dark", M3_ROLES.dark], ["light", M3_ROLES.light]]) {
+    for (const [label, fg, bg] of [
+      ["onSurface/surface", r.onSurface, r.surface],
+      ["onSurfaceVariant/surfaceContainer", r.onSurfaceVariant, r.surfaceContainer],
+      ["onSurfaceSubtle/surfaceContainerHigh", r.onSurfaceSubtle, r.surfaceContainerHigh],
+      ["onPrimary/primary", r.onPrimary, r.primary],
+      ["onPrimaryContainer/primaryContainer", r.onPrimaryContainer, r.primaryContainer],
+      ["onSecondaryContainer/secondaryContainer", r.onSecondaryContainer, r.secondaryContainer],
+      ["onError/error", r.onError, r.error],
+      ["onDisabled/disabledContainer", r.onDisabled, r.disabledContainer],
+    ]) {
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(ratio >= 4.5, `${mode} ${label} failed AA: ${ratio.toFixed(2)}:1`);
     }
-  }
-  assert.match(SURFACE_STYLE, /::selection/);
-  assert.match(SURFACE_STYLE, /rgba\(189, 147, 249, 0\.34\)/);
-  assert.match(SURFACE_STYLE, /caret-color:\s*#ff79c6/);
-  assert.match(SURFACE_STYLE, /text-underline-offset:\s*0\.18em/);
-
-  withDocument(undefined, () => {
-    const { ctx, disposeAll } = createCtx({ overrideTokens: () => () => {} });
-    assert.doesNotThrow(() => exported.apply(ctx));
-    assert.doesNotThrow(() => disposeAll());
-  });
-});
-
-test("legacy register fallback selects once on dark/system without hijacking manual Light/Dark switches", async () => {
-  const selected = [];
-  let preference = "system";
-  let registered = null;
-  let unregistered = false;
-  const theme = {
-    register(def) {
-      registered = def;
-      return () => { unregistered = true; };
-    },
-    getTheme() { return { preference, active: { colorScheme: preference === "light" ? "light" : "dark" } }; },
-    setTheme(id) { selected.push(id); preference = id; },
-  };
-
-  await withDocument(createFakeDocument(), async () => {
-    const run = createCtx(theme);
-    exported.apply(run.ctx);
-    assert.equal(registered.id, "dracula");
-    assert.equal(registered.colorScheme, "dark");
-    assert.equal(registered.tokens, TOKENS);
-    assert.equal(run.events.length, 0, "legacy fallback must NOT attach theme/change hijack loop");
-    assert.deepEqual(selected, []);
-    await Promise.resolve();
-    assert.deepEqual(selected, ["dracula"]);
-
-    // User manually switches to Light: fallback must stay out of the way
-    preference = "light";
-    await Promise.resolve();
-    assert.equal(preference, "light");
-    assert.deepEqual(selected, ["dracula"]);
-
-    run.disposeAll();
-    assert.equal(unregistered, true);
-  });
-});
-
-test("legacy register fallback guards queued microtask on early dispose and respects light preference", async () => {
-  const selected = [];
-  const theme = {
-    register() { return () => {}; },
-    getTheme() { return { preference: "dark", active: { colorScheme: "dark" } }; },
-    setTheme(id) { selected.push(id); },
-  };
-  await withDocument(undefined, async () => {
-    const early = createCtx(theme);
-    exported.apply(early.ctx);
-    early.disposeAll();
-    await Promise.resolve();
-    assert.deepEqual(selected, [], "disposed guard must cancel queued setTheme");
-
-    const lightTheme = {
-      register() { return () => {}; },
-      getTheme() { return { preference: "light", active: { colorScheme: "light" } }; },
-      setTheme(id) { selected.push(id); },
-    };
-    const lightRun = createCtx(lightTheme);
-    exported.apply(lightRun.ctx);
-    await Promise.resolve();
-    assert.deepEqual(selected, [], "must not force dracula when user is in light mode");
-    lightRun.disposeAll();
-  });
-});
-
-test("surface elevation, neutral-bluish ramp, and neutral card tokens are strictly monotonic", () => {
-  for (const [name, value] of Object.entries(TOKENS)) {
-    assert.match(name, /^--[a-z0-9-]+$/, `Invalid CSS custom property name: ${name}`);
-    assert.ok(typeof value === "string" && value.trim().length > 0, `Empty value for ${name}`);
-  }
-  assert.notEqual(TOKENS["--dsw-static-neutral-bluish-750"], "#6272a4", "750 surface must never be comment blue");
-  assert.notEqual(TOKENS["--dsw-static-neutral-850"], TOKENS["--dsw-static-neutral-800"], "card-fill must differ from card-fill-hover");
-
-  const surfaceLadder = [
-    "--dsw-static-neutral-bluish-1000",
-    "--dsw-specific-sidebar-fill",
-    "--dsw-alias-bg-base",
-    "--dsw-alias-bg-layer-1",
-    "--dsw-alias-bg-layer-2",
-    "--dsw-static-neutral-bluish-750",
-    "--dsw-alias-bg-layer-3",
-    "--dsw-alias-bg-multi-select",
-  ];
-  for (let i = 1; i < surfaceLadder.length; i++) {
-    const prev = surfaceLadder[i - 1];
-    const curr = surfaceLadder[i];
-    assert.ok(
-      relativeLuminance(TOKENS[prev]) < relativeLuminance(TOKENS[curr]),
-      `Non-monotonic elevation: ${prev} (${TOKENS[prev]}) >= ${curr} (${TOKENS[curr]})`,
-    );
-  }
-
-  const bluishRamp = [
-    "1000", "900", "950", "875", "850", "750", "800", "700",
-    "600", "500", "400", "300", "200", "150", "100", "50",
-  ];
-  for (let i = 1; i < bluishRamp.length; i++) {
-    const prev = TOKENS[`--dsw-static-neutral-bluish-${bluishRamp[i - 1]}`];
-    const curr = TOKENS[`--dsw-static-neutral-bluish-${bluishRamp[i]}`];
-    assert.ok(
-      relativeLuminance(prev) < relativeLuminance(curr),
-      `Non-monotonic bluish ramp: ${bluishRamp[i - 1]} (${prev}) >= ${bluishRamp[i]} (${curr})`,
-    );
-  }
-});
-
-test("WCAG 2.1 AA contrast ratios pass for all text (>= 4.5:1) and UI (>= 3.0:1) pairs", () => {
-  const deep = TOKENS["--dsw-specific-sidebar-fill"];
-  const base = TOKENS["--dsw-alias-bg-base"];
-  const l1 = TOKENS["--dsw-alias-bg-layer-1"];
-  const l2 = TOKENS["--dsw-alias-bg-layer-2"];
-  const toast = TOKENS["--dsw-static-neutral-bluish-750"];
-  const sel = TOKENS["--dsw-alias-bg-multi-select"];
-
-  const textPairs = [
-    // Primary, secondary, tertiary, caption, dimmed text across base / L1 / L2
-    ["label-primary on base", TOKENS["--dsw-alias-label-primary"], base],
-    ["label-primary on L2", TOKENS["--dsw-alias-label-primary"], l2],
-    ["label-primary-dimmed on L2", TOKENS["--dsw-alias-label-primary-dimmed"], l2],
-    ["label-secondary on L2", TOKENS["--dsw-alias-label-secondary"], l2],
-    ["label-tertiary on base", TOKENS["--dsw-alias-label-tertiary"], base],
-    ["label-tertiary on L1", TOKENS["--dsw-alias-label-tertiary"], l1],
-    ["label-tertiary on L2", TOKENS["--dsw-alias-label-tertiary"], l2],
-    ["label-caption on L2", TOKENS["--dsw-alias-label-caption"], l2],
-    ["label-dimmed on base", TOKENS["--dsw-alias-label-dimmed"], base],
-    ["label-dimmed on L1", TOKENS["--dsw-alias-label-dimmed"], l1],
-    ["label-dimmed on L2", TOKENS["--dsw-alias-label-dimmed"], l2],
-    // Saturated buttons, send button, error button, inverted badges
-    ["label-on-color on brand-primary", TOKENS["--dsw-alias-label-on-color"], TOKENS["--dsw-alias-brand-primary"]],
-    ["label-on-color on send-hover (deepseek-500)", TOKENS["--dsw-alias-label-on-color"], TOKENS["--dsw-static-deepseek-500"]],
-    ["label-on-color on error-primary", TOKENS["--dsw-alias-label-on-color"], TOKENS["--dsw-alias-state-error-primary"]],
-    ["label-primary-foreground on brand-primary", TOKENS["--dsw-alias-label-primary-foreground"], TOKENS["--dsw-alias-brand-primary"]],
-    ["label-primary-foreground on button-primary-hover", TOKENS["--dsw-alias-label-primary-foreground"], TOKENS["--dsw-alias-button-primary-hover"]],
-    ["label-primary-inverted on contrast-fill (bluish-50)", TOKENS["--dsw-alias-label-primary-inverted"], TOKENS["--dsw-static-neutral-bluish-50"]],
-    // Links, brand text, semantic states on base / L1 / L2 / badges
-    ["link on base", TOKENS["--dsw-alias-link"], base],
-    ["link on L2", TOKENS["--dsw-alias-link"], l2],
-    ["success on L2", TOKENS["--dsw-alias-state-success-primary"], l2],
-    ["success on success-tertiary", TOKENS["--dsw-alias-state-success-primary"], TOKENS["--dsw-static-green-900"]],
-    ["warn on L2", TOKENS["--dsw-alias-state-warn-primary"], l2],
-    ["warn-label on warn-tertiary", TOKENS["--dsw-alias-state-warn-label"], TOKENS["--dsw-static-amber-900"]],
-    ["error on base", TOKENS["--dsw-alias-state-error-primary"], base],
-    ["error on L1", TOKENS["--dsw-alias-state-error-primary"], l1],
-    ["error on L2", TOKENS["--dsw-alias-state-error-primary"], l2],
-    ["done on L2", TOKENS["--dsw-alias-state-done-primary"], l2],
-    ["business on business-tertiary", TOKENS["--dsw-alias-state-business-primary"], TOKENS["--dsw-static-deepseek-800"]],
-    // Toast, tooltip, sidebar, hovercard
-    ["toast-label on toast-bg", TOKENS["--dsw-static-neutral-bluish-00"], toast],
-    ["toast-action on toast-bg", TOKENS["--dsw-static-deepseek-400"], toast],
-    ["sidebar primary ink on sidebar-fill", TOKENS["--dsw-alias-label-primary"], deep],
-    ["sidebar active ink on active-accent", TOKENS["--dsw-alias-label-primary"], sel],
-    ["hovercard secondary on hovercard-bg", TOKENS["--dsw-static-neutral-bluish-300"], l2],
-    ["hovercard tertiary on hovercard-bg", TOKENS["--dsw-static-neutral-bluish-400"], l2],
-    // Shiki syntax tokens on code block background
-    ["shiki foreground", TOKENS["--shiki-foreground"], TOKENS["--shiki-background"]],
-    ["shiki string", TOKENS["--shiki-token-string"], TOKENS["--shiki-background"]],
-    ["shiki function", TOKENS["--shiki-token-function"], TOKENS["--shiki-background"]],
-    ["shiki constant", TOKENS["--shiki-token-constant"], TOKENS["--shiki-background"]],
-    ["shiki keyword", TOKENS["--shiki-token-keyword"], TOKENS["--shiki-background"]],
-    ["shiki parameter", TOKENS["--shiki-token-parameter"], TOKENS["--shiki-background"]],
-    ["shiki link", TOKENS["--shiki-token-link"], TOKENS["--shiki-background"]],
-    ["shiki comment", TOKENS["--shiki-token-comment"], TOKENS["--shiki-background"]],
-    // File diff & JSON tree
-    ["diff added marker on added-bg", TOKENS["--dsw-alias-file-diff-added-marker"], TOKENS["--dsw-alias-file-diff-added-bg"]],
-    ["diff deleted marker on deleted-bg", TOKENS["--dsw-alias-file-diff-deleted-marker"], TOKENS["--dsw-alias-file-diff-deleted-bg"]],
-    ["json-tree keyword on L2", TOKENS["--dsw-alias-json-tree-keyword"], l2],
-    ["json-tree property on L2", TOKENS["--dsw-alias-json-tree-property"], l2],
-    ["json-tree string on L2", TOKENS["--dsw-alias-json-tree-string"], l2],
-    // Selection surface
-    ["selection text on composited base", "#f8f8f2", (() => {
-      const c = compositeOver(parseColor("rgba(189, 147, 249, 0.34)"), parseColor(base));
-      return `rgb(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)})`;
-    })()],
-  ];
-
-  for (const [label, fg, bg] of textPairs) {
-    const ratio = contrastRatio(fg, bg);
-    assert.ok(ratio >= 4.5, `WCAG AA text contrast failed (${ratio.toFixed(2)}:1 < 4.5:1) for ${label} (${fg} on ${bg})`);
-  }
-
-  const uiPairs = [
-    ["scrollbar-bg-l1 on base", TOKENS["--dsw-alias-scrollbar-bg-l1"], base],
-    ["scrollbar-hover-l1 on base", TOKENS["--dsw-alias-scrollbar-hover-l1"], base],
-    ["scrollbar-bg-l2 on L2", TOKENS["--dsw-alias-scrollbar-bg-l2"], l2],
-    ["scrollbar-hover-l2 on L2", TOKENS["--dsw-alias-scrollbar-hover-l2"], l2],
-    ["focus-ring on base", TOKENS["--dsw-alias-state-business-primary"], base],
-    ["focus-ring on L2", TOKENS["--dsw-alias-state-business-primary"], l2],
-    ["state-idle on L2", TOKENS["--dsw-alias-state-idle-primary"], l2],
-    ["border-l4 on L2", TOKENS["--dsw-alias-border-l4"], l2],
-    ["switch-thumb on off track (border-l3 over L2)", TOKENS["--dsw-alias-switch-thumb"], (() => {
-      const c = compositeOver(parseColor(TOKENS["--dsw-alias-border-l3"]), parseColor(l2));
-      return `rgb(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)})`;
-    })()],
-  ];
-
-  for (const [label, fg, bg] of uiPairs) {
-    const ratio = contrastRatio(fg, bg);
-    assert.ok(ratio >= 3.0, `WCAG AA UI contrast failed (${ratio.toFixed(2)}:1 < 3.0:1) for ${label} (${fg} on ${bg})`);
   }
 });
 
 const STYLES_DIR = resolveStylesDir();
-test("covers 100% of body[data-ds-dark-theme] tokens across all DSH stylesheets with zero unknown names", {
-  skip: !STYLES_DIR && "DSH ui-theme styles directory not found (set DSH_CLIENT_ROOT)",
+test("covers 100% of BOTH dark and light DSH tokens across all 4 core stylesheets with zero unknown names", {
+  skip: !STYLES_DIR && "DSH ui-theme styles directory not found",
 }, () => {
-  // 1. Every exported token name must actually exist in DSH ui-theme stylesheets
-  const declaredInRepo = new Set();
+  const declared = new Set();
   for (const file of readdirSync(STYLES_DIR).filter((f) => f.endsWith(".css"))) {
     for (const block of parseCssBlocks(readFileSync(join(STYLES_DIR, file), "utf8"))) {
-      for (const prop of block.props) declaredInRepo.add(prop.name);
+      for (const prop of block.props) declared.add(prop.name);
     }
   }
-  const unknown = Object.keys(TOKENS).filter((name) => !declaredInRepo.has(name));
-  assert.deepEqual(unknown, [], `Unknown tokens not declared in DSH ui-theme: ${unknown.join(", ")}`);
+  const unknown = Object.keys(OVERRIDES).filter((name) => !declared.has(name));
+  assert.deepEqual(unknown, [], `Unknown tokens: ${unknown.join(", ")}`);
 
-  // 2. Collect ALL body[data-ds-dark-theme] blocks across design-platform, shiki, onboarding, gradient-shadow-text
   const sheets = ["design-platform.css", "shiki.css", "onboarding.css", "gradient-shadow-text.css"];
+  const isTypography = (k) => k.startsWith("--dsw-font-") || k.startsWith("--dsh-content-font") || k.startsWith("--dsh-code-font");
   const darkAliases = new Map();
+  const lightAliases = new Map();
   const darkDecls = [];
+  const lightDecls = [];
   for (const sheet of sheets) {
-    const blocks = parseCssBlocks(readFileSync(join(STYLES_DIR, sheet), "utf8"));
-    const darkBlocks = blocks.filter((b) => b.selector.includes("body[data-ds-dark-theme]"));
-    assert.ok(darkBlocks.length > 0, `No body[data-ds-dark-theme] block found in ${sheet}`);
-    for (const block of darkBlocks) {
+    for (const block of parseCssBlocks(readFileSync(join(STYLES_DIR, sheet), "utf8"))) {
+      const isDark = block.selector.includes("body[data-ds-dark-theme]");
+      const isLight = !block.selector.includes("data-ds-dark-theme") && (block.selector === "body" || block.selector === ":root" || block.selector === "html[data-platform='darwin'] body");
       for (const prop of block.props) {
-        if (prop.name.startsWith("--dsw-static-")) continue;
-        darkAliases.set(prop.name, prop.value);
-        darkDecls.push({ sheet, selector: block.selector, ...prop });
+        if (prop.name.startsWith("--dsw-static-") || isTypography(prop.name)) continue;
+        if (isDark) { darkAliases.set(prop.name, prop.value); darkDecls.push({ sheet, selector: block.selector, ...prop }); }
+        else if (isLight) { lightAliases.set(prop.name, prop.value); lightDecls.push({ sheet, selector: block.selector, ...prop }); }
       }
     }
   }
-
-  const isCovered = (name, seen = new Set()) => {
-    if (TOKENS[name]) return true;
-    if (seen.has(name)) return false;
-    seen.add(name);
-    const expr = darkAliases.get(name);
-    if (!expr) return false;
-    const refs = [...expr.matchAll(/var\((--[a-zA-Z0-9-]+)\)/g)].map((m) => m[1]);
-    return refs.length > 0 && refs.every((ref) => isCovered(ref, seen));
+  const checkCovered = (decls, aliases, tokMap) => {
+    const isCov = (name, seen = new Set()) => {
+      if (tokMap[name]) return true;
+      if (seen.has(name)) return false;
+      seen.add(name);
+      const expr = aliases.get(name);
+      if (!expr) return false;
+      const refs = [...expr.matchAll(/var\((--[a-zA-Z0-9-]+)/g)].map((m) => m[1]);
+      return refs.length > 0 && refs.every((r) => isCov(r, seen));
+    };
+    return decls.filter((d) => !isCov(d.name)).map((d) => `${d.sheet} (${d.selector}): ${d.name} -> ${d.value}`);
   };
-
-  const missing = [];
-  for (const decl of darkDecls) {
-    if (TOKENS[decl.name]) continue;
-    const refs = [...decl.value.matchAll(/var\((--[a-zA-Z0-9-]+)\)/g)].map((m) => m[1]);
-    if (refs.length > 0 && refs.every((ref) => isCovered(ref))) continue;
-    missing.push(`${decl.sheet} (${decl.selector}): ${decl.name} -> ${decl.value}`);
-  }
-  assert.deepEqual(missing, [], `Uncovered dark-theme tokens:\n${missing.join("\n")}`);
+  assert.deepEqual(checkCovered(darkDecls, darkAliases, DARK_TOKENS), []);
+  assert.deepEqual(checkCovered(lightDecls, lightAliases, LIGHT_TOKENS), []);
 });

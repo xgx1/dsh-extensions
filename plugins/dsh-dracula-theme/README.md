@@ -1,39 +1,28 @@
 # dsh-dracula-theme
 
-DSH Web GUI 的官方 **Dracula** 暗色设计系统覆盖层——纯 profile-bundle 扩展，**零官方源码修改**、零 JS 运行时依赖。全部设计系统真源（色板、167 个暗色 token、WCAG 2.1 对比度引擎、单调阶梯校验、DSH 样式表 100% 覆盖审计与确定性 JS 生成器）均由 `rust/`（`dsh-dracula-theme-core`）实现；手写 JS（`src/client.js`）仅保留极薄的 DSH `ctx.theme` 交互边界。
+DSH Web GUI 的 **Material Design 3（Fidelity 变体，种子色 `#bd93f9`）深浅双主题**设计系统覆盖层——纯 profile-bundle 扩展，**零官方源码修改**、零 JS 运行时依赖。全部设计系统真源（M3 角色表、255 个深浅双主题 DSH/Shiki/圆角/动效令牌、WCAG 2.1 双主题对比度引擎、表面阶梯单调校验、DSH 样式表深浅 100% 覆盖审计与确定性 JS 生成器）均由 `rust/`（`dsh-dracula-theme-core`）实现；手写 JS（`src/client.js`）仅保留极薄的 DSH `ctx.theme` 交互边界。
 
 ## 架构
 
 - **`rust/`（`dsh-dracula-theme-core`）**：
-  - `rust/src/palette.rs`：官方 Dracula `PALETTE`（32 色）、全部 167 个经校核的 `TOKENS` 与暗色作用域 `SURFACE_STYLE` 的唯一真源。
-  - `rust/src/wcag.rs`：精确 WCAG 2.1 sRGB 相对亮度对比度计算器（支持 `#rrggbb` 与 `rgb/rgba` Alpha 合成）、57 对 AA/AAA 对比度校验（`verify_wcag`）以及表面层级/中性灰阶单调性校验（`verify_monotonic_ramps`）。
-  - `rust/src/coverage.rs`：DSH CSS `body[data-ds-dark-theme]` 解析与 100% 暗色 token 覆盖审计（`design-platform.css`、`shiki.css`、`onboarding.css`、`gradient-shadow-text.css`）。
+  - `rust/src/palette.rs`：`DARK_SCHEME` 与 `LIGHT_SCHEME`（与 `pstool-gpui` / `captcha-solver` 同源的 M3 Fidelity `#bd93f9` 角色表）、255 个深浅双主题 DSH 令牌映射、M3 控件刻度常量（高度 `40/32px`、圆角 `8/12/16px` + 弹窗 `28px`）与 `SURFACE_STYLE`（发布 `--md-sys-*` 角色令牌 + 禁用态 AA 对比度 + 零动效 + 导航选中容器化规则）的唯一真源。
+  - `rust/src/wcag.rs`：精确 WCAG 2.1 sRGB 相对亮度对比度引擎（支持 `#rrggbb` 与 `rgb/rgba` Alpha 合成），校验深浅双主题共 152 对文本（含 `on_disabled / disabled_container`）≥ 4.5:1 AA、18 对 UI ≥ 3.0:1 AA，以及 M3 表面阶梯与静态灰阶单调性。
+  - `rust/src/coverage.rs`：解析并审计 `design-platform.css`、`shiki.css`、`onboarding.css`、`gradient-shadow-text.css` 中 **Dark 与 Light 两套主题 100% 视觉令牌覆盖率**，并保证 0 未知令牌名。
   - `rust/src/emit.rs` + `rust/src/main.rs`：先过 WCAG 与单调性门禁再原子生成 `lib/tokens.generated.js`（ES Module）与 `lib/client.js`（自包含经典 `<script>` combo 包，兼容 DSH `buildComboScript` 拼接加载，不含顶层 ESM `import`/`export`）。
-- **`src/client.js`**：约 58 行的纯薄 DSH 浏览器交互边界——仅负责 `ctx.theme.overrideTokens("dsh-dracula-theme", OVERRIDES)`（含无劫持旧宿主 `register` 回退与 `disposed` 守卫）和 `<style data-dsh-dracula-surfaces>` 的 `ctx.effect` 生命周期。
+- **`src/client.js`**：约 59 行的纯薄 DSH 浏览器交互边界——仅负责 `ctx.theme.overrideTokens("dsh-dracula-theme", OVERRIDES)`（含无劫持旧宿主 `register` 回退与 `disposed` 守卫）和 `<style data-dsh-dracula-surfaces>` 的 `ctx.effect` 生命周期。
 
-## 特性
+## 三层设计契约
 
-- **官方 `ctx.theme.overrideTokens` 接入**：以 `{ light: "", dark: value }` 形式叠加在暗色模式上——**Dark** 与 **System（暗色）** 呈现完整 Dracula，**Settings → Appearance** 原生可用，切回 **Light** 零泄漏恢复内置浅色；卸载或 HMR 时经 `ctx.effect` 干净释放。
-- **旧宿主安全回退**：当宿主尚无 `overrideTokens` 时自动回退到 `theme.register("dracula")`，带 `disposed` 守卫且不挂载 `theme/change` 劫持循环，绝不抢回用户的 Light/Dark 切换。
-- **100% 暗色 token 覆盖**：覆盖 `design-platform.css`、`shiki.css`、`onboarding.css`、`gradient-shadow-text.css` 中全部 `body[data-ds-dark-theme]` 视觉变量，以及严格限定在 `body[data-ds-dark-theme]` 下的 `<style data-dsh-dracula-surfaces>`（`::selection`、`caret-color`、`a { text-underline-offset }`）。
-- **WCAG 2.1 AA 校核**：所有 48 对正文/按钮/徽章/Toast/Tooltip/侧栏/代码高亮/Diff/选区对比度 ≥ 4.5:1，9 对滚动条/焦点环/开关滑块/L4 边框对比度 ≥ 3.0:1；未通过校核时 `emit` 拒绝写出产物。
-
-## 安装
-
-```sh
-dsh plugin --profile web add link:<path-to-dsh-dracula-theme>
-```
-
-装完刷新页面即可生效；修改 `rust/src/palette.rs` 或 `src/client.js` 后运行 `nub run build` 重新生成 `lib/tokens.generated.js` 与 `lib/client.js`，客户端 HMR 即时热替换。
+1. **令牌层**：全部角色采用 M3 标准命名（`surface` / `surface-container-*` / `on-surface*` / `primary*` / `secondary-container` / `error*` / `disabled-container` / `on-disabled`），深浅双主题全量覆盖，并向所有 DSH 插件暴露 `--md-sys-color-*`、`--md-sys-shape-corner-*`、`--md-sys-control-height*`。
+2. **控件层**：圆角收口至 3 档控制刻度（`8 / 12 / 16px`）+ 弹窗 `28px`；禁用控件用 `on-disabled / disabled-container` 替代 `opacity: 0.4` 达成 WCAG AA；过渡与装饰性动画归零，仅保留 `hover`/`active` 瞬态色变。
+3. **外壳层**：侧栏与主画布按 M3 表面容器层级分离，激活导航项（`button[aria-current="page"]`）使用 `secondary-container` 容器填充而非描边，菜单采用不透明高阶容器面并关闭玻璃模糊。
 
 ## 构建与自检
 
 ```sh
-nub run build         # Rust 校核 WCAG + 单调性，原子生成 lib/tokens.generated.js 与 lib/client.js
+nub run build         # Rust 校核深浅 WCAG + 单调性，原子生成 lib/tokens.generated.js 与 lib/client.js
 nub run rust:test     # cargo test --manifest-path rust/Cargo.toml
 nub run rust:clippy   # cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 nub run test          # Rust 全量测试 + node --test tests/
 cargo run --manifest-path rust/Cargo.toml --release -- check ../../../deepseek-harness-dev/packages/client
 ```
-
-可通过环境变量 `DSH_CLIENT_ROOT` 指定 DSH `packages/client` 或 `ui-theme/src/styles` 路径；未指定时 JS 测试默认相对仓库定位 `../../../deepseek-harness-dev/packages/client/ui-theme/src/styles`。

@@ -1,7 +1,7 @@
 {
   "name": "dsh-dracula-theme",
   "version": "0.2.0",
-  "description": "Official WCAG-verified Dracula dark-mode design system for the DSH web GUI via ctx.theme.overrideTokens (with legacy register fallback) — Rust core (palette, WCAG 2.1, DSH CSS coverage, deterministic JS emitter) + thin browser runtime boundary, zero dsh source changes",
+  "description": "Material Design 3 (Fidelity, seed #bd93f9) dual-theme (Dark + Light) design system for the DSH web GUI via ctx.theme.overrideTokens — Rust core (M3 roles, WCAG 2.1 AA, dual DSH CSS coverage, deterministic JS emitter) + thin browser runtime boundary, zero dsh source changes",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

@@ -1,4 +1,4 @@
-//! DSH CSS `body[data-ds-dark-theme]` parser and 100% dark-token coverage auditor.
+//! DSH CSS parser and dual-theme (Light + Dark) 100% visual-token coverage auditor.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::palette::{all_tokens, token_value};
+use crate::palette::{all_tokens, dark_token_value, light_token_value};
 
-/// DSH stylesheets whose `body[data-ds-dark-theme]` declarations must be 100% covered.
+/// DSH stylesheets whose Light and Dark visual declarations must be 100% covered.
 pub const REQUIRED_SHEETS: &[&str] = &[
     "design-platform.css",
     "shiki.css",
@@ -17,38 +17,45 @@ pub const REQUIRED_SHEETS: &[&str] = &[
     "gradient-shadow-text.css",
 ];
 
-/// One `--custom-property: value;` declaration parsed from a CSS block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CssProperty {
     pub name: String,
     pub value: String,
 }
 
-/// One parsed CSS rule block (`selector { ... }`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CssBlock {
     pub selector: String,
     pub props: Vec<CssProperty>,
 }
 
-/// Structured output of a DSH dark-token coverage audit.
+/// Structured output of a dual-theme DSH coverage audit.
 #[derive(Debug, Clone, Serialize)]
 pub struct CoverageReport {
     pub styles_dir: String,
     pub sheets_checked: usize,
     pub declared_repo_tokens: usize,
     pub dark_declarations_checked: usize,
+    pub light_declarations_checked: usize,
     pub unknown_tokens: Vec<String>,
-    pub uncovered_tokens: Vec<String>,
+    pub uncovered_dark_tokens: Vec<String>,
+    pub uncovered_light_tokens: Vec<String>,
 }
 
-/// Failure returned by [`verify_dsh_coverage`].
 #[derive(Debug)]
 pub enum CoverageError {
     StylesDirNotFound(PathBuf),
-    Io { path: PathBuf, source: std::io::Error },
-    MissingDarkBlock { sheet: String },
-    AuditFailed(CoverageReport),
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    MissingDarkBlock {
+        sheet: String,
+    },
+    MissingLightBlock {
+        sheet: String,
+    },
+    AuditFailed(Box<CoverageReport>),
 }
 
 impl fmt::Display for CoverageError {
@@ -63,6 +70,9 @@ impl fmt::Display for CoverageError {
             Self::MissingDarkBlock { sheet } => {
                 write!(f, "no body[data-ds-dark-theme] block found in {sheet}")
             }
+            Self::MissingLightBlock { sheet } => {
+                write!(f, "no light body/:root block found in {sheet}")
+            }
             Self::AuditFailed(report) => {
                 if !report.unknown_tokens.is_empty() {
                     writeln!(
@@ -71,11 +81,18 @@ impl fmt::Display for CoverageError {
                         report.unknown_tokens.join(", ")
                     )?;
                 }
-                if !report.uncovered_tokens.is_empty() {
+                if !report.uncovered_dark_tokens.is_empty() {
                     writeln!(
                         f,
                         "Uncovered dark-theme tokens:\n{}",
-                        report.uncovered_tokens.join("\n")
+                        report.uncovered_dark_tokens.join("\n")
+                    )?;
+                }
+                if !report.uncovered_light_tokens.is_empty() {
+                    writeln!(
+                        f,
+                        "Uncovered light-theme tokens:\n{}",
+                        report.uncovered_light_tokens.join("\n")
                     )?;
                 }
                 Ok(())
@@ -86,7 +103,6 @@ impl fmt::Display for CoverageError {
 
 impl std::error::Error for CoverageError {}
 
-/// Resolve `ui-theme/src/styles` from a direct styles dir, `packages/client`, or repo root.
 pub fn resolve_styles_dir(client_root: &Path) -> Option<PathBuf> {
     let candidates = [
         client_root.to_path_buf(),
@@ -98,7 +114,6 @@ pub fn resolve_styles_dir(client_root: &Path) -> Option<PathBuf> {
         .find(|dir| dir.join("design-platform.css").is_file())
 }
 
-/// Strip `/* ... */` block comments from CSS.
 pub fn strip_css_comments(css: &str) -> String {
     let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len());
@@ -115,7 +130,6 @@ pub fn strip_css_comments(css: &str) -> String {
                 break;
             }
         } else {
-            // Copy complete UTF-8 scalar value.
             let ch = css[i..].chars().next().expect("valid utf-8 boundary");
             out.push(ch);
             i += ch.len_utf8();
@@ -144,10 +158,7 @@ fn parse_properties(body: &str) -> Vec<CssProperty> {
         };
         let name = raw_name.trim();
         let value = raw_val.trim();
-        if name.len() > 2
-            && name[2..].bytes().all(is_css_ident_char)
-            && !value.is_empty()
-        {
+        if name.len() > 2 && name[2..].bytes().all(is_css_ident_char) && !value.is_empty() {
             props.push(CssProperty {
                 name: name.to_owned(),
                 value: value.to_owned(),
@@ -157,14 +168,12 @@ fn parse_properties(body: &str) -> Vec<CssProperty> {
     props
 }
 
-/// Parse innermost CSS `selector { declarations }` blocks (skipping comment text).
 pub fn parse_css_blocks(css: &str) -> Vec<CssBlock> {
     let clean = strip_css_comments(css);
     let bytes = clean.as_bytes();
     let mut blocks = Vec::new();
     let mut sel_start = 0usize;
     let mut i = 0usize;
-
     while i < bytes.len() {
         match bytes[i] {
             b'{' => {
@@ -191,7 +200,6 @@ pub fn parse_css_blocks(css: &str) -> Vec<CssBlock> {
                     sel_start = j + 1;
                     i = j + 1;
                 } else {
-                    // Enter outer at-rule (e.g. @media) and parse inner blocks.
                     sel_start = body_start;
                     i = body_start;
                 }
@@ -205,11 +213,9 @@ pub fn parse_css_blocks(css: &str) -> Vec<CssBlock> {
             }
         }
     }
-
     blocks
 }
 
-/// Extract every `--custom-property` referenced inside `var(--name)` / `var(--name, ...)`.
 pub fn extract_var_refs(value: &str) -> Vec<&str> {
     let mut refs = Vec::new();
     let mut rest = value;
@@ -234,31 +240,41 @@ pub fn extract_var_refs(value: &str) -> Vec<&str> {
     refs
 }
 
+fn is_non_theme_typography(name: &str) -> bool {
+    name.starts_with("--dsw-font-")
+        || name.starts_with("--dsh-content-font")
+        || name.starts_with("--dsh-code-font")
+}
+
 fn is_covered(
     name: &str,
-    dark_aliases: &BTreeMap<String, String>,
+    lookup: fn(&str) -> Option<&'static str>,
+    aliases: &BTreeMap<String, String>,
     seen: &mut HashSet<String>,
 ) -> bool {
-    if token_value(name).is_some() {
+    if lookup(name).is_some() {
         return true;
     }
     if !seen.insert(name.to_owned()) {
         return false;
     }
-    let Some(expr) = dark_aliases.get(name) else {
+    let Some(expr) = aliases.get(name) else {
         return false;
     };
     let refs = extract_var_refs(expr);
-    !refs.is_empty() && refs.iter().all(|r| is_covered(r, dark_aliases, seen))
+    !refs.is_empty() && refs.iter().all(|r| is_covered(r, lookup, aliases, seen))
 }
 
-/// Audit 100% coverage of `body[data-ds-dark-theme]` across all four DSH stylesheets
-/// and verify zero unknown token names against all `*.css` files in `ui-theme/src/styles`.
+fn is_light_selector(sel: &str) -> bool {
+    !sel.contains("data-ds-dark-theme")
+        && (sel == "body" || sel == ":root" || sel == "html[data-platform='darwin'] body")
+}
+
+/// Audit 100% coverage of BOTH Dark and Light visual tokens across all four core DSH sheets.
 pub fn verify_dsh_coverage(client_root: &Path) -> Result<CoverageReport, CoverageError> {
     let styles_dir = resolve_styles_dir(client_root)
         .ok_or_else(|| CoverageError::StylesDirNotFound(client_root.to_path_buf()))?;
 
-    // 1. Collect all custom properties declared in any *.css file in styles_dir.
     let mut declared_in_repo = BTreeSet::new();
     let entries = fs::read_dir(&styles_dir).map_err(|source| CoverageError::Io {
         path: styles_dir.clone(),
@@ -282,70 +298,103 @@ pub fn verify_dsh_coverage(client_root: &Path) -> Result<CoverageReport, Coverag
     }
 
     let unknown_tokens: Vec<String> = all_tokens()
+        .iter()
         .filter(|t| !declared_in_repo.contains(t.name))
         .map(|t| t.name.to_owned())
         .collect();
 
-    // 2. Collect ALL body[data-ds-dark-theme] blocks across the four core sheets.
     let mut dark_aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut dark_decls: Vec<(&str, String, CssProperty)> = Vec::new();
+    let mut light_aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut light_decls: Vec<(&str, String, CssProperty)> = Vec::new();
 
     for &sheet in REQUIRED_SHEETS {
         let path = styles_dir.join(sheet);
         let css = fs::read_to_string(&path).map_err(|source| CoverageError::Io { path, source })?;
         let blocks = parse_css_blocks(&css);
-        let dark_blocks: Vec<CssBlock> = blocks
-            .into_iter()
-            .filter(|b| b.selector.contains("body[data-ds-dark-theme]"))
-            .collect();
-        if dark_blocks.is_empty() {
+        let mut found_dark = false;
+        let mut found_light = false;
+
+        for block in blocks {
+            if block.selector.contains("body[data-ds-dark-theme]") {
+                found_dark = true;
+                for prop in block.props {
+                    if prop.name.starts_with("--dsw-static-") || is_non_theme_typography(&prop.name)
+                    {
+                        continue;
+                    }
+                    dark_aliases.insert(prop.name.clone(), prop.value.clone());
+                    dark_decls.push((sheet, block.selector.clone(), prop));
+                }
+            } else if is_light_selector(&block.selector) {
+                found_light = true;
+                for prop in block.props {
+                    if prop.name.starts_with("--dsw-static-") || is_non_theme_typography(&prop.name)
+                    {
+                        continue;
+                    }
+                    light_aliases.insert(prop.name.clone(), prop.value.clone());
+                    light_decls.push((sheet, block.selector.clone(), prop));
+                }
+            }
+        }
+        if !found_dark {
             return Err(CoverageError::MissingDarkBlock {
                 sheet: sheet.to_owned(),
             });
         }
-        for block in dark_blocks {
-            for prop in block.props {
-                if prop.name.starts_with("--dsw-static-") {
-                    continue;
-                }
-                dark_aliases.insert(prop.name.clone(), prop.value.clone());
-                dark_decls.push((sheet, block.selector.clone(), prop));
-            }
+        if !found_light {
+            return Err(CoverageError::MissingLightBlock {
+                sheet: sheet.to_owned(),
+            });
         }
     }
 
-    // 3. Every dark-theme declaration must be overridden directly or via covered var() refs.
-    let mut uncovered_tokens = Vec::new();
-    for (sheet, selector, prop) in &dark_decls {
-        if token_value(&prop.name).is_some() {
-            continue;
+    let check_decls = |decls: &[(&str, String, CssProperty)],
+                       aliases: &BTreeMap<String, String>,
+                       lookup: fn(&str) -> Option<&'static str>|
+     -> Vec<String> {
+        let mut uncovered = Vec::new();
+        for (sheet, selector, prop) in decls {
+            if lookup(&prop.name).is_some() {
+                continue;
+            }
+            let refs = extract_var_refs(&prop.value);
+            let covered = !refs.is_empty()
+                && refs
+                    .iter()
+                    .all(|r| is_covered(r, lookup, aliases, &mut HashSet::new()));
+            if !covered {
+                uncovered.push(format!(
+                    "{sheet} ({selector}): {} -> {}",
+                    prop.name, prop.value
+                ));
+            }
         }
-        let refs = extract_var_refs(&prop.value);
-        let covered = !refs.is_empty()
-            && refs
-                .iter()
-                .all(|r| is_covered(r, &dark_aliases, &mut HashSet::new()));
-        if !covered {
-            uncovered_tokens.push(format!(
-                "{sheet} ({selector}): {} -> {}",
-                prop.name, prop.value
-            ));
-        }
-    }
+        uncovered
+    };
+
+    let uncovered_dark_tokens = check_decls(&dark_decls, &dark_aliases, dark_token_value);
+    let uncovered_light_tokens = check_decls(&light_decls, &light_aliases, light_token_value);
 
     let report = CoverageReport {
         styles_dir: styles_dir.display().to_string(),
         sheets_checked: REQUIRED_SHEETS.len(),
         declared_repo_tokens: declared_in_repo.len(),
         dark_declarations_checked: dark_decls.len(),
+        light_declarations_checked: light_decls.len(),
         unknown_tokens,
-        uncovered_tokens,
+        uncovered_dark_tokens,
+        uncovered_light_tokens,
     };
 
-    if report.unknown_tokens.is_empty() && report.uncovered_tokens.is_empty() {
+    if report.unknown_tokens.is_empty()
+        && report.uncovered_dark_tokens.is_empty()
+        && report.uncovered_light_tokens.is_empty()
+    {
         Ok(report)
     } else {
-        Err(CoverageError::AuditFailed(report))
+        Err(CoverageError::AuditFailed(Box::new(report)))
     }
 }
 
@@ -357,47 +406,52 @@ mod tests {
     fn unique_tmp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "dsh-dracula-cov-{tag}-{}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dsh-dracula-cov-{tag}-{}-{n}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
+    fn write_base_sheets(dir: &Path, extra_dp: &str) {
+        let mut dp = String::from(":root {\n");
+        for tok in all_tokens() {
+            dp.push_str(&format!("  {}: {};\n", tok.name, tok.light));
+        }
+        dp.push_str("}\n");
+        dp.push_str(extra_dp);
+        fs::write(dir.join("design-platform.css"), &dp).unwrap();
+        for sheet in ["shiki.css", "onboarding.css", "gradient-shadow-text.css"] {
+            fs::write(dir.join(sheet), "body { --dsw-alias-bg-base: var(--dsw-alias-bg-base); }\nbody[data-ds-dark-theme] { --dsw-alias-bg-base: var(--dsw-alias-bg-base); }").unwrap();
+        }
+    }
+
     #[test]
     fn strips_comments_and_parses_blocks_and_var_refs() {
-        let css = "/* top */ body[data-ds-dark-theme] { /* inner */ --a: var(--b); --c: linear-gradient(var(--d), var(--e, #000)); }";
+        let css = "/* top */ body[data-ds-dark-theme] { /* inner */ --a: var(--b); --c: linear-gradient(var(--d), var(--e, transparent)); }";
         let blocks = parse_css_blocks(css);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].selector, "body[data-ds-dark-theme]");
         assert_eq!(blocks[0].props.len(), 2);
         assert_eq!(extract_var_refs(&blocks[0].props[0].value), vec!["--b"]);
-        assert_eq!(extract_var_refs(&blocks[0].props[1].value), vec!["--d", "--e"]);
+        assert_eq!(
+            extract_var_refs(&blocks[0].props[1].value),
+            vec!["--d", "--e"]
+        );
     }
 
     #[test]
-    fn detects_uncovered_dark_token_in_synthetic_fixture() {
+    fn detects_uncovered_dark_and_light_tokens_in_synthetic_fixture() {
         let dir = unique_tmp_dir("uncovered");
-        // Declare all our known tokens so unknown_tokens is empty, plus one uncovered dark var.
-        let mut all_decls = String::from(":root {\n");
-        for tok in all_tokens() {
-            all_decls.push_str(&format!("  {}: {};\n", tok.name, tok.value));
-        }
-        all_decls.push_str("  --dsw-uncovered-test: #112233;\n}\n");
-        all_decls.push_str("body[data-ds-dark-theme] {\n  --dsw-alias-bg-base: #000;\n  --dsw-uncovered-test: #112233;\n}\n");
-
-        fs::write(dir.join("design-platform.css"), &all_decls).unwrap();
-        for sheet in ["shiki.css", "onboarding.css", "gradient-shadow-text.css"] {
-            fs::write(dir.join(sheet), "body[data-ds-dark-theme] { --dsw-alias-bg-base: #000; }").unwrap();
-        }
-
+        write_base_sheets(
+            &dir,
+            "body { --dsw-uncovered-light: inherit; }\nbody[data-ds-dark-theme] { --dsw-uncovered-dark: inherit; }\n",
+        );
         let err = verify_dsh_coverage(&dir).unwrap_err();
         match err {
             CoverageError::AuditFailed(report) => {
                 assert!(report.unknown_tokens.is_empty());
-                assert_eq!(report.uncovered_tokens.len(), 1);
-                assert!(report.uncovered_tokens[0].contains("--dsw-uncovered-test"));
+                assert_eq!(report.uncovered_dark_tokens.len(), 1);
+                assert_eq!(report.uncovered_light_tokens.len(), 1);
             }
             other => panic!("expected AuditFailed, got {other:?}"),
         }
@@ -407,44 +461,34 @@ mod tests {
     #[test]
     fn passes_transitive_alias_coverage_in_synthetic_fixture() {
         let dir = unique_tmp_dir("transitive");
-        let mut dp = String::from(":root {\n");
-        for tok in all_tokens() {
-            dp.push_str(&format!("  {}: {};\n", tok.name, tok.value));
-        }
-        dp.push_str("}\nbody[data-ds-dark-theme] {\n  --dsw-indirect: var(--dsw-alias-bg-base);\n  --dsw-indirect-2: var(--dsw-indirect);\n}\n");
-        fs::write(dir.join("design-platform.css"), &dp).unwrap();
-        for sheet in ["shiki.css", "onboarding.css", "gradient-shadow-text.css"] {
-            fs::write(dir.join(sheet), "body[data-ds-dark-theme] { --dsw-alias-bg-base: #000; }").unwrap();
-        }
-
+        write_base_sheets(
+            &dir,
+            "body { --dsw-indirect: var(--dsw-alias-bg-base); }\nbody[data-ds-dark-theme] { --dsw-indirect: var(--dsw-alias-bg-base); --dsw-indirect-2: var(--dsw-indirect); }\n",
+        );
         let report = verify_dsh_coverage(&dir).expect("transitive var() refs should be covered");
         assert_eq!(report.sheets_checked, 4);
         assert!(report.unknown_tokens.is_empty());
-        assert!(report.uncovered_tokens.is_empty());
+        assert!(report.uncovered_dark_tokens.is_empty());
+        assert!(report.uncovered_light_tokens.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn detects_unknown_tokens_and_cyclic_var_aliases() {
         let dir = unique_tmp_dir("cycle-unknown");
-        // Only declare two tokens -> all other 165 Dracula tokens flagged as unknown,
-        // plus a cyclic alias pair `--cycle-a <-> --cycle-b` must not stack overflow and must fail coverage.
         fs::write(
             dir.join("design-platform.css"),
-            "body[data-ds-dark-theme] { --cycle-a: var(--cycle-b); --cycle-b: var(--cycle-a); }",
-        )
-        .unwrap();
+            "body { --cycle-a: var(--cycle-b); --cycle-b: var(--cycle-a); }\nbody[data-ds-dark-theme] { --cycle-a: var(--cycle-b); --cycle-b: var(--cycle-a); }",
+        ).unwrap();
         for sheet in ["shiki.css", "onboarding.css", "gradient-shadow-text.css"] {
-            fs::write(dir.join(sheet), "body[data-ds-dark-theme] { --dsw-alias-bg-base: #000; }").unwrap();
+            fs::write(dir.join(sheet), "body { --dsw-alias-bg-base: inherit; }\nbody[data-ds-dark-theme] { --dsw-alias-bg-base: inherit; }").unwrap();
         }
-
         let err = verify_dsh_coverage(&dir).unwrap_err();
         match err {
             CoverageError::AuditFailed(report) => {
-                assert!(!report.unknown_tokens.is_empty(), "expected unknown tokens when stylesheet omits them");
-                assert_eq!(report.uncovered_tokens.len(), 2);
-                assert!(report.uncovered_tokens.iter().any(|m| m.contains("--cycle-a")));
-                assert!(report.uncovered_tokens.iter().any(|m| m.contains("--cycle-b")));
+                assert!(!report.unknown_tokens.is_empty());
+                assert_eq!(report.uncovered_dark_tokens.len(), 2);
+                assert_eq!(report.uncovered_light_tokens.len(), 2);
             }
             other => panic!("expected AuditFailed, got {other:?}"),
         }
@@ -452,18 +496,24 @@ mod tests {
     }
 
     #[test]
-    fn real_dsh_repo_coverage_passes_when_present() {
+    fn real_dsh_repo_dual_coverage_passes_when_present() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let candidates = [
             manifest_dir.join("../../../../deepseek-harness-dev/packages/client"),
             manifest_dir.join("../../../../deepseek-harness/packages/client"),
         ];
-        if let Some(root) = candidates.into_iter().find(|p| resolve_styles_dir(p).is_some()) {
-            let report = verify_dsh_coverage(&root).expect("real DSH dark coverage must be 100%");
+        if let Some(root) = candidates
+            .into_iter()
+            .find(|p| resolve_styles_dir(p).is_some())
+        {
+            let report =
+                verify_dsh_coverage(&root).expect("real DSH dark+light coverage must be 100%");
             assert_eq!(report.sheets_checked, 4);
-            assert!(report.dark_declarations_checked > 100);
+            assert!(report.dark_declarations_checked > 150);
+            assert!(report.light_declarations_checked > 150);
             assert!(report.unknown_tokens.is_empty());
-            assert!(report.uncovered_tokens.is_empty());
+            assert!(report.uncovered_dark_tokens.is_empty());
+            assert!(report.uncovered_light_tokens.is_empty());
         }
     }
 }

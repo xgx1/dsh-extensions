@@ -1,8 +1,8 @@
-//! Official Dracula dark-mode design system core for `dsh-dracula-theme`.
+//! Material Design 3 (Fidelity, seed #bd93f9) dual-theme design system core for `dsh-dracula-theme`.
 //!
-//! Owns the single source of truth for palette colors, all 167 verified DSH/Shiki
-//! dark-mode CSS custom properties, WCAG 2.1 contrast & ramp-monotonicity checks,
-//! DSH stylesheet coverage auditing, and deterministic JS emission.
+//! Single source of truth for M3 Light/Dark color roles, full DSH/Shiki token overrides,
+//! WCAG 2.1 AA/AAA verification, monotonic surface/ramp checks, dual-mode DSH CSS coverage
+//! auditing, and deterministic JS emission.
 
 pub mod coverage;
 pub mod emit;
