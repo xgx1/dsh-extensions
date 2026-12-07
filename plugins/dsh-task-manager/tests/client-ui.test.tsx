@@ -1150,6 +1150,96 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     expect(statusActions[1]).toEqual({ taskId: 't-testing', action: 'skip_test' })
   })
 
+  it('renders live 3-session pipeline state (testing goal, running acceptance gate, rework arc, ready-for-human guide) directly on Project Graph', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const openedSessions: string[] = []
+    const snap = {
+      tasks: [
+        makeTask({
+          id: 't-done', goalId: 'g-done', title: '基础功能完成', status: 'done', phase: 'done',
+          project: '/p/live', directory: '/p/live', execSessionId: 'dev-1', testSessionId: 'test-1',
+          model: 'sensenova/deepseek-flash', testModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro',
+        }),
+        makeTask({
+          id: 't-test', goalId: 'g-test', title: '独立测试中任务', status: 'running', phase: 'testing', testRound: 1,
+          project: '/p/live', directory: '/p/live', execSessionId: 'dev-2', testSessionId: 'test-2',
+          model: 'sensenova/deepseek-flash', testModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro',
+        }),
+        makeTask({
+          id: 't-guide', goalId: 'g-guide', title: '文档就绪目标', status: 'done', phase: 'done',
+          project: '/p/live', directory: '/p/live', execSessionId: 'dev-3',
+        }),
+      ],
+      projects: [{ project: '/p/live', count: 3 }],
+      graphs: [{
+        project: '/p/live', updatedAt: 100,
+        goals: [
+          { id: 'g-done', title: '基础引擎', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 },
+          { id: 'g-test', title: '物理碰撞', batch: '第2批', dependsOn: ['g-done'], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
+          { id: 'g-guide', title: '音频回放', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 3, createdAt: 1, updatedAt: 1 },
+        ],
+        gates: [
+          {
+            id: 'gate-live', title: '引擎自动验收', goalIds: ['g-done'], blocking: true, order: 1, createdAt: 1, updatedAt: 1,
+            decisions: {}, acceptanceState: 'running', acceptanceSessionId: 'acc-1', acceptanceModel: 'agy-acp/gemini-3-pro', acceptanceRound: 0,
+          },
+          {
+            id: 'gate-guide', title: '音频人工验收', goalIds: ['g-guide'], blocking: false, order: 2, createdAt: 1, updatedAt: 1,
+            decisions: { 'g-test': { verdict: 'rejected', note: '碰撞穿透', decidedAt: 2 } },
+            acceptanceState: 'ready-for-human', acceptanceSessionId: 'acc-2', acceptanceModel: 'agy-acp/gemini-3-pro',
+            manualGuide: {
+              startup: 'open app', runningServices: 'svc ok', restartGuide: 'restart',
+              userSteps: 'play audio', changedFiles: 'audio.ts', notDone: 'none',
+            },
+          },
+        ],
+      }],
+      timeline: {
+        'test-2': { treeTitle: '物理测试计划', done: 2, total: 3, currentStep: '补写穿透回归用例', currentStatus: 'active' },
+        'acc-1': { treeTitle: '引擎冒烟验收', done: 1, total: 2, currentStep: '浏览器检查渲染帧率', currentStatus: 'active' },
+      },
+      console: { projects: {} },
+    }
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/state')) return jsonResp(snap)
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/live', workspaces: [{ title: 'live', path: '/p/live' }] })
+      return jsonResp({}, 404)
+    })
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={(sid) => openedSessions.push(sid)} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    await clickNode(container.querySelector('button[data-view-switch="graph"]')!)
+
+    // Testing Goal displays testing phase, pulse ring, top pill, and live Test Timeline step
+    const testGoal = container.querySelector('[data-goal-circle="g-test"]')!
+    expect(testGoal.getAttribute('data-goal-phase')).toBe('testing')
+    expect(testGoal.querySelector('.dsh-taskm-node-pulse[data-pulse-kind="testing"]')).not.toBeNull()
+    expect(testGoal.querySelector('[data-goal-pill="testing"]')?.textContent).toContain('测试 #1')
+    expect(container.querySelector('[data-chart-goal="g-test"]')?.textContent).toContain('2/3 · 补写穿透回归用例')
+    await clickNode(container.querySelector('button[data-open-test-session="g-test"]')!)
+    expect(openedSessions).toContain('test-2')
+
+    // Running Acceptance Gate displays accepting pulse ring, top pill, accepting edge, and live Gate progress row
+    const liveGate = container.querySelector('[data-gate-circle="gate-live"]')!
+    expect(liveGate.getAttribute('data-gate-state')).toBe('accepting')
+    expect(liveGate.querySelector('.dsh-taskm-node-pulse[data-pulse-kind="accepting"]')).not.toBeNull()
+    expect(liveGate.querySelector('[data-gate-pill="accepting"]')?.textContent).toContain('验收中')
+    expect(container.querySelector('[data-edge-kind="accepting"]')).not.toBeNull()
+    const gateRow = container.querySelector('[data-chart-gates] [data-chart-gate="gate-live"]')!
+    expect(gateRow.textContent).toContain('1/2 · 浏览器检查渲染帧率')
+    await clickNode(container.querySelector('button[data-open-acceptance-session="gate-live"]')!)
+    expect(openedSessions).toContain('acc-1')
+
+    // Ready-for-human Gate displays guide-ready badge
+    const guideGate = container.querySelector('[data-gate-circle="gate-guide"]')!
+    expect(guideGate.getAttribute('data-gate-state')).toBe('ready-human')
+    expect(guideGate.querySelector('[data-gate-pill="ready-human"]')?.textContent).toContain('文档就绪')
+  })
+
   it('surfaces 401 unauthorized cleanly without crashing', async () => {
     const env = installDomEnv(); cleanups.push(env.restore)
     ;(globalThis as Record<string, unknown>).fetch = vi.fn(async () => jsonResp({ error: 'unauthorized' }, 401))

@@ -3598,7 +3598,7 @@ impl TaskManagerEngine {
                         "gateId is required for rerun_acceptance",
                     ));
                 }
-                {
+                let gate_goal_ids = {
                     let _graph_guard = self.graph_locks.lock(&project_root).await;
                     let mut graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
                         OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found")
@@ -3606,6 +3606,9 @@ impl TaskManagerEngine {
                     let gate = graph.gates.iter_mut().find(|g| g.id == gate_id).ok_or_else(|| {
                         OrchestratorError::new(ErrorCode::TaskNotFound, format!("acceptance gate {gate_id} not found"))
                     })?;
+                    let gids = gate.goal_ids.clone();
+                    gate.decisions.clear();
+                    gate.manual_guide = None;
                     gate.acceptance_round = gate.acceptance_round.saturating_sub(1);
                     gate.acceptance_nudge_count = 0;
                     gate.acceptance_state = AcceptanceState::Idle;
@@ -3613,7 +3616,9 @@ impl TaskManagerEngine {
                     gate.updated_at = now_ms();
                     graph.updated_at = gate.updated_at;
                     self.store.upsert_graph(&graph)?;
-                }
+                    gids
+                };
+                self.clear_acceptance_gate_pauses(&project_root, &gate_goal_ids, "人工触发重跑验收").await;
                 let updated = self.start_gate_acceptance(&project_root, gate_id).await?;
                 Ok(GraphActionResult {
                     ok: true,
@@ -3632,7 +3637,7 @@ impl TaskManagerEngine {
                         "gateId is required for skip_acceptance",
                     ));
                 }
-                let updated = {
+                let (updated, gate_goal_ids) = {
                     let _graph_guard = self.graph_locks.lock(&project_root).await;
                     let mut graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
                         OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found")
@@ -3640,14 +3645,16 @@ impl TaskManagerEngine {
                     let gate = graph.gates.iter_mut().find(|g| g.id == gate_id).ok_or_else(|| {
                         OrchestratorError::new(ErrorCode::TaskNotFound, format!("acceptance gate {gate_id} not found"))
                     })?;
+                    let gids = gate.goal_ids.clone();
                     gate.acceptance_state = AcceptanceState::ReadyForHuman;
                     gate.acceptance_nudge_count = 0;
                     gate.acceptance_last_note = Some("用户操作：跳过自动验收会话，直接进入人工验收".into());
                     gate.updated_at = now_ms();
                     graph.updated_at = gate.updated_at;
                     self.store.upsert_graph(&graph)?;
-                    graph
+                    (graph, gids)
                 };
+                self.clear_acceptance_gate_pauses(&project_root, &gate_goal_ids, "人工跳过自动验收").await;
                 Ok(GraphActionResult {
                     ok: true,
                     graph: Some(updated),
@@ -3661,6 +3668,30 @@ impl TaskManagerEngine {
                 ErrorCode::InvalidInput,
                 format!("unsupported graph action: {other}"),
             )),
+        }
+    }
+
+    async fn clear_acceptance_gate_pauses(&self, project_root: &str, goal_ids: &[String], note: &str) {
+        let Ok(all_tasks) = self.store.list_tasks() else { return };
+        for t in all_tasks.into_iter().filter(|t| {
+            t.project == project_root
+                && t.status == Status::Paused
+                && t.phase == TaskPhase::Done
+                && t.goal_id.as_deref().is_some_and(|gid| goal_ids.iter().any(|g| g == gid))
+        }) {
+            let _task_guard = self.task_locks.lock(&t.id).await;
+            let _ = self.store.mutate_task(&t.id, |rec| {
+                if rec.status == Status::Paused && rec.phase == TaskPhase::Done {
+                    rec.status = Status::Done;
+                    rec.pause_reason = None;
+                    for q in &mut rec.questions {
+                        if q.answer.is_none() && (q.text.starts_with("[验收外环熔断]") || q.text.starts_with("[验收会话无结论]")) {
+                            q.answer = Some(QuestionAnswer { text: note.to_string(), at: now_ms() });
+                        }
+                    }
+                }
+                Ok(())
+            });
         }
     }
 
@@ -6065,6 +6096,24 @@ mod tests {
         let msgs = bridge.delivered.lock().unwrap().clone();
         assert!(msgs.iter().any(|m| m.session_id == pm_sid && m.text.contains("人工测试文档")));
         assert!(!msgs.iter().any(|m| m.session_id == dev_sid), "must not disturb Dev session on acceptance pass");
+
+        // Human accepts, then decides previous acceptance no longer counts -> rerun_acceptance clears decisions + manual_guide and restarts Acceptance!
+        engine
+            .handle_graph_action(GraphActionInput {
+                project: proj.clone(), action: "accept".into(),
+                goal_id: None, gate_id: Some(gate.id.clone()), note: None, text: None, next_model: None,
+            })
+            .await.unwrap();
+        let rerun = engine
+            .handle_graph_action(GraphActionInput {
+                project: proj.clone(), action: "rerun_acceptance".into(),
+                goal_id: None, gate_id: Some(gate.id.clone()), note: None, text: None, next_model: None,
+            })
+            .await.unwrap();
+        let rerun_gate = rerun.graph.unwrap().gates.into_iter().find(|g| g.id == gate.id).unwrap();
+        assert!(rerun_gate.decisions.is_empty(), "rerun_acceptance must invalidate prior acceptance decisions");
+        assert!(rerun_gate.manual_guide.is_none(), "rerun_acceptance must clear stale manual guide");
+        assert_eq!(rerun_gate.acceptance_state, AcceptanceState::Running);
     }
 
     #[tokio::test]

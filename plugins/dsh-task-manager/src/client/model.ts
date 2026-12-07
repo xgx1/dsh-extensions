@@ -217,6 +217,11 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     devTestReportsToggle: '展开开发 / 测试原始执行汇报',
     routingAcceptanceLabel: '验收会话模型（可选）', routingAcceptanceHint: '留空默认自动跟随测试会话最高档（即开发 + 1 档）', routingAcceptanceAuto: '自动跟随测试档位',
     rerunAcceptanceNotice: '已重新拉起验收会话', skipAcceptanceNotice: '已跳过自动验收，可直接人工验收',
+    graphLegendDev: '开发运行', graphLegendTest: '独立测试', graphLegendAccepting: '自动验收中', graphLegendRework: '打回返工',
+    pillDev: '开发', pillTest: '测试', pillRework: '返工', pillBreaker: '熔断',
+    pillAccepting: '验收中', pillGuideReady: '文档就绪', pillAccRejected: '打回测试', pillAccBlocked: '验收阻塞',
+    stageTestingNoTl: '独立测试会话运行中', stageAcceptingNoTl: '验收会话逐模块冒烟中', stageGuideReady: '人工测试文档已就绪 · 待你验收',
+    chartGatesTitle: '验收会话与门控实时进度', openManualGuide: '查看文档 / 验收',
   },
   en: {
     sideLabel: 'Task Manager', navLabel: 'Session Task Bar', groupWaiting: 'Waiting', groupRunning: 'Running',
@@ -290,6 +295,11 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     devTestReportsToggle: 'Show Dev / Test Execution Reports',
     routingAcceptanceLabel: 'Acceptance Session Model (Optional)', routingAcceptanceHint: 'Leave empty to follow the highest test tier (Dev + 1 tier)', routingAcceptanceAuto: 'Auto (follow test tier)',
     rerunAcceptanceNotice: 'Acceptance session restarted', skipAcceptanceNotice: 'Auto acceptance skipped; ready for manual review',
+    graphLegendDev: 'Dev Running', graphLegendTest: 'Test Session', graphLegendAccepting: 'Auto-Accepting', graphLegendRework: 'Rework Loop',
+    pillDev: 'Dev', pillTest: 'Test', pillRework: 'Rework', pillBreaker: 'Paused',
+    pillAccepting: 'Accepting', pillGuideReady: 'Guide Ready', pillAccRejected: 'To Test', pillAccBlocked: 'Blocked',
+    stageTestingNoTl: 'Test session verifying', stageAcceptingNoTl: 'Acceptance session smoke-checking', stageGuideReady: 'Manual guide ready · Awaiting review',
+    chartGatesTitle: 'Live Acceptance Sessions & Gates', openManualGuide: 'Guide / Accept',
   },
 }
 

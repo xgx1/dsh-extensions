@@ -197,7 +197,32 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
 
   const ladder = routing?.escalationLadder ?? []
   const circum = 2 * Math.PI * (GOAL_RADIUS + 4)
+  const gateCircum = 2 * Math.PI * (GATE_RADIUS + 4)
   const isAutoGraph = Boolean(graph && graph.goals.length > 0 && graph.goals.every((g) => g.id.startsWith('goal-auto-')))
+
+  const gateVisualState = (gt: GateComputed): 'accepting' | 'blocked' | 'rejected' | 'accepted' | 'ready-human' | 'ready' | 'pending' => {
+    if (gt.acceptanceState === 'running') return 'accepting'
+    if (gt.acceptanceState === 'blocked') return 'blocked'
+    if (gt.acceptanceState === 'rejected' || gt.rejectedGoalIds.length > 0) return 'rejected'
+    if (gt.totalGoals > 0 && gt.acceptedGoalIds.length === gt.totalGoals) return 'accepted'
+    if (gt.acceptanceState === 'ready-for-human' || gt.hasManualGuide) return 'ready-human'
+    if (gt.readyGoalIds.length > 0) return 'ready'
+    return 'pending'
+  }
+
+  const gateStateBadgeLabel = (gt: GateComputed, state: ReturnType<typeof gateVisualState>): string => {
+    switch (state) {
+      case 'accepting': return gt.acceptanceRound > 0 ? `${t('pillAccepting')} #${gt.acceptanceRound + 1}` : t('pillAccepting')
+      case 'ready-human': return t('pillGuideReady')
+      case 'blocked': return t('pillAccBlocked')
+      case 'rejected': return `${t('pillAccRejected')}${gt.acceptanceRound > 0 ? ` #${gt.acceptanceRound}` : ''}`
+      case 'accepted': return t('gateAcceptedLabel')
+      case 'ready': return `${t('gateReadyPrefix')} ${gt.readyGoalIds.length}`
+      default: return t('gatePendingLabel')
+    }
+  }
+
+  const visibleChartGates = layout ? layout.gates.filter((gt) => gt.acceptanceState !== 'idle' || gt.hasManualGuide || gt.readyGoalIds.length > 0 || gt.rejectedGoalIds.length > 0) : []
 
   return (
     <div className="dsh-taskm-graph-wrap" data-project-graph={project}>
@@ -206,12 +231,20 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
           <span className="dsh-taskm-pill">{shortPath(project)}</span>
           {isAutoGraph ? <span className="dsh-taskm-pill" data-auto-graph-badge="">{t('graphAutoTag')}</span> : null}
           <span className="dsh-taskm-legend">
-            <span className="dsh-taskm-legend-dot" data-kind="ready" />
-            <span>{t('graphLegendGoal')}</span>
+            <span className="dsh-taskm-legend-dot" data-kind="dev" />
+            <span>{t('graphLegendDev')}</span>
           </span>
           <span className="dsh-taskm-legend">
-            <span className="dsh-taskm-legend-dot" data-kind="gate" />
-            <span>{t('graphLegendGate')}</span>
+            <span className="dsh-taskm-legend-dot" data-kind="testing" />
+            <span>{t('graphLegendTest')}</span>
+          </span>
+          <span className="dsh-taskm-legend">
+            <span className="dsh-taskm-legend-dot" data-kind="accepting" />
+            <span>{t('graphLegendAccepting')}</span>
+          </span>
+          <span className="dsh-taskm-legend">
+            <span className="dsh-taskm-legend-dot" data-kind="rework" />
+            <span>{t('graphLegendRework')}</span>
           </span>
         </div>
         <div className="dsh-taskm-top-actions">
@@ -250,21 +283,67 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                 <marker id="tm-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" />
                 </marker>
+                <marker id="tm-arrow-rework" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" className="dsh-taskm-arrow-rework" />
+                </marker>
               </defs>
 
               {layout.edges.map((e) => (
-                <path key={e.id} d={e.pathD} className="dsh-taskm-edge" data-edge-kind={e.kind} fill="none" markerEnd="url(#tm-arrow)" />
+                <path
+                  key={e.id}
+                  d={e.pathD}
+                  className="dsh-taskm-edge"
+                  data-edge-kind={e.kind}
+                  fill="none"
+                  markerEnd={e.kind === 'rework' ? 'url(#tm-arrow-rework)' : 'url(#tm-arrow)'}
+                />
               ))}
 
               {layout.goals.map((g) => {
                 const dashOffset = circum * (1 - g.progressPct / 100)
-                const centerText = g.status === 'accepted' ? '✓' : g.status === 'failed' ? '!' : g.status === 'paused' ? '‖' : g.runningCount > 0 ? `${g.progressPct}%` : `${g.doneCount}/${g.totalCount}`
+                const isLive = g.runningCount > 0
+                const isTesting = g.activePhase === 'testing'
+                const pulseKind = isTesting ? 'testing' : 'dev'
+                const centerText = isLive
+                  ? (g.timeline && g.timeline.total > 0 ? `${g.timeline.done}/${g.timeline.total}` : g.progressPct > 0 ? `${g.progressPct}%` : isTesting ? t('pillTest') : t('pillDev'))
+                  : (g.status === 'accepted' ? '✓' : g.status === 'failed' ? '!' : g.status === 'paused' ? '‖' : `${g.doneCount}/${g.totalCount}`)
+                const goalPill = g.hasTestCircuitBreak
+                  ? { kind: 'breaker', text: t('pillBreaker') }
+                  : isLive && isTesting
+                    ? { kind: 'testing', text: g.testRound > 0 ? `${t('pillTest')} #${g.testRound}` : t('pillTest') }
+                    : isLive && g.activePhase === 'dev' && (g.testRound > 0 || g.status === 'rejected')
+                      ? { kind: 'rework', text: g.testRound > 0 ? `${t('pillRework')} #${g.testRound}` : t('pillRework') }
+                      : isLive && g.activePhase === 'dev'
+                        ? { kind: 'dev', text: t('pillDev') }
+                        : null
+                const devDotState = isLive && g.activePhase === 'dev'
+                  ? 'dev'
+                  : isTesting || g.activePhase === 'done' || (g.totalCount > 0 && g.doneCount === g.totalCount)
+                    ? 'done'
+                    : g.status === 'failed' || g.status === 'rejected'
+                      ? 'failed'
+                      : g.status === 'paused' || g.status === 'waiting'
+                        ? 'paused'
+                        : 'idle'
+                const testDotState = isLive && isTesting
+                  ? 'testing'
+                  : g.status === 'accepted' || g.status === 'awaiting-acceptance'
+                    ? 'done'
+                    : g.hasTestCircuitBreak
+                      ? 'failed'
+                      : isTesting && (g.status === 'paused' || g.status === 'waiting')
+                        ? 'paused'
+                        : 'idle'
+                const liveSubText = isLive
+                  ? (g.timeline?.currentStep ?? (isTesting && g.primaryTestModel ? shortModelName(g.primaryTestModel) : g.primaryModel ? shortModelName(g.primaryModel) : isTesting ? t('phaseTesting') : t('phaseDev')))
+                  : g.goal.batch
                 return (
                   <g
                     key={g.goal.id}
                     className="dsh-taskm-node-goal"
                     data-goal-circle={g.goal.id}
                     data-goal-status={g.status}
+                    data-goal-phase={g.activePhase}
                     transform={`translate(${g.x}, ${g.y})`}
                     role="button"
                     tabIndex={0}
@@ -273,60 +352,133 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                     onKeyDown={(ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setActiveGoalId(g.goal.id) } }}
                   >
                     <title>{`${g.goal.title} — ${goalStatusLabel(t, g.status)} · ${g.stageText}`}</title>
-                    {g.status === 'running' ? <circle r={GOAL_RADIUS + 8} className="dsh-taskm-node-pulse" fill="none" /> : null}
+                    {isLive ? <circle r={GOAL_RADIUS + 9} className="dsh-taskm-node-pulse" data-pulse-kind={pulseKind} fill="none" /> : null}
                     <circle r={GOAL_RADIUS + 4} className="dsh-taskm-node-track" fill="none" />
                     {g.progressPct > 0 ? (
                       <circle
                         r={GOAL_RADIUS + 4}
                         className="dsh-taskm-node-arc"
+                        data-arc-phase={g.activePhase}
                         fill="none"
                         strokeDasharray={circum}
                         strokeDashoffset={dashOffset}
                         transform="rotate(-90)"
                       />
+                    ) : isLive ? (
+                      <circle
+                        r={GOAL_RADIUS + 4}
+                        className="dsh-taskm-node-spinner"
+                        data-spinner-kind={pulseKind}
+                        fill="none"
+                        strokeDasharray="36 190"
+                      />
                     ) : null}
                     <circle r={GOAL_RADIUS} className="dsh-taskm-node-body" />
                     <text className="dsh-taskm-node-metric" textAnchor="middle" dominantBaseline="central">{centerText}</text>
-                    <text className="dsh-taskm-node-label" y={GOAL_RADIUS + 20} textAnchor="middle">{truncate(g.goal.title, 12)}</text>
-                    {g.goal.batch ? (
-                      <text className="dsh-taskm-node-sub" y={GOAL_RADIUS + 36} textAnchor="middle">{truncate(g.goal.batch, 12)}</text>
+                    {goalPill ? (
+                      <g transform={`translate(0, ${-GOAL_RADIUS - 16})`} data-goal-pill={goalPill.kind}>
+                        <rect x="-32" y="-10" width="64" height="19" rx="9" className="dsh-taskm-pill-bg" data-pill-kind={goalPill.kind} />
+                        <text className="dsh-taskm-pill-txt" textAnchor="middle" dominantBaseline="central">{goalPill.text}</text>
+                      </g>
+                    ) : null}
+                    <g transform={`translate(0, ${GOAL_RADIUS + 13})`} className="dsh-taskm-pipe-strip" aria-hidden="true">
+                      <circle cx="-15" cy="0" r="3.5" className="dsh-taskm-pipe-dot" data-dot-state={devDotState} />
+                      {g.testRound > 0 ? (
+                        <text x="0" y="0" className="dsh-taskm-pipe-round" textAnchor="middle" dominantBaseline="central">{`↔${g.testRound}`}</text>
+                      ) : (
+                        <line x1="-9" y1="0" x2="9" y2="0" className="dsh-taskm-pipe-line" />
+                      )}
+                      <circle cx="15" cy="0" r="3.5" className="dsh-taskm-pipe-dot" data-dot-state={testDotState} />
+                    </g>
+                    <text className="dsh-taskm-node-label" y={GOAL_RADIUS + 30} textAnchor="middle">{truncate(g.goal.title, 14)}</text>
+                    {liveSubText ? (
+                      <text className="dsh-taskm-node-sub" data-live={isLive ? 'true' : undefined} y={GOAL_RADIUS + 46} textAnchor="middle">{truncate(liveSubText, 18)}</text>
                     ) : null}
                   </g>
                 )
               })}
 
               {layout.gates.map((gt) => {
-                const hasReady = gt.readyGoalIds.length > 0
                 const allAccepted = gt.totalGoals > 0 && gt.acceptedGoalIds.length === gt.totalGoals
-                const gateState = allAccepted ? 'accepted' : hasReady ? 'ready' : gt.rejectedGoalIds.length > 0 ? 'rejected' : 'pending'
+                const gateState = gateVisualState(gt)
+                const isAccepting = gateState === 'accepting'
+                const isGuideReady = gateState === 'ready-human'
+                const gateDashOffset = gateCircum * (1 - gt.acceptanceProgressPct / 100)
+                const gatePill = gateState === 'accepting'
+                  ? { kind: 'accepting', text: gateStateBadgeLabel(gt, gateState), width: 74 }
+                  : gateState === 'ready-human'
+                    ? { kind: 'ready-human', text: t('pillGuideReady'), width: 74 }
+                    : gateState === 'blocked'
+                      ? { kind: 'blocked', text: t('pillAccBlocked'), width: 72 }
+                      : gateState === 'rejected'
+                        ? { kind: 'rejected', text: gateStateBadgeLabel(gt, gateState), width: 76 }
+                        : gt.readyGoalIds.length > 0 && !allAccepted
+                          ? { kind: 'ready', text: `${t('gateReadyPrefix')} ${gt.readyGoalIds.length}`, width: 68 }
+                          : null
+                const gateCenter = isAccepting
+                  ? (gt.acceptanceTimeline && gt.acceptanceTimeline.total > 0 ? `${gt.acceptanceTimeline.done}/${gt.acceptanceTimeline.total}` : t('pillAccepting'))
+                  : allAccepted ? '✓' : `${gt.acceptedGoalIds.length + gt.readyGoalIds.length}/${gt.totalGoals}`
+                const gateSub1 = isAccepting
+                  ? (gt.acceptanceTimeline?.currentStep ?? (gt.acceptanceModel ? shortModelName(gt.acceptanceModel) : t('accStateRunning')))
+                  : isGuideReady
+                    ? t('pillGuideReady')
+                    : gateState === 'blocked'
+                      ? t('pillAccBlocked')
+                      : gateState === 'rejected'
+                        ? t('pillAccRejected')
+                        : (gt.gate.blocking ? t('gateHard') : t('gateSoft'))
+                const gateSub2 = isAccepting && gt.acceptanceModel && gt.acceptanceTimeline?.currentStep ? shortModelName(gt.acceptanceModel) : undefined
                 return (
                   <g
                     key={gt.gate.id}
                     className="dsh-taskm-node-gate"
                     data-gate-circle={gt.gate.id}
                     data-gate-state={gateState}
+                    data-acceptance-state={gt.acceptanceState}
                     data-gate-ready={gt.readyGoalIds.length}
                     transform={`translate(${gt.x}, ${gt.y})`}
                     role="button"
                     tabIndex={0}
-                    aria-label={`${gt.gate.title} (${t('gateReadyPrefix')} ${gt.readyGoalIds.length}/${gt.totalGoals})`}
+                    aria-label={`${gt.gate.title} (${gateStateBadgeLabel(gt, gateState)})`}
                     onClick={() => { setActiveGateId(gt.gate.id); setRejectTargetGoal(null) }}
                     onKeyDown={(ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setActiveGateId(gt.gate.id); setRejectTargetGoal(null) } }}
                   >
-                    <title>{`${gt.gate.title} (${gt.gate.blocking ? t('gateHard') : t('gateSoft')}) — ${t('gateReadyPrefix')} ${gt.readyGoalIds.length}/${gt.totalGoals}`}</title>
+                    <title>{`${gt.gate.title} (${gt.gate.blocking ? t('gateHard') : t('gateSoft')}) — ${gt.acceptanceStageText}`}</title>
+                    {isAccepting ? <circle r={GATE_RADIUS + 10} className="dsh-taskm-node-pulse" data-pulse-kind="accepting" fill="none" /> : null}
+                    {isAccepting ? <circle r={GATE_RADIUS + 4} className="dsh-taskm-node-track" fill="none" /> : null}
+                    {isAccepting && gt.acceptanceProgressPct > 0 ? (
+                      <circle
+                        r={GATE_RADIUS + 4}
+                        className="dsh-taskm-node-arc"
+                        data-arc-phase="accepting"
+                        fill="none"
+                        strokeDasharray={gateCircum}
+                        strokeDashoffset={gateDashOffset}
+                        transform="rotate(-90)"
+                      />
+                    ) : isAccepting ? (
+                      <circle
+                        r={GATE_RADIUS + 4}
+                        className="dsh-taskm-node-spinner"
+                        data-spinner-kind="accepting"
+                        fill="none"
+                        strokeDasharray="40 205"
+                      />
+                    ) : null}
                     <circle r={GATE_RADIUS} className="dsh-taskm-gate-outer" strokeDasharray={gt.gate.blocking ? undefined : '5 3'} />
                     <circle r={GATE_RADIUS - 7} className="dsh-taskm-gate-inner" />
-                    <text className="dsh-taskm-node-metric" textAnchor="middle" dominantBaseline="central">
-                      {allAccepted ? '✓' : `${gt.acceptedGoalIds.length + gt.readyGoalIds.length}/${gt.totalGoals}`}
-                    </text>
-                    {hasReady ? (
-                      <g transform={`translate(0, ${-GATE_RADIUS - 12})`}>
-                        <rect x="-34" y="-10" width="68" height="19" rx="9" className="dsh-taskm-gate-badge-bg" />
-                        <text className="dsh-taskm-gate-badge-txt" textAnchor="middle" dominantBaseline="central">{`${t('gateReadyPrefix')} ${gt.readyGoalIds.length}`}</text>
+                    <text className="dsh-taskm-node-metric" textAnchor="middle" dominantBaseline="central">{gateCenter}</text>
+                    {gatePill ? (
+                      <g transform={`translate(0, ${-GATE_RADIUS - 16})`} data-gate-pill={gatePill.kind}>
+                        <rect x={-gatePill.width / 2} y="-10" width={gatePill.width} height="19" rx="9" className="dsh-taskm-pill-bg" data-pill-kind={gatePill.kind} />
+                        <text className="dsh-taskm-pill-txt" textAnchor="middle" dominantBaseline="central">{gatePill.text}</text>
                       </g>
                     ) : null}
-                    <text className="dsh-taskm-node-label" y={GATE_RADIUS + 20} textAnchor="middle">{truncate(gt.gate.title, 12)}</text>
-                    <text className="dsh-taskm-node-sub" y={GATE_RADIUS + 36} textAnchor="middle">{gt.gate.blocking ? t('gateHard') : t('gateSoft')}</text>
+                    <text className="dsh-taskm-node-label" y={GATE_RADIUS + 20} textAnchor="middle">{truncate(gt.gate.title, 14)}</text>
+                    <text className="dsh-taskm-node-sub" data-live={isAccepting ? 'true' : undefined} y={GATE_RADIUS + 36} textAnchor="middle">{truncate(gateSub1, 18)}</text>
+                    {gateSub2 ? (
+                      <text className="dsh-taskm-node-sub" y={GATE_RADIUS + 50} textAnchor="middle">{truncate(gateSub2, 18)}</text>
+                    ) : null}
                   </g>
                 )
               })}
@@ -361,35 +513,48 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
 
         <div className="dsh-taskm-chart-rows">
           {layout && layout.goals.length > 0 ? (
-            layout.goals.map((g) => (
-              <div key={g.goal.id} className="dsh-taskm-chart-row" data-chart-goal={g.goal.id}>
-                <div className="dsh-taskm-chart-name">
-                  <button type="button" className="dsh-taskm-link-btn" onClick={() => setActiveGoalId(g.goal.id)}>{g.goal.title}</button>
-                  <div className="dsh-taskm-meta-row">
-                    {g.goal.batch ? <span className="dsh-taskm-pill">{g.goal.batch}</span> : null}
-                    {g.primaryModel ? <span className="dsh-taskm-pill" title={g.primaryModel}>{shortModelName(g.primaryModel)}</span> : null}
+            layout.goals.map((g) => {
+              const isIndet = g.runningCount > 0 && g.progressPct === 0
+              const phaseTag = g.activePhase === 'testing'
+                ? `${t('phaseTesting')}${g.testRound > 0 ? ` #${g.testRound}` : ''}`
+                : g.runningCount > 0 && g.activePhase === 'dev'
+                  ? (g.testRound > 0 || g.status === 'rejected' ? `${t('pillRework')}${g.testRound > 0 ? ` #${g.testRound}` : ''}` : t('phaseDev'))
+                  : null
+              return (
+                <div key={g.goal.id} className="dsh-taskm-chart-row" data-chart-goal={g.goal.id} data-goal-phase={g.activePhase}>
+                  <div className="dsh-taskm-chart-name">
+                    <button type="button" className="dsh-taskm-link-btn" onClick={() => setActiveGoalId(g.goal.id)}>{g.goal.title}</button>
+                    <div className="dsh-taskm-meta-row">
+                      {g.goal.batch ? <span className="dsh-taskm-pill">{g.goal.batch}</span> : null}
+                      {phaseTag ? <span className="dsh-taskm-pill" data-phase-pill={g.activePhase}>{phaseTag}</span> : null}
+                      {g.primaryModel ? <span className="dsh-taskm-pill" title={g.primaryModel}>{shortModelName(g.primaryModel)}</span> : null}
+                      {g.primaryTestModel ? <span className="dsh-taskm-pill" title={g.primaryTestModel}>{`→ ${shortModelName(g.primaryTestModel)}`}</span> : null}
+                    </div>
+                  </div>
+                  <span className="dsh-taskm-goal-badge" data-goal-status={g.status} data-goal-phase={g.activePhase}>{phaseTag ?? goalStatusLabel(t, g.status)}</span>
+                  <div className="dsh-taskm-bar-wrap" role="progressbar" aria-valuenow={g.progressPct} aria-valuemin={0} aria-valuemax={100}>
+                    <div className="dsh-taskm-bar-track"><div className={isIndet ? 'dsh-taskm-bar-fill is-indeterminate' : 'dsh-taskm-bar-fill'} data-goal-status={g.status} data-goal-phase={g.activePhase} style={isIndet ? undefined : { width: `${g.progressPct}%` }} /></div>
+                    <span className="dsh-taskm-bar-pct">{isIndet ? '···' : `${g.progressPct}%`}</span>
+                  </div>
+                  <span className="dsh-taskm-chart-stage" title={g.stageText}>{g.stageText}</span>
+                  <div className="dsh-taskm-chart-acts">
+                    {g.primaryExecSessionId ? (
+                      <button type="button" className={g.runningCount > 0 && g.activePhase === 'dev' ? 'dsh-taskm-btn dsh-taskm-btn-primary' : 'dsh-taskm-btn'} onClick={() => onOpenSession(g.primaryExecSessionId!)}>{t('openExec')}</button>
+                    ) : g.status === 'empty' ? (
+                      <button type="button" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={busy !== null} onClick={() => { void handleStartGoal(g.goal.id, `startg:${g.goal.id}`) }}>{t('wakeManagerForGoal')}</button>
+                    ) : null}
+                    {g.primaryTestSessionId ? (
+                      <button type="button" data-open-test-session={g.goal.id} className={g.runningCount > 0 && g.activePhase === 'testing' ? 'dsh-taskm-btn dsh-taskm-btn-primary' : 'dsh-taskm-btn'} onClick={() => onOpenSession(g.primaryTestSessionId!)}>{t('openTest')}</button>
+                    ) : null}
+                    {g.status === 'paused' ? (
+                      <button type="button" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void runGraphAction({ action: 'resume', goalId: g.goal.id }, `resume:${g.goal.id}`) }}>{t('resumeTask')}</button>
+                    ) : g.status !== 'accepted' && g.status !== 'awaiting-acceptance' ? (
+                      <button type="button" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void runGraphAction({ action: 'pause', goalId: g.goal.id }, `pause:${g.goal.id}`) }}>{t('pauseTask')}</button>
+                    ) : null}
                   </div>
                 </div>
-                <span className="dsh-taskm-goal-badge" data-goal-status={g.status}>{goalStatusLabel(t, g.status)}</span>
-                <div className="dsh-taskm-bar-wrap" role="progressbar" aria-valuenow={g.progressPct} aria-valuemin={0} aria-valuemax={100}>
-                  <div className="dsh-taskm-bar-track"><div className="dsh-taskm-bar-fill" data-goal-status={g.status} style={{ width: `${g.progressPct}%` }} /></div>
-                  <span className="dsh-taskm-bar-pct">{`${g.progressPct}%`}</span>
-                </div>
-                <span className="dsh-taskm-chart-stage" title={g.stageText}>{g.stageText}</span>
-                <div className="dsh-taskm-chart-acts">
-                  {g.primaryExecSessionId ? (
-                    <button type="button" className="dsh-taskm-btn" onClick={() => onOpenSession(g.primaryExecSessionId!)}>{t('openExec')}</button>
-                  ) : g.status === 'empty' ? (
-                    <button type="button" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={busy !== null} onClick={() => { void handleStartGoal(g.goal.id, `startg:${g.goal.id}`) }}>{t('wakeManagerForGoal')}</button>
-                  ) : null}
-                  {g.status === 'paused' ? (
-                    <button type="button" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void runGraphAction({ action: 'resume', goalId: g.goal.id }, `resume:${g.goal.id}`) }}>{t('resumeTask')}</button>
-                  ) : g.status !== 'accepted' && g.status !== 'awaiting-acceptance' ? (
-                    <button type="button" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void runGraphAction({ action: 'pause', goalId: g.goal.id }, `pause:${g.goal.id}`) }}>{t('pauseTask')}</button>
-                  ) : null}
-                </div>
-              </div>
-            ))
+              )
+            })
           ) : projectTasks.length > 0 ? (
             projectTasks.map((task) => {
               const tl = task.execSessionId ? timeline[task.execSessionId] : undefined
@@ -421,6 +586,40 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
             <div className="dsh-taskm-empty">{t('emptyTasks')}</div>
           )}
         </div>
+        {visibleChartGates.length > 0 ? (
+          <div className="dsh-taskm-chart-gates" data-chart-gates="">
+            <h4 className="dsh-taskm-section-title dsh-taskm-chart-subhead">{t('chartGatesTitle')}</h4>
+            <div className="dsh-taskm-chart-rows">
+              {visibleChartGates.map((gt) => {
+                const gState = gateVisualState(gt)
+                const isAccIndet = gt.acceptanceState === 'running' && gt.acceptanceProgressPct === 0
+                return (
+                  <div key={gt.gate.id} className="dsh-taskm-chart-row" data-chart-gate={gt.gate.id} data-acceptance-state={gt.acceptanceState}>
+                    <div className="dsh-taskm-chart-name">
+                      <button type="button" className="dsh-taskm-link-btn" onClick={() => { setActiveGateId(gt.gate.id); setRejectTargetGoal(null) }}>{gt.gate.title}</button>
+                      <div className="dsh-taskm-meta-row">
+                        <span className="dsh-taskm-pill">{gt.gate.blocking ? t('gateHard') : t('gateSoft')}</span>
+                        {gt.acceptanceModel ? <span className="dsh-taskm-pill" title={gt.acceptanceModel}>{shortModelName(gt.acceptanceModel)}</span> : null}
+                      </div>
+                    </div>
+                    <span className="dsh-taskm-goal-badge" data-gate-state={gState}>{gateStateBadgeLabel(gt, gState)}</span>
+                    <div className="dsh-taskm-bar-wrap" role="progressbar" aria-valuenow={gt.acceptanceProgressPct} aria-valuemin={0} aria-valuemax={100}>
+                      <div className="dsh-taskm-bar-track"><div className={isAccIndet ? 'dsh-taskm-bar-fill is-indeterminate' : 'dsh-taskm-bar-fill'} data-gate-state={gState} style={isAccIndet ? undefined : { width: `${gt.acceptanceProgressPct}%` }} /></div>
+                      <span className="dsh-taskm-bar-pct">{isAccIndet ? '···' : `${gt.acceptanceProgressPct}%`}</span>
+                    </div>
+                    <span className="dsh-taskm-chart-stage" title={gt.acceptanceStageText}>{gt.acceptanceStageText}</span>
+                    <div className="dsh-taskm-chart-acts">
+                      {gt.acceptanceSessionId ? (
+                        <button type="button" data-open-acceptance-session={gt.gate.id} className={gt.acceptanceState === 'running' ? 'dsh-taskm-btn dsh-taskm-btn-primary' : 'dsh-taskm-btn'} onClick={() => onOpenSession(gt.acceptanceSessionId!)}>{t('openAcceptance')}</button>
+                      ) : null}
+                      <button type="button" className={gState === 'ready-human' ? 'dsh-taskm-btn dsh-taskm-btn-primary' : 'dsh-taskm-btn'} onClick={() => { setActiveGateId(gt.gate.id); setRejectTargetGoal(null) }}>{t('openManualGuide')}</button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        ) : null}
       </section>
 
       {activeGoal ? (
@@ -457,21 +656,33 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                 <div className="dsh-taskm-hint-inline">{t('goalNoTasks')}</div>
               ) : (
                 activeGoal.tasks.map((task) => {
-                  const tl = task.execSessionId ? timeline[task.execSessionId] : undefined
+                  const activeSid = task.phase === 'testing' ? (task.testSessionId ?? task.execSessionId) : task.execSessionId
+                  const tl = activeSid ? timeline[activeSid] : undefined
                   const openQ = openQuestions(task)
                   return (
                     <div key={task.id} className="dsh-taskm-q-card" data-goal-task={task.id}>
                       <div className="dsh-taskm-meta-row">
                         <span className="dsh-taskm-badge" data-status={task.status}>{statusLabel(t, task.status)}</span>
+                        {task.phase === 'testing' ? <span className="dsh-taskm-pill" data-phase-pill="testing">{`${t('phaseTesting')}${(task.testRound ?? 0) > 0 ? ` #${task.testRound}` : ''}`}</span> : task.status === 'running' ? <span className="dsh-taskm-pill" data-phase-pill="dev">{t('phaseDev')}</span> : null}
                         <strong>{task.title}</strong>
                         {task.model ? <span className="dsh-taskm-pill" title={task.model}>{shortModelName(task.model)}</span> : null}
+                        {task.testModel ? <span className="dsh-taskm-pill" title={task.testModel}>{`→ ${shortModelName(task.testModel)}`}</span> : null}
                         {tl && tl.total > 0 ? <span className="dsh-taskm-pill">{`${tl.done}/${tl.total}${tl.currentStep ? ` · ${tl.currentStep}` : ''}`}</span> : null}
                       </div>
                       <div className="dsh-taskm-actions">
                         {task.execSessionId ? (
-                          <button type="button" className="dsh-taskm-btn dsh-taskm-btn-primary" onClick={() => onOpenSession(task.execSessionId!)}>{t('openExec')}</button>
+                          <button type="button" className={task.phase !== 'testing' ? 'dsh-taskm-btn dsh-taskm-btn-primary' : 'dsh-taskm-btn'} onClick={() => onOpenSession(task.execSessionId!)}>{t('openExec')}</button>
+                        ) : null}
+                        {task.testSessionId ? (
+                          <button type="button" className={task.phase === 'testing' ? 'dsh-taskm-btn dsh-taskm-btn-primary' : 'dsh-taskm-btn'} onClick={() => onOpenSession(task.testSessionId!)}>{t('openTest')}</button>
                         ) : null}
                         <button type="button" className="dsh-taskm-btn" onClick={() => { setActiveGoalId(null); onSelectTask(task.id) }}>{t('viewList')}</button>
+                        {task.phase === 'testing' && (task.status === 'paused' || task.status === 'waiting') ? (
+                          <button type="button" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void handleTaskStatus(task.id, 'continue_test') }}>{t('continueTest')}</button>
+                        ) : null}
+                        {task.phase === 'testing' && task.status !== 'done' ? (
+                          <button type="button" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void handleTaskStatus(task.id, 'skip_test') }}>{t('skipTest')}</button>
+                        ) : null}
                         {task.status === 'paused' ? (
                           <button type="button" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void handleTaskStatus(task.id, 'resume') }}>{t('resumeTask')}</button>
                         ) : task.status === 'queued' || task.status === 'running' ? (

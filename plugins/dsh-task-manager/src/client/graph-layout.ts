@@ -2,13 +2,15 @@
  * Pure deterministic DAG layout (Kahn longest-path layering), effective node status,
  * acceptance gate aggregation, and read-only official Timeline progress projection.
  */
-import type {
-  AcceptanceGate,
-  GoalNode,
-  ProjectGraph,
-  TaskRecord,
-  TimelineSessionSummary,
-  Translate,
+import {
+  shortModelName,
+  type AcceptanceGate,
+  type AcceptanceState,
+  type GoalNode,
+  type ProjectGraph,
+  type TaskRecord,
+  type TimelineSessionSummary,
+  type Translate,
 } from './model.ts'
 
 export type GoalEffectiveStatus =
@@ -24,9 +26,12 @@ export type GoalEffectiveStatus =
   | 'rejected'
   | 'failed'
 
+export type GoalActivePhase = 'dev' | 'testing' | 'done' | 'idle'
+
 export interface GoalComputed {
   readonly goal: GoalNode
   readonly status: GoalEffectiveStatus
+  readonly activePhase: GoalActivePhase
   readonly tasks: readonly TaskRecord[]
   readonly runningCount: number
   readonly doneCount: number
@@ -34,7 +39,11 @@ export interface GoalComputed {
   readonly progressPct: number
   readonly timeline?: TimelineSessionSummary
   readonly primaryExecSessionId?: string
+  readonly primaryTestSessionId?: string
   readonly primaryModel?: string
+  readonly primaryTestModel?: string
+  readonly testRound: number
+  readonly hasTestCircuitBreak: boolean
   readonly stageText: string
   readonly blockedReason?: string
   readonly rejectedNote?: string
@@ -52,6 +61,14 @@ export interface GateComputed {
   readonly pendingGoalIds: readonly string[]
   readonly totalGoals: number
   readonly satisfied: boolean
+  readonly acceptanceState: AcceptanceState
+  readonly acceptanceSessionId?: string
+  readonly acceptanceModel?: string
+  readonly acceptanceRound: number
+  readonly hasManualGuide: boolean
+  readonly acceptanceTimeline?: TimelineSessionSummary
+  readonly acceptanceProgressPct: number
+  readonly acceptanceStageText: string
   readonly layer: number
   readonly row: number
   readonly x: number
@@ -63,7 +80,7 @@ export interface GraphEdge {
   readonly fromId: string
   readonly toId: string
   readonly pathD: string
-  readonly kind: 'normal' | 'active' | 'blocked' | 'gate'
+  readonly kind: 'normal' | 'active' | 'testing' | 'accepting' | 'done' | 'blocked' | 'gate' | 'rework'
 }
 
 export interface GraphSummaryCounts {
@@ -86,10 +103,10 @@ export interface ProjectGraphLayout {
 
 export const GOAL_RADIUS = 32
 export const GATE_RADIUS = 34
-const COL_GAP = 220
-const ROW_GAP = 148
-const PAD_X = 110
-const PAD_Y = 78
+const COL_GAP = 238
+const ROW_GAP = 186
+const PAD_X = 118
+const PAD_Y = 88
 
 function goalTasksOf(goalId: string, tasks: readonly TaskRecord[]): TaskRecord[] {
   return tasks.filter((t) => t.goalId === goalId)
@@ -244,8 +261,8 @@ export function computeProjectGraphLayout(
     if (bucket.length > maxRows) maxRows = bucket.length
   }
 
-  const width = Math.max(520, PAD_X * 2 + maxLayer * COL_GAP)
-  const height = Math.max(240, PAD_Y * 2 + (maxRows - 1) * ROW_GAP + 46)
+  const width = Math.max(560, PAD_X * 2 + maxLayer * COL_GAP)
+  const height = Math.max(270, PAD_Y * 2 + (maxRows - 1) * ROW_GAP + 68)
   const posOf = new Map<string, { layer: number; row: number; x: number; y: number }>()
   for (const [layer, bucket] of byLayer) {
     const colSpan = (bucket.length - 1) * ROW_GAP
@@ -279,14 +296,29 @@ export function computeProjectGraphLayout(
     const depCheck = depsMetOf(goal, graph, projectTasks)
 
     const primaryTask =
-      tasks.find((x) => x.status === 'running' && x.execSessionId)
-      ?? tasks.find((x) => x.status === 'waiting' && x.execSessionId)
-      ?? tasks.find((x) => x.status === 'paused' && x.execSessionId)
-      ?? tasks.find((x) => x.execSessionId)
+      tasks.find((x) => x.status === 'running' && x.phase === 'testing')
+      ?? tasks.find((x) => x.status === 'running' && x.execSessionId)
+      ?? tasks.find((x) => x.status === 'waiting' && (x.testSessionId || x.execSessionId))
+      ?? tasks.find((x) => x.status === 'paused' && (x.testSessionId || x.execSessionId))
+      ?? tasks.find((x) => x.testSessionId || x.execSessionId)
       ?? tasks[0]
     const primaryExecSessionId = primaryTask?.execSessionId
+    const primaryTestSessionId = primaryTask?.testSessionId ?? tasks.find((x) => x.testSessionId)?.testSessionId
     const primaryModel = primaryTask?.model
-    const tl = primaryExecSessionId ? timeline[primaryExecSessionId] : undefined
+    const primaryTestModel = primaryTask?.testModel ?? tasks.find((x) => x.testModel)?.testModel
+    const testRound = tasks.reduce((mx, x) => Math.max(mx, x.testRound ?? 0), 0)
+    const hasTestCircuitBreak = tasks.some((x) => x.status === 'paused' && x.phase === 'testing' && (x.testRound ?? 0) >= 3)
+    const activePhase: GoalActivePhase = tasks.some((x) => (x.status === 'running' || x.status === 'paused') && x.phase === 'testing')
+      ? 'testing'
+      : runningCount > 0
+        ? 'dev'
+        : done
+          ? 'done'
+          : 'idle'
+    const activeSid = activePhase === 'testing'
+      ? (primaryTestSessionId ?? primaryExecSessionId)
+      : primaryExecSessionId
+    const tl = activeSid ? timeline[activeSid] : undefined
 
     let status: GoalEffectiveStatus
     let blockedReason: string | undefined
@@ -333,18 +365,45 @@ export function computeProjectGraphLayout(
       progressPct = Math.round((doneCount / totalCount) * 100)
     }
 
+    const phasePrefix = activePhase === 'testing'
+      ? `${t('phaseTesting')}${testRound > 0 ? ` #${testRound}` : ''}`
+      : activePhase === 'dev' && testRound > 0
+        ? `${t('pillRework')} #${testRound}`
+        : activePhase === 'dev'
+          ? t('phaseDev')
+          : ''
     let stageText: string
     if (tl !== undefined && tl.total > 0 && (status === 'running' || status === 'waiting' || status === 'rejected' || status === 'paused')) {
-      stageText = tl.currentStep ? `${tl.done}/${tl.total} · ${tl.currentStep}` : `${tl.done}/${tl.total} · ${tl.treeTitle}`
+      const stepBody = tl.currentStep ? `${tl.done}/${tl.total} · ${tl.currentStep}` : `${tl.done}/${tl.total} · ${tl.treeTitle}`
+      stageText = phasePrefix ? `${phasePrefix} · ${stepBody}` : stepBody
     } else if (status === 'accepted') {
       stageText = t('stageAccepted')
     } else if (status === 'awaiting-acceptance') {
-      const gateNames = linkedGates.map((gt) => gt.title).join(' / ')
-      stageText = gateNames ? `${t('stageDoneWaitAccept')} (${gateNames})` : t('stageDoneWaitAccept')
+      const acceptingGate = linkedGates.find((gt) => gt.acceptanceState === 'running')
+      const guideGate = linkedGates.find((gt) => gt.acceptanceState === 'ready-for-human' || gt.manualGuide !== undefined)
+      const blockedGate = linkedGates.find((gt) => gt.acceptanceState === 'blocked')
+      if (acceptingGate) {
+        const accTl = acceptingGate.acceptanceSessionId ? timeline[acceptingGate.acceptanceSessionId] : undefined
+        const step = accTl?.currentStep ? ` · ${accTl.currentStep}` : ''
+        stageText = `${t('accStateRunning')} (${acceptingGate.title})${step}`
+      } else if (guideGate) {
+        stageText = `${t('stageGuideReady')} (${guideGate.title})`
+      } else if (blockedGate) {
+        stageText = `${t('accStateBlocked')} (${blockedGate.title})`
+      } else {
+        const gateNames = linkedGates.map((gt) => gt.title).join(' / ')
+        stageText = gateNames ? `${t('stageDoneWaitAccept')} (${gateNames})` : t('stageDoneWaitAccept')
+      }
     } else if (status === 'running') {
-      stageText = t('stageRunningNoTl')
+      if (activePhase === 'testing') {
+        const m = primaryTestModel ? ` · ${shortModelName(primaryTestModel)}` : ''
+        stageText = `${phasePrefix}${m} · ${t('stageTestingNoTl')}`
+      } else {
+        stageText = phasePrefix ? `${phasePrefix} · ${t('stageRunningNoTl')}` : t('stageRunningNoTl')
+      }
     } else if (status === 'rejected') {
-      stageText = rejectedDecision?.note ?? t('goalRejected')
+      const note = rejectedDecision?.note ?? t('goalRejected')
+      stageText = runningCount > 0 && phasePrefix ? `${phasePrefix} · ${note}` : note
     } else if (status === 'failed') {
       stageText = t('stageFailed')
     } else if (status === 'paused' || status === 'waiting' || status === 'blocked') {
@@ -361,6 +420,7 @@ export function computeProjectGraphLayout(
     return {
       goal,
       status,
+      activePhase,
       tasks,
       runningCount,
       doneCount,
@@ -368,7 +428,11 @@ export function computeProjectGraphLayout(
       progressPct,
       ...(tl !== undefined ? { timeline: tl } : {}),
       ...(primaryExecSessionId !== undefined ? { primaryExecSessionId } : {}),
+      ...(primaryTestSessionId !== undefined ? { primaryTestSessionId } : {}),
       ...(primaryModel !== undefined ? { primaryModel } : {}),
+      ...(primaryTestModel !== undefined ? { primaryTestModel } : {}),
+      testRound,
+      hasTestCircuitBreak,
       stageText,
       ...(blockedReason !== undefined ? { blockedReason } : {}),
       ...(rejectedDecision?.note !== undefined ? { rejectedNote: rejectedDecision.note } : {}),
@@ -389,6 +453,41 @@ export function computeProjectGraphLayout(
       else if (done) readyGoalIds.push(gid)
       else pendingGoalIds.push(gid)
     }
+    const acceptanceState: AcceptanceState = gate.acceptanceState ?? 'idle'
+    const acceptanceSessionId = gate.acceptanceSessionId
+    const acceptanceModel = gate.acceptanceModel
+    const acceptanceRound = gate.acceptanceRound ?? 0
+    const hasManualGuide = gate.manualGuide !== undefined
+    const acceptanceTimeline = acceptanceSessionId ? timeline[acceptanceSessionId] : undefined
+    const allAccepted = gate.goalIds.length > 0 && acceptedGoalIds.length === gate.goalIds.length
+    const acceptanceProgressPct = allAccepted || acceptanceState === 'ready-for-human'
+      ? 100
+      : acceptanceTimeline && acceptanceTimeline.total > 0
+        ? Math.round((acceptanceTimeline.done / acceptanceTimeline.total) * 100)
+        : 0
+    let acceptanceStageText: string
+    if (acceptanceState === 'running') {
+      if (acceptanceTimeline && acceptanceTimeline.total > 0) {
+        acceptanceStageText = acceptanceTimeline.currentStep
+          ? `${acceptanceTimeline.done}/${acceptanceTimeline.total} · ${acceptanceTimeline.currentStep}`
+          : `${acceptanceTimeline.done}/${acceptanceTimeline.total} · ${acceptanceTimeline.treeTitle}`
+      } else {
+        const m = acceptanceModel ? ` (${shortModelName(acceptanceModel)})` : ''
+        acceptanceStageText = `${t('stageAcceptingNoTl')}${m}`
+      }
+    } else if (acceptanceState === 'ready-for-human' || hasManualGuide) {
+      acceptanceStageText = t('stageGuideReady')
+    } else if (acceptanceState === 'rejected') {
+      acceptanceStageText = gate.acceptanceLastNote ?? `${t('accStateRejected')}${acceptanceRound > 0 ? ` #${acceptanceRound}` : ''}`
+    } else if (acceptanceState === 'blocked') {
+      acceptanceStageText = gate.acceptanceLastNote ?? t('accStateBlocked')
+    } else if (allAccepted) {
+      acceptanceStageText = t('stageAccepted')
+    } else if (readyGoalIds.length > 0) {
+      acceptanceStageText = `${t('gateReadyPrefix')} ${readyGoalIds.length}/${gate.goalIds.length}`
+    } else {
+      acceptanceStageText = t('gatePendingLabel')
+    }
     const pos = posOf.get(gate.id) ?? { layer: maxLayer, row: 0, x: PAD_X + maxLayer * COL_GAP, y: PAD_Y }
     return {
       gate,
@@ -398,10 +497,20 @@ export function computeProjectGraphLayout(
       pendingGoalIds,
       totalGoals: gate.goalIds.length,
       satisfied: isGateSatisfied(gate, projectTasks),
+      acceptanceState,
+      ...(acceptanceSessionId !== undefined ? { acceptanceSessionId } : {}),
+      ...(acceptanceModel !== undefined ? { acceptanceModel } : {}),
+      acceptanceRound,
+      hasManualGuide,
+      ...(acceptanceTimeline !== undefined ? { acceptanceTimeline } : {}),
+      acceptanceProgressPct,
+      acceptanceStageText,
       ...pos,
     }
   })
 
+  const goalPhaseMap = new Map(goals.map((g) => [g.goal.id, g.activePhase]))
+  const gateStateMap = new Map(gates.map((gt) => [gt.gate.id, gt.acceptanceState]))
   const gateIdSet = new Set(graph.gates.map((g) => g.id))
   const edges: GraphEdge[] = rawEdges.map((edge, idx) => {
     const from = posOf.get(edge.fromId)!
@@ -416,14 +525,40 @@ export function computeProjectGraphLayout(
     const pathD = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
     const fromSt = goalStatusMap.get(edge.fromId)
     const toSt = goalStatusMap.get(edge.toId)
+    const fromPhase = goalPhaseMap.get(edge.fromId)
+    const toPhase = goalPhaseMap.get(edge.toId)
+    const toGateAcc = gateStateMap.get(edge.toId)
     let kind: GraphEdge['kind'] = edge.isGate ? 'gate' : 'normal'
-    if (fromSt === 'failed' || fromSt === 'paused' || fromSt === 'rejected' || toSt === 'blocked') {
+    if (toGateAcc === 'running') {
+      kind = 'accepting'
+    } else if (fromSt === 'failed' || fromSt === 'paused' || toSt === 'blocked' || toGateAcc === 'blocked') {
       kind = 'blocked'
-    } else if (fromSt === 'running' || toSt === 'running' || fromSt === 'accepted' || fromSt === 'awaiting-acceptance') {
+    } else if ((fromPhase === 'testing' && (fromSt === 'running' || fromSt === 'rejected')) || (toPhase === 'testing' && (toSt === 'running' || toSt === 'rejected'))) {
+      kind = 'testing'
+    } else if (fromSt === 'running' || toSt === 'running' || fromSt === 'rejected') {
       kind = 'active'
+    } else if (!edge.isGate && (fromSt === 'accepted' || fromSt === 'awaiting-acceptance')) {
+      kind = 'done'
     }
     return { id: `e-${idx}-${edge.fromId}-${edge.toId}`, fromId: edge.fromId, toId: edge.toId, pathD, kind }
   })
+
+  // Add curved rework return arcs when a Gate has rejected a Goal back to Test -> Dev.
+  for (const gt of gates) {
+    const rejectedSet = new Set(gt.rejectedGoalIds)
+    for (const gid of rejectedSet) {
+      const from = posOf.get(gt.gate.id)
+      const to = posOf.get(gid)
+      if (!from || !to) continue
+      const x1 = from.x - 10
+      const y1 = from.y + GATE_RADIUS + 4
+      const x2 = to.x + 10
+      const y2 = to.y + GOAL_RADIUS + 8
+      const bendY = Math.max(y1, y2) + 42
+      const pathD = `M ${x1} ${y1} C ${x1} ${bendY}, ${x2} ${bendY}, ${x2} ${y2}`
+      edges.push({ id: `e-rework-${gt.gate.id}-${gid}`, fromId: gt.gate.id, toId: gid, pathD, kind: 'rework' })
+    }
+  }
 
   let accepted = 0
   let awaitingAcceptance = 0
