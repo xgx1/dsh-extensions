@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 const DEFAULT_RECONCILE_IDLE_MS: i64 = 180_000;
+const ERROR_RETRY_COOLDOWN_MS: i64 = 15_000;
 const DEFAULT_RECONCILE_LIMIT: usize = 50;
 const EMPTY_GOAL_NUDGE_COOLDOWN_MS: i64 = 600_000;
 const MAX_EMPTY_GOAL_NUDGES_PER_SNAPSHOT: u32 = 2;
@@ -381,6 +382,7 @@ pub struct TaskManagerEngine {
     worktree_lock: tokio::sync::Mutex<()>,
     reconcile_lock: tokio::sync::Mutex<()>,
     empty_goal_nudges: std::sync::Mutex<HashMap<String, EmptyGoalNudgeState>>,
+    errored_sessions: std::sync::Mutex<HashMap<String, (i64, String)>>,
 }
 
 impl TaskManagerEngine {
@@ -395,6 +397,7 @@ impl TaskManagerEngine {
             worktree_lock: tokio::sync::Mutex::new(()),
             reconcile_lock: tokio::sync::Mutex::new(()),
             empty_goal_nudges: std::sync::Mutex::new(HashMap::new()),
+            errored_sessions: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -586,7 +589,13 @@ impl TaskManagerEngine {
                     "模型升级阶梯至少需要配置 2 档模型，才能为测试会话分配严格高于开发会话一档的模型",
                 ));
             }
-            let max_dev_idx = routing.escalation_ladder.len() - 2;
+            // Initial Dev ceiling keeps >= 1 higher tier for Test; once escalated (rework/error failover), allow up to ladder top.
+            let already_escalated = !task.model_history.is_empty() || task.escalation_index > 0;
+            let max_dev_idx = if already_escalated {
+                routing.escalation_ladder.len() - 1
+            } else {
+                routing.escalation_ladder.len() - 2
+            };
             if let Some(explicit) = task.model.as_deref().and_then(|m| split_model_route(m).map(|(p, id)| format!("{p}/{id}"))) {
                 if let Some(pos) = routing.escalation_ladder.iter().position(|r| r == &explicit) {
                     let clamped = pos.min(max_dev_idx);
@@ -684,6 +693,36 @@ impl TaskManagerEngine {
             .unwrap_or(task.escalation_index as usize);
         let next_idx = (cur_idx + 1).min(routing.escalation_ladder.len() - 1);
         Some((routing.escalation_ladder[next_idx].clone(), next_idx as u32))
+    }
+
+    /// Return the next strictly higher model in `escalation_ladder`, or `None` if already at top.
+    fn resolve_strictly_higher_model(&self, current_model: Option<&str>) -> Option<(String, u32)> {
+        let routing = self.store.load_routing().unwrap_or_default();
+        let ladder = &routing.escalation_ladder;
+        if ladder.is_empty() {
+            return None;
+        }
+        let Some(cur) = current_model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return ladder.get(1).map(|m| (m.clone(), 1)).or_else(|| Some((ladder[0].clone(), 0)));
+        };
+        if let Some(pos) = ladder.iter().position(|r| r == cur) {
+            let next = pos + 1;
+            if next < ladder.len() {
+                return Some((ladder[next].clone(), next as u32));
+            }
+            return None;
+        }
+        let top = ladder.len() - 1;
+        if ladder[top] != cur {
+            Some((ladder[top].clone(), top as u32))
+        } else {
+            None
+        }
+    }
+
+    fn model_ladder_rank(&self, route: &str) -> Option<usize> {
+        let routing = self.store.load_routing().unwrap_or_default();
+        routing.escalation_ladder.iter().position(|r| r == route)
     }
 
     pub fn list_graphs(&self, project: Option<&str>) -> Result<Vec<ProjectGraph>> {
@@ -1089,9 +1128,24 @@ impl TaskManagerEngine {
         task_id: &str,
         run_mode_override: Option<RunMode>,
     ) -> Result<StartResult> {
+        self.start_execution_inner_locked(task_id, run_mode_override, false, None, None).await
+    }
+
+    async fn start_execution_inner_locked(
+        &self,
+        task_id: &str,
+        run_mode_override: Option<RunMode>,
+        force_new_session: bool,
+        model_override: Option<(String, u32)>,
+        handoff_note: Option<&str>,
+    ) -> Result<StartResult> {
         let task = self.load_task(task_id)?;
-        if let Some(existing_sid) = task.exec_session_id.clone() {
-            let brief = briefs::execution_brief(&task, true);
+        if !force_new_session && let Some(existing_sid) = task.exec_session_id.clone() {
+            let base_brief = briefs::execution_brief(&task, true);
+            let brief = match handoff_note {
+                Some(note) => format!("{note}\n\n{base_brief}"),
+                None => base_brief,
+            };
             let delivered = self
                 .bridge
                 .deliver_message(DeliverMessageRequest {
@@ -1146,12 +1200,15 @@ impl TaskManagerEngine {
             }
         };
 
-        let (chosen_model, chosen_idx) = match self.resolve_initial_model(&task) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.rollback_worktree(created_worktree).await;
-                return Err(err);
-            }
+        let (chosen_model, chosen_idx) = match model_override {
+            Some((m, idx)) => (Some(m), idx),
+            None => match self.resolve_initial_model(&task) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.rollback_worktree(created_worktree).await;
+                    return Err(err);
+                }
+            },
         };
 
         let created = match self.create_exec_session(&exec_dir).await {
@@ -1172,7 +1229,11 @@ impl TaskManagerEngine {
         prospective.worktree_path = wt_path.clone();
         prospective.exec_session_id = Some(created.session_id.clone());
         prospective.model = chosen_model.clone();
-        let brief = briefs::execution_brief(&prospective, task.status == Status::Failed);
+        let base_brief = briefs::execution_brief(&prospective, task.status == Status::Failed || force_new_session);
+        let brief = match handoff_note {
+            Some(note) => format!("{note}\n\n{base_brief}"),
+            None => base_brief,
+        };
 
         let delivered = match self
             .bridge
@@ -1202,13 +1263,22 @@ impl TaskManagerEngine {
             t.escalation_index = chosen_idx;
             if let Some(ref m) = chosen_model {
                 t.model = Some(m.clone());
-                if t.model_history.is_empty() {
+                if force_new_session {
+                    t.model_history.push(ModelAttempt {
+                        model: m.clone(),
+                        reason: handoff_note.unwrap_or("异常重试超限，升级模型新开会话").chars().take(160).collect(),
+                        at: now_ms(),
+                    });
+                } else if t.model_history.is_empty() {
                     t.model_history.push(ModelAttempt {
                         model: m.clone(),
                         reason: "首次执行".into(),
                         at: now_ms(),
                     });
                 }
+            }
+            if force_new_session {
+                t.auto_retries = 0;
             }
             t.acknowledged = false;
             Ok(())
@@ -1426,25 +1496,52 @@ impl TaskManagerEngine {
         dev_report: Option<&TaskReport>,
         acceptance_feedback: Option<&str>,
     ) -> Result<TaskRecord> {
+        self.launch_or_wake_test_session_inner_locked(task_id, dev_report, acceptance_feedback, false, None, None).await
+    }
+
+    async fn launch_or_wake_test_session_inner_locked(
+        &self,
+        task_id: &str,
+        dev_report: Option<&TaskReport>,
+        acceptance_feedback: Option<&str>,
+        force_new_session: bool,
+        model_override: Option<String>,
+        handoff_note: Option<&str>,
+    ) -> Result<TaskRecord> {
         let task = self.load_task(task_id)?;
-        let test_model = self.resolve_test_model(&task)?;
+        let resolved_model = self.resolve_test_model(&task)?;
+        let test_model = match model_override {
+            Some(m) => m,
+            None => match task.test_model.as_deref() {
+                Some(cur) if self.model_ladder_rank(cur) > self.model_ladder_rank(&resolved_model) => cur.to_string(),
+                _ => resolved_model,
+            },
+        };
         let diff = git::diff_summary(Path::new(&task.directory)).await;
-        let is_followup = task.test_session_id.is_some();
-        let test_sid = match task.test_session_id.clone() {
-            Some(existing) => existing,
-            None => self.create_exec_session(&task.directory).await?.session_id,
+        let is_followup = !force_new_session && task.test_session_id.is_some();
+        let test_sid = if force_new_session {
+            self.create_exec_session(&task.directory).await?.session_id
+        } else {
+            match task.test_session_id.clone() {
+                Some(existing) => existing,
+                None => self.create_exec_session(&task.directory).await?.session_id,
+            }
         };
         let _ = self.apply_session_model(&test_sid, &test_model).await;
         let mut prospective = task.clone();
         prospective.test_session_id = Some(test_sid.clone());
         prospective.test_model = Some(test_model.clone());
-        let brief = briefs::test_session_brief(
+        let base_brief = briefs::test_session_brief(
             &prospective,
             dev_report,
             diff.as_deref(),
             is_followup,
             acceptance_feedback,
         );
+        let brief = match handoff_note {
+            Some(note) => format!("{note}\n\n{base_brief}"),
+            None => base_brief,
+        };
         self.bridge
             .deliver_message(DeliverMessageRequest {
                 session_id: test_sid.clone(),
@@ -1462,6 +1559,9 @@ impl TaskManagerEngine {
             t.test_session_id = Some(test_sid.clone());
             t.test_model = Some(test_model.clone());
             t.test_nudge_count = 0;
+            if force_new_session {
+                t.auto_retries = 0;
+            }
             t.pause_reason = None;
             t.acknowledged = false;
             t.pending_acceptance_feedback = fb_owned.clone();
@@ -2375,6 +2475,7 @@ impl TaskManagerEngine {
                         acceptance_state: AcceptanceState::Idle,
                         acceptance_round: 0,
                         acceptance_nudge_count: 0,
+                        acceptance_auto_retries: 0,
                         acceptance_last_note: None,
                         manual_guide: None,
                         skip_acceptance: gate_in.skip_acceptance.unwrap_or(false),
@@ -2753,6 +2854,18 @@ impl TaskManagerEngine {
     /// Launch or wake the per-gate Acceptance Session (reusing task-exec preset).
     /// Must NOT be called while holding `task_locks`.
     pub async fn start_gate_acceptance(&self, project: &str, gate_id: &str) -> Result<ProjectGraph> {
+        self.start_gate_acceptance_inner(project, gate_id, false, None, None, true).await
+    }
+
+    async fn start_gate_acceptance_inner(
+        &self,
+        project: &str,
+        gate_id: &str,
+        force_new_session: bool,
+        model_override: Option<String>,
+        handoff_note: Option<&str>,
+        reset_retries: bool,
+    ) -> Result<ProjectGraph> {
         let project_root = self.resolve_path(project)?.to_string_lossy().to_string();
         let gid = gate_id.trim();
         let (gate_snapshot, goal_inputs, acc_dir, worktree_notes, unique_dirs, acc_model, is_followup) = {
@@ -2826,8 +2939,15 @@ impl TaskManagerEngine {
             } else {
                 (project_root.clone(), wt_lines)
             };
-            let acc_model = self.resolve_acceptance_model(&gate_tasks);
-            let is_followup = gate.acceptance_session_id.is_some();
+            let resolved_model = self.resolve_acceptance_model(&gate_tasks);
+            let acc_model = match model_override {
+                Some(m) => Some(m),
+                None => match (gate.acceptance_model.as_deref(), resolved_model.as_deref()) {
+                    (Some(cur), Some(res)) if self.model_ladder_rank(cur) > self.model_ladder_rank(res) => Some(cur.to_string()),
+                    _ => resolved_model,
+                },
+            };
+            let is_followup = !force_new_session && gate.acceptance_session_id.is_some();
             (gate, goal_inputs, acc_dir, worktree_notes, dir_order, acc_model, is_followup)
         };
 
@@ -2838,14 +2958,18 @@ impl TaskManagerEngine {
             }
         }
 
-        let acc_sid = match gate_snapshot.acceptance_session_id.clone() {
-            Some(existing) => existing,
-            None => self.create_exec_session(&acc_dir).await?.session_id,
+        let acc_sid = if force_new_session {
+            self.create_exec_session(&acc_dir).await?.session_id
+        } else {
+            match gate_snapshot.acceptance_session_id.clone() {
+                Some(existing) => existing,
+                None => self.create_exec_session(&acc_dir).await?.session_id,
+            }
         };
         if let Some(route) = acc_model.as_deref() {
             let _ = self.apply_session_model(&acc_sid, route).await;
         }
-        let brief = briefs::acceptance_session_brief(
+        let base_brief = briefs::acceptance_session_brief(
             &project_root,
             &gate_snapshot,
             &goal_inputs,
@@ -2853,6 +2977,10 @@ impl TaskManagerEngine {
             &diff_summaries,
             is_followup,
         );
+        let brief = match handoff_note {
+            Some(note) => format!("{note}\n\n{base_brief}"),
+            None => base_brief,
+        };
         self.bridge
             .deliver_message(DeliverMessageRequest {
                 session_id: acc_sid.clone(),
@@ -2872,7 +3000,10 @@ impl TaskManagerEngine {
                 gate.acceptance_model = acc_model.clone();
                 gate.acceptance_state = AcceptanceState::Running;
                 gate.acceptance_nudge_count = 0;
-                gate.acceptance_last_note = None;
+                if reset_retries {
+                    gate.acceptance_auto_retries = 0;
+                }
+                gate.acceptance_last_note = handoff_note.map(|n| n.chars().take(240).collect());
                 gate.updated_at = stamp;
             }
             graph.updated_at = stamp;
@@ -2958,6 +3089,7 @@ impl TaskManagerEngine {
                 let stamp = now_ms();
                 gate.acceptance_state = AcceptanceState::ReadyForHuman;
                 gate.acceptance_nudge_count = 0;
+                gate.acceptance_auto_retries = 0;
                 gate.acceptance_last_note = summary_opt.clone();
                 gate.manual_guide = Some(guide.clone());
                 gate.updated_at = stamp;
@@ -3078,6 +3210,7 @@ impl TaskManagerEngine {
             if gate.acceptance_round >= MAX_ACCEPTANCE_ROUNDS {
                 gate.acceptance_state = AcceptanceState::Blocked;
                 gate.acceptance_nudge_count = 0;
+                gate.acceptance_auto_retries = 0;
                 gate.acceptance_last_note = Some(format!(
                     "验收打回达到外环上限（{} 轮），已暂停等待人工介入：{combined_note}",
                     MAX_ACCEPTANCE_ROUNDS
@@ -3091,6 +3224,7 @@ impl TaskManagerEngine {
                 let round = gate.acceptance_round;
                 gate.acceptance_state = AcceptanceState::Rejected;
                 gate.acceptance_nudge_count = 0;
+                gate.acceptance_auto_retries = 0;
                 gate.acceptance_last_note = Some(combined_note);
                 for (gid, reason) in &clean_rejects {
                     gate.decisions.insert(
@@ -3503,6 +3637,7 @@ impl TaskManagerEngine {
                     gate.acceptance_state = AcceptanceState::Idle;
                     gate.acceptance_round = 0;
                     gate.acceptance_nudge_count = 0;
+                    gate.acceptance_auto_retries = 0;
                     gate.acceptance_last_note = Some(format!("人工验收打回：{note}"));
                     gate.updated_at = stamp;
                     let gate_title = gate.title.clone();
@@ -3617,6 +3752,7 @@ impl TaskManagerEngine {
                     gate.manual_guide = None;
                     gate.acceptance_round = gate.acceptance_round.saturating_sub(1);
                     gate.acceptance_nudge_count = 0;
+                    gate.acceptance_auto_retries = 0;
                     gate.acceptance_state = AcceptanceState::Idle;
                     gate.acceptance_last_note = None;
                     gate.updated_at = now_ms();
@@ -3654,6 +3790,7 @@ impl TaskManagerEngine {
                     let gids = gate.goal_ids.clone();
                     gate.acceptance_state = AcceptanceState::ReadyForHuman;
                     gate.acceptance_nudge_count = 0;
+                    gate.acceptance_auto_retries = 0;
                     gate.acceptance_last_note = Some("用户操作：跳过自动验收会话，直接进入人工验收".into());
                     gate.updated_at = now_ms();
                     graph.updated_at = gate.updated_at;
@@ -3916,8 +4053,15 @@ impl TaskManagerEngine {
                 task.updated_at
             };
 
-            let elapsed = now.saturating_sub(last_activity);
-            if idle_threshold > 0 && elapsed <= idle_threshold {
+            let err_info = active_sid.and_then(|s| self.peek_session_error(s));
+            let effective_idle = if err_info.is_some() && idle_threshold > 0 {
+                idle_threshold.min(ERROR_RETRY_COOLDOWN_MS)
+            } else {
+                idle_threshold
+            };
+            let effective_last = err_info.as_ref().map(|(at, _)| last_activity.max(*at)).unwrap_or(last_activity);
+            let elapsed = now.saturating_sub(effective_last);
+            if effective_idle > 0 && elapsed <= effective_idle {
                 continue;
             }
 
@@ -3928,51 +4072,266 @@ impl TaskManagerEngine {
             if fresh.status != Status::Running {
                 continue;
             }
+            let err_note = err_info.as_ref().map(|(_, m)| m.as_str()).unwrap_or("会话中断或长时间无活动");
 
             if fresh.auto_retries < MAX_AUTO_RETRIES {
+                let attempt = fresh.auto_retries + 1;
+                if let Some(sid) = active_sid {
+                    self.clear_session_error(sid);
+                }
                 if self
                     .store
                     .mutate_task(&fresh.id, |t| {
-                        t.auto_retries += 1;
+                        t.auto_retries = attempt;
                         Ok(())
                     })
                     .is_ok()
                 {
+                    let retry_note = format!("【自动重试 {attempt}/{MAX_AUTO_RETRIES}】上一轮异常结束（{err_note}），请接着已完成进度继续执行并提交正式汇报。");
                     let retry_ok = if fresh.phase == TaskPhase::Testing {
-                        self.launch_or_wake_test_session_locked(
+                        self.launch_or_wake_test_session_inner_locked(
                             &fresh.id,
                             fresh.report.as_ref(),
                             fresh.pending_acceptance_feedback.as_deref(),
+                            false,
+                            None,
+                            Some(&retry_note),
                         )
                         .await
                         .is_ok()
                     } else {
-                        self.start_execution_locked(&fresh.id, None).await.is_ok()
+                        self.start_execution_inner_locked(&fresh.id, None, false, None, Some(&retry_note))
+                            .await
+                            .is_ok()
                     };
                     if retry_ok {
                         retried += 1;
                     }
                 }
             } else {
-                let reason = format!(
-                    "执行会话长时间无活动且已达自动重试上限（{} 次），已标记失败，请人工检查后重试。",
-                    MAX_AUTO_RETRIES
-                );
-                if self
-                    .store
-                    .mutate_task(&fresh.id, |t| {
-                        t.status = Status::Failed;
-                        t.acknowledged = false;
-                        t.push_report(TaskReport {
-                            text: reason,
-                            at: now_ms(),
-                            evidence: None,
-                            status: Some("failed".to_string()),
-                        });
-                        Ok(())
-                    })
-                    .is_ok()
+                let cur_model = if fresh.phase == TaskPhase::Testing {
+                    fresh.test_model.as_deref()
+                } else {
+                    fresh.model.as_deref()
+                };
+                if let Some((next_model, next_idx)) = self.resolve_strictly_higher_model(cur_model) {
+                    if let Some(sid) = active_sid {
+                        self.clear_session_error(sid);
+                    }
+                    let prev_label = cur_model.unwrap_or("原模型");
+                    let handoff = format!(
+                        "【异常升级交接】上一模型（{prev_label}）在原会话连续重试 {MAX_AUTO_RETRIES} 次仍未恢复（{err_note}），已自动升级切换至 `{next_model}` 并新开会话接力。请先核查当前工作目录已有进度与改动，避免重复劳动，接着完成剩余工作并调用正式工具回报。"
+                    );
+                    let escalated_ok = if fresh.phase == TaskPhase::Testing {
+                        self.launch_or_wake_test_session_inner_locked(
+                            &fresh.id,
+                            fresh.report.as_ref(),
+                            fresh.pending_acceptance_feedback.as_deref(),
+                            true,
+                            Some(next_model),
+                            Some(&handoff),
+                        )
+                        .await
+                        .is_ok()
+                    } else {
+                        self.start_execution_inner_locked(
+                            &fresh.id,
+                            None,
+                            true,
+                            Some((next_model, next_idx)),
+                            Some(&handoff),
+                        )
+                        .await
+                        .is_ok()
+                    };
+                    if escalated_ok {
+                        retried += 1;
+                    }
+                } else {
+                    let reason = format!(
+                        "执行会话在最高档模型（{}）连续重试 {} 次仍失败（{}），已标记失败，请人工检查后重试。",
+                        cur_model.unwrap_or("默认模型"),
+                        MAX_AUTO_RETRIES,
+                        err_note
+                    );
+                    if self
+                        .store
+                        .mutate_task(&fresh.id, |t| {
+                            t.status = Status::Failed;
+                            t.acknowledged = false;
+                            t.push_report(TaskReport {
+                                text: reason,
+                                at: now_ms(),
+                                evidence: None,
+                                status: Some("failed".to_string()),
+                            });
+                            Ok(())
+                        })
+                        .is_ok()
+                    {
+                        failed += 1;
+                    }
+                }
+            }
+        }
+
+        // Also reconcile Running Acceptance Gate sessions: retry 3 times -> escalate to next higher model in a brand-new session -> Blocked at ladder top.
+        let running_gates: Vec<(String, AcceptanceGate)> = self
+            .store
+            .list_graphs()
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|g| {
+                let proj = g.project;
+                g.gates
+                    .into_iter()
+                    .filter(|gt| gt.acceptance_state == AcceptanceState::Running)
+                    .map(move |gt| (proj.clone(), gt))
+            })
+            .take(max_scan)
+            .collect();
+
+        for (project_root, gate) in running_gates {
+            scanned += 1;
+            let acc_sid = gate.acceptance_session_id.as_deref();
+            let last_activity = if let Some(sid) = acc_sid {
+                let probe = match self.bridge.probe_session(sid.to_string()).await {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                if probe.live && probe.status.as_deref() != Some("idle") {
+                    continue;
+                }
+                if let Ok(phase) = self.bridge.get_goal_phase(sid.to_string()).await
+                    && resume::goal_blocks_resume(phase.as_deref())
                 {
+                    continue;
+                }
+                probe.last_activity_ms.unwrap_or(gate.updated_at)
+            } else {
+                gate.updated_at
+            };
+            let err_info = acc_sid.and_then(|s| self.peek_session_error(s));
+            let effective_idle = if err_info.is_some() && idle_threshold > 0 {
+                idle_threshold.min(ERROR_RETRY_COOLDOWN_MS)
+            } else {
+                idle_threshold
+            };
+            let effective_last = err_info.as_ref().map(|(at, _)| last_activity.max(*at)).unwrap_or(last_activity);
+            let elapsed = now.saturating_sub(effective_last);
+            if effective_idle > 0 && elapsed <= effective_idle {
+                continue;
+            }
+            let err_note = err_info
+                .as_ref()
+                .map(|(_, m)| m.as_str())
+                .or(gate.acceptance_last_note.as_deref())
+                .unwrap_or("验收会话中断或长时间无活动");
+            let gate_id = gate.id.clone();
+            let gate_title = gate.title.clone();
+            let cur_model = gate.acceptance_model.clone();
+
+            enum GateReconcileAction {
+                Skip,
+                RetrySame(u32),
+                EscalateNew(String),
+                BlockAtTop(Vec<String>),
+            }
+
+            let action = {
+                let _graph_guard = self.graph_locks.lock(&project_root).await;
+                let Ok(Some(mut fg_graph)) = self.store.get_graph(&project_root) else {
+                    continue;
+                };
+                let Some(fg) = fg_graph.gates.iter_mut().find(|x| x.id == gate_id) else {
+                    continue;
+                };
+                if fg.acceptance_state != AcceptanceState::Running {
+                    GateReconcileAction::Skip
+                } else if fg.acceptance_auto_retries < MAX_AUTO_RETRIES {
+                    fg.acceptance_auto_retries += 1;
+                    let attempt = fg.acceptance_auto_retries;
+                    fg.acceptance_last_note = Some(format!("验收会话异常中断，自动第 {attempt}/{MAX_AUTO_RETRIES} 次重试（{err_note}）"));
+                    fg.updated_at = now_ms();
+                    fg_graph.updated_at = fg.updated_at;
+                    let _ = self.store.upsert_graph(&fg_graph);
+                    GateReconcileAction::RetrySame(attempt)
+                } else if let Some((next_model, _)) = self.resolve_strictly_higher_model(fg.acceptance_model.as_deref()) {
+                    GateReconcileAction::EscalateNew(next_model)
+                } else {
+                    let gids = fg.goal_ids.clone();
+                    fg.acceptance_state = AcceptanceState::Blocked;
+                    fg.acceptance_auto_retries = 0;
+                    fg.acceptance_last_note = Some(format!(
+                        "验收会话在最高档模型（{}）连续重试 {} 次仍失败（{}），已暂停等待人工处理",
+                        fg.acceptance_model.as_deref().unwrap_or("默认模型"),
+                        MAX_AUTO_RETRIES,
+                        err_note
+                    ));
+                    fg.updated_at = now_ms();
+                    fg_graph.updated_at = fg.updated_at;
+                    let _ = self.store.upsert_graph(&fg_graph);
+                    GateReconcileAction::BlockAtTop(gids)
+                }
+            };
+
+            match action {
+                GateReconcileAction::Skip => {}
+                GateReconcileAction::RetrySame(attempt) => {
+                    if let Some(sid) = acc_sid {
+                        self.clear_session_error(sid);
+                    }
+                    let retry_note = format!("【验收自动重试 {attempt}/{MAX_AUTO_RETRIES}】上一轮验收异常中断（{err_note}），请接着已有核查进度继续完成逐模块冒烟，并调用 task_acceptance_submit 提交正式裁决与 6 字段人工测试文档。");
+                    if self
+                        .start_gate_acceptance_inner(&project_root, &gate_id, false, None, Some(&retry_note), false)
+                        .await
+                        .is_ok()
+                    {
+                        retried += 1;
+                    }
+                }
+                GateReconcileAction::EscalateNew(next_model) => {
+                    if let Some(sid) = acc_sid {
+                        self.clear_session_error(sid);
+                    }
+                    let prev_label = cur_model.as_deref().unwrap_or("原验收模型");
+                    let handoff = format!(
+                        "【验收异常升级交接】上一验收模型（{prev_label}）在原会话连续重试 {MAX_AUTO_RETRIES} 次仍未恢复（{err_note}），已自动升级切换至 `{next_model}` 并新开验收会话接力。请检查项目现有改动与服务状态，逐模块完成冒烟验证并调用 task_acceptance_submit 提交正式裁决与 6 字段人工测试文档。"
+                    );
+                    if self
+                        .start_gate_acceptance_inner(&project_root, &gate_id, true, Some(next_model), Some(&handoff), true)
+                        .await
+                        .is_ok()
+                    {
+                        retried += 1;
+                    }
+                }
+                GateReconcileAction::BlockAtTop(gids) => {
+                    if let Some(sid) = acc_sid {
+                        self.clear_session_error(sid);
+                    }
+                    if let Ok(tasks) = self.store.list_tasks()
+                        && let Some(tid) = tasks
+                            .into_iter()
+                            .find(|tk| tk.project == project_root && tk.goal_id.as_deref().is_some_and(|gid| gids.iter().any(|x| x == gid)))
+                            .map(|tk| tk.id)
+                    {
+                        let _tg = self.task_locks.lock(&tid).await;
+                        let _ = self.store.mutate_task(&tid, |rec| {
+                            rec.status = Status::Paused;
+                            rec.pause_reason = Some(format!("验收圈「{gate_title}」在最高档模型重试上限后仍失败，等待人工介入"));
+                            rec.acknowledged = false;
+                            rec.questions.push(TaskQuestion {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                text: format!("[验收会话无结论] 验收圈「{gate_title}」在最高档模型连续重试 {MAX_AUTO_RETRIES} 次仍失败（{err_note}）。"),
+                                recommendation: Some("检查服务端或验收会话后，点击「重跑验收」或「跳过自动验收」".into()),
+                                blocking: true,
+                                at: now_ms(),
+                                answer: None,
+                            });
+                            Ok(())
+                        });
+                    }
                     failed += 1;
                 }
             }
@@ -4097,17 +4456,22 @@ impl TaskManagerEngine {
         let decision = resume::decide_session_event(origin, event_type, reason);
         match decision {
             EventDecision::Kept => {
+                self.clear_session_error(sid);
                 self.store.track_turn(sid)?;
                 self.reopen_tasks_for_active_session(sid);
             }
             EventDecision::Dropped => {
                 let started_at = self.store.get_turn_started_at(sid).ok().flatten().unwrap_or(0);
                 self.store.drop_turn(sid)?;
-                if event_type == "turn/end" && Self::is_completed_turn_reason(reason) {
-                    let raw = reply_text.map(str::trim).filter(|s| !s.is_empty());
-                    let handled_verdict = self.handle_missing_verdict_on_turn_end(sid, started_at, raw).await;
-                    if !handled_verdict && let Some(text) = raw {
-                        self.capture_turn_end_reply(sid, started_at, text);
+                if event_type == "turn/end" {
+                    if Self::is_error_turn_reason(reason) {
+                        self.record_session_error(sid, reason).await;
+                    } else if Self::is_completed_turn_reason(reason) {
+                        let raw = reply_text.map(str::trim).filter(|s| !s.is_empty());
+                        let handled_verdict = self.handle_missing_verdict_on_turn_end(sid, started_at, raw).await;
+                        if !handled_verdict && let Some(text) = raw {
+                            self.capture_turn_end_reply(sid, started_at, text);
+                        }
                     }
                 }
             }
@@ -4277,6 +4641,81 @@ impl TaskManagerEngine {
             }
         }
         handled
+    }
+
+    fn is_error_turn_reason(reason: Option<&Value>) -> bool {
+        match reason {
+            Some(Value::String(s)) => matches!(s.as_str(), "error" | "failed" | "timeout"),
+            Some(Value::Object(map)) => {
+                matches!(map.get("kind").and_then(Value::as_str), Some("error" | "failed" | "timeout"))
+                    || map.get("error").is_some_and(|v| !v.is_null())
+            }
+            _ => false,
+        }
+    }
+
+    fn extract_turn_error_text(reason: Option<&Value>) -> String {
+        if let Some(Value::Object(map)) = reason {
+            if let Some(err_obj) = map.get("error").and_then(Value::as_object) {
+                let code = err_obj.get("code").and_then(Value::as_str).unwrap_or("").trim();
+                let msg = err_obj.get("message").and_then(Value::as_str).unwrap_or("").trim();
+                let joined = match (code.is_empty(), msg.is_empty()) {
+                    (false, false) => format!("{code}: {msg}"),
+                    (false, true) => code.to_string(),
+                    (true, false) => msg.to_string(),
+                    (true, true) => String::new(),
+                };
+                if !joined.is_empty() {
+                    return joined.chars().take(240).collect();
+                }
+            }
+            if let Some(msg) = map.get("message").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return msg.chars().take(240).collect();
+            }
+            if let Some(kind) = map.get("kind").and_then(Value::as_str) {
+                return kind.to_string();
+            }
+        }
+        "服务端报错中断".to_string()
+    }
+
+    fn peek_session_error(&self, session_id: &str) -> Option<(i64, String)> {
+        self.errored_sessions.lock().ok().and_then(|m| m.get(session_id).cloned())
+    }
+
+    fn clear_session_error(&self, session_id: &str) {
+        if let Ok(mut m) = self.errored_sessions.lock() {
+            m.remove(session_id);
+        }
+    }
+
+    async fn record_session_error(&self, session_id: &str, reason: Option<&Value>) {
+        let msg = Self::extract_turn_error_text(reason);
+        if let Ok(mut m) = self.errored_sessions.lock() {
+            m.insert(session_id.to_string(), (now_ms(), msg.clone()));
+        }
+        if let Ok(graphs) = self.store.list_graphs() {
+            for g in graphs {
+                let Some(gate_id) = g
+                    .gates
+                    .iter()
+                    .find(|gt| gt.acceptance_session_id.as_deref() == Some(session_id) && gt.acceptance_state == AcceptanceState::Running)
+                    .map(|gt| gt.id.clone())
+                else {
+                    continue;
+                };
+                let _guard = self.graph_locks.lock(&g.project).await;
+                if let Ok(Some(mut fg)) = self.store.get_graph(&g.project)
+                    && let Some(gate) = fg.gates.iter_mut().find(|gt| gt.id == gate_id)
+                    && gate.acceptance_state == AcceptanceState::Running
+                {
+                    gate.acceptance_last_note = Some(format!("服务端报错中断，等待自动重试：{msg}"));
+                    gate.updated_at = now_ms();
+                    fg.updated_at = gate.updated_at;
+                    let _ = self.store.upsert_graph(&fg);
+                }
+            }
+        }
     }
 
     fn is_completed_turn_reason(reason: Option<&Value>) -> bool {
@@ -4887,7 +5326,18 @@ mod tests {
         let (ok2, bad2) = engine.scan_inbox().await.unwrap();
         assert_eq!((ok2, bad2), (0, 0));
 
-        // Reconcile retries up to MAX_AUTO_RETRIES=2 then marks Failed.
+        // Configure a 2-tier ladder: tier 0 retries 3x on same session -> 4th escalates to tier 1 in a BRAND-NEW session -> 3 more retries -> marks Failed at ladder top.
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some("sensenova/deepseek-flash".into()),
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec![
+                    "sensenova/deepseek-flash".into(),
+                    "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
+                ],
+            })
+            .unwrap();
         let proj = tmp.path().join("rproj");
         let started = engine
             .create_task(
@@ -4909,13 +5359,35 @@ mod tests {
             )
             .await
             .unwrap();
+        let orig_sid = started.exec_session_id.clone().unwrap();
+        assert_eq!(started.model.as_deref(), Some("sensenova/deepseek-flash"));
 
-        let r1 = engine.reconcile(Some(0), None).await.unwrap();
-        assert_eq!((r1.scanned, r1.retried, r1.failed), (1, 1, 0));
-        let r2 = engine.reconcile(Some(0), None).await.unwrap();
-        assert_eq!((r2.scanned, r2.retried, r2.failed), (1, 1, 0));
-        let r3 = engine.reconcile(Some(0), None).await.unwrap();
-        assert_eq!((r3.scanned, r3.retried, r3.failed), (1, 0, 1));
+        // Retries 1..=3 stay on original session & model.
+        for expect_retry in 1..=3u32 {
+            let r = engine.reconcile(Some(0), None).await.unwrap();
+            assert_eq!((r.scanned, r.retried, r.failed), (1, 1, 0));
+            let t = engine.load_task(&started.id).unwrap();
+            assert_eq!(t.auto_retries, expect_retry);
+            assert_eq!(t.exec_session_id.as_deref(), Some(orig_sid.as_str()));
+        }
+        // 4th reconcile escalates to next higher model in a BRAND-NEW session and resets auto_retries to 0.
+        let r_esc = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r_esc.scanned, r_esc.retried, r_esc.failed), (1, 1, 0));
+        let escalated = engine.load_task(&started.id).unwrap();
+        assert_eq!(escalated.status, Status::Running);
+        assert_eq!(escalated.auto_retries, 0);
+        assert_eq!(escalated.model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+        assert_ne!(escalated.exec_session_id.as_deref(), Some(orig_sid.as_str()));
+        let esc_sid = escalated.exec_session_id.clone().unwrap();
+        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == esc_sid && m.text.contains("异常升级交接")));
+
+        // At ladder top: 3 more retries then 4th marks Failed.
+        for _ in 1..=3 {
+            let r = engine.reconcile(Some(0), None).await.unwrap();
+            assert_eq!((r.scanned, r.retried, r.failed), (1, 1, 0));
+        }
+        let r_fail = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r_fail.scanned, r_fail.retried, r_fail.failed), (1, 0, 1));
         let failed_task = engine.load_task(&started.id).unwrap();
         assert_eq!(failed_task.status, Status::Failed);
         assert!(failed_task.report.is_some());
@@ -6257,6 +6729,126 @@ mod tests {
         engine.record_session_event(&acc_sid, None, "turn/end", Some(&completed), Some("仍然忘了调工具")).await.unwrap();
         let g2 = engine.store.get_graph(&proj).unwrap().unwrap();
         assert_eq!(g2.gates[0].acceptance_state, AcceptanceState::Blocked);
+        assert!(engine.store.get_task(&t.id).unwrap().unwrap().has_open_blocking_questions());
+    }
+
+    #[tokio::test]
+    async fn server_error_retries_3_times_then_escalates_new_session_for_test_and_acceptance() {
+        let (tmp, bridge, engine) = make_engine();
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some("sensenova/deepseek-flash".into()),
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec![
+                    "sensenova/deepseek-flash".into(),
+                    "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
+                    "agy-acp/gemini-4-neon".into(),
+                ],
+            })
+            .unwrap();
+        let proj = tmp.path().join("err-escalate-proj").to_string_lossy().to_string();
+        let t = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("报错重试升级".into()),
+                    content: "实现模块".into(),
+                    project: proj.clone(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    skip_test: None,
+                    start_now: true,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let dev_sid = t.exec_session_id.clone().unwrap();
+        let handed = engine
+            .submit_report(&t.id, Status::Done, "开发完成", None, None, Some(&dev_sid))
+            .await
+            .unwrap();
+        let test_sid_1 = handed.task.test_session_id.clone().unwrap();
+        assert_eq!(handed.task.test_model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+
+        // 1. Test Session ends with server error -> 3 retries on test_sid_1 -> 4th opens a BRAND-NEW session on gemini-4-neon!
+        let err_reason = serde_json::json!({ "kind": "error", "error": { "code": "502", "message": "Bad Gateway" } });
+        engine.record_session_event(&test_sid_1, None, "turn/start", None, None).await.unwrap();
+        engine.record_session_event(&test_sid_1, None, "turn/end", Some(&err_reason), None).await.unwrap();
+        for expect_retry in 1..=3u32 {
+            let r = engine.reconcile(Some(0), None).await.unwrap();
+            assert_eq!((r.scanned, r.retried, r.failed), (1, 1, 0));
+            let tk = engine.load_task(&t.id).unwrap();
+            assert_eq!(tk.auto_retries, expect_retry);
+            assert_eq!(tk.test_session_id.as_deref(), Some(test_sid_1.as_str()));
+        }
+        let r_test_esc = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r_test_esc.scanned, r_test_esc.retried, r_test_esc.failed), (1, 1, 0));
+        let tk_esc = engine.load_task(&t.id).unwrap();
+        let test_sid_2 = tk_esc.test_session_id.clone().unwrap();
+        assert_ne!(test_sid_2, test_sid_1, "escalating Test must open a brand-new session");
+        assert_eq!(tk_esc.test_model.as_deref(), Some("agy-acp/gemini-4-neon"));
+        assert_eq!(tk_esc.auto_retries, 0);
+        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == test_sid_2 && m.text.contains("异常升级交接")));
+
+        // 2. Test passes -> enters Acceptance Session; reset ladder with 1 tier above Acceptance so we test Acceptance retry -> escalate -> Blocked!
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some("sensenova/deepseek-flash".into()),
+                acceptance_model: Some("nvidia-nim/moonshotai/kimi-k3.1-pro".into()),
+                ai_auto_select: true,
+                escalation_ladder: vec![
+                    "sensenova/deepseek-flash".into(),
+                    "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
+                    "agy-acp/gemini-4-neon".into(),
+                ],
+            })
+            .unwrap();
+        engine
+            .submit_report(&t.id, Status::Done, "测试通过", None, Some("pass"), Some(&test_sid_2))
+            .await
+            .unwrap();
+        let g0 = engine.store.get_graph(&proj).unwrap().unwrap();
+        let acc_sid_1 = g0.gates[0].acceptance_session_id.clone().unwrap();
+        assert_eq!(g0.gates[0].acceptance_model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+
+        // Acceptance hits server error -> note recorded, 3 retries stay on acc_sid_1
+        engine.record_session_event(&acc_sid_1, None, "turn/start", None, None).await.unwrap();
+        engine.record_session_event(&acc_sid_1, None, "turn/end", Some(&err_reason), None).await.unwrap();
+        let g_err = engine.store.get_graph(&proj).unwrap().unwrap();
+        assert!(g_err.gates[0].acceptance_last_note.as_deref().unwrap_or("").contains("502: Bad Gateway"));
+        for expect_retry in 1..=3u32 {
+            let r = engine.reconcile(Some(0), None).await.unwrap();
+            assert_eq!((r.scanned, r.retried, r.failed), (1, 1, 0));
+            let gx = engine.store.get_graph(&proj).unwrap().unwrap();
+            assert_eq!(gx.gates[0].acceptance_auto_retries, expect_retry);
+            assert_eq!(gx.gates[0].acceptance_session_id.as_deref(), Some(acc_sid_1.as_str()));
+        }
+
+        // 4th reconcile escalates Acceptance to gemini-4-neon in a BRAND-NEW session!
+        let r_acc_esc = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r_acc_esc.scanned, r_acc_esc.retried, r_acc_esc.failed), (1, 1, 0));
+        let g_esc = engine.store.get_graph(&proj).unwrap().unwrap();
+        let acc_sid_2 = g_esc.gates[0].acceptance_session_id.clone().unwrap();
+        assert_ne!(acc_sid_2, acc_sid_1, "escalating Acceptance must open a brand-new session");
+        assert_eq!(g_esc.gates[0].acceptance_model.as_deref(), Some("agy-acp/gemini-4-neon"));
+        assert_eq!(g_esc.gates[0].acceptance_auto_retries, 0);
+        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == acc_sid_2 && m.text.contains("验收异常升级交接")));
+
+        // At ladder top (gemini-4-neon): 3 more retries then 4th marks gate Blocked + attaches blocking question!
+        for _ in 1..=3 {
+            let r = engine.reconcile(Some(0), None).await.unwrap();
+            assert_eq!((r.scanned, r.retried, r.failed), (1, 1, 0));
+        }
+        let r_blk = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r_blk.scanned, r_blk.retried, r_blk.failed), (1, 0, 1));
+        let g_blk = engine.store.get_graph(&proj).unwrap().unwrap();
+        assert_eq!(g_blk.gates[0].acceptance_state, AcceptanceState::Blocked);
         assert!(engine.store.get_task(&t.id).unwrap().unwrap().has_open_blocking_questions());
     }
 }

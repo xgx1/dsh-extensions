@@ -9,7 +9,7 @@ pub const VERSION: &str = "0.8.0";
 pub const GLOBAL_MANAGER_PRESET: &str = "task-console-global";
 pub const PROJECT_MANAGER_PRESET: &str = "task-console-project";
 pub const EXEC_PRESET: &str = "task-exec";
-pub const MAX_AUTO_RETRIES: u32 = 2;
+pub const MAX_AUTO_RETRIES: u32 = 3;
 pub const MAX_CONCURRENT_PER_PROJECT: usize = 3;
 pub const MAX_SIDEBAR_IDS: usize = 500;
 pub const MAX_SESSION_ID_CHARS: usize = 256;
@@ -363,6 +363,8 @@ pub struct AcceptanceGate {
     pub acceptance_round: u32,
     #[serde(default)]
     pub acceptance_nudge_count: u32,
+    #[serde(default)]
+    pub acceptance_auto_retries: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance_last_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
