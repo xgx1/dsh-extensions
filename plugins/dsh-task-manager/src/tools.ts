@@ -1,76 +1,123 @@
 /**
  * dsh-task-manager — model-facing task tools, driven by the Rust core.
  *
- * The 14 definitions (name/description/parameters/output schema/role) come from
- * the Rust core at mount time (including the required top-level `text` output
- * field), so the model sees exactly what the Rust dispatcher validates and
- * returns. Executing a tool is one `tool.call` round trip; the core owns
- * ADR-0003 management/exec partitioning, identity checks, final-review clamping
- * and delivery.
- *
- * ADR-0004: this module is the ONLY place that registers task tools, and it is
- * mounted by the `dsh-task-manager/tools` preset row — never by the host bundle.
+ * Definitions and role filtering (`global` | `project` | `exec` | `general`)
+ * come from the Rust core at mount time via `tool.specs`; executing a tool is
+ * one `tool.call` round trip with `callerSessionId` and `role`.
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { CoreCaller } from './core.ts'
 
-/** Tool execution context slice: the calling agent's session id. */
+export type ToolRole = 'global' | 'project' | 'exec' | 'general'
+
+/** Tool execution context slice: the calling agent session id. */
 export interface ToolExec {
-  agent?: { id: string };
+  agent?: { id: string }
 }
 
 /** Structural slice of the host tools registry this module registers into. */
 export interface ToolsRegistrar {
-  register(definition: unknown): () => void;
+  register(definition: unknown): () => void
 }
 
 /** One tool definition served by the core. */
-interface ToolSpec {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-  outputSchema: Record<string, unknown>;
-  role: 'management' | 'exec';
+export interface ToolSpec {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  outputSchema: Record<string, unknown>
 }
 
-/** One executed call: canonical schema-valid data (including `text`) + rendered text. */
 interface ToolOutput {
-  data: Record<string, unknown>;
-  text: string;
+  data: Record<string, unknown>
 }
 
-/**
- * Register the 14 task tools into the caller-scoped tools registry.
- * @param registrar - the session's tools registry (`ctx.tools`).
- * @param core - the host service or a private client; one `call` round trip each.
- * @param effect - cordis effect scope for the disposers.
- * @returns when every definition is registered.
- */
+/** Adapt standard JSON Schema (from Rust) or DSH Author Schema into DSH ValueSchemaSpec. */
+export function toAuthorValueSchema(raw: unknown): Record<string, unknown> {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { type: 'json' }
+  const obj = raw as Record<string, unknown>
+  if (Array.isArray(obj['oneOf'])) {
+    return { ...obj, oneOf: obj['oneOf'].map((branch) => toAuthorValueSchema(branch)) }
+  }
+  if (obj['type'] === 'array') {
+    const out: Record<string, unknown> = { ...obj }
+    if (obj['items'] !== undefined) out['items'] = toAuthorValueSchema(obj['items'])
+    return out
+  }
+  if (obj['type'] === 'object') {
+    const req = new Set(Array.isArray(obj['required']) ? obj['required'].filter((x): x is string => typeof x === 'string') : [])
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === 'required' || k === 'properties') continue
+      out[k] = v
+    }
+    if (typeof out['additionalProperties'] !== 'boolean') out['additionalProperties'] = true
+    if (obj['properties'] !== null && typeof obj['properties'] === 'object' && !Array.isArray(obj['properties'])) {
+      const props: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(obj['properties'] as Record<string, unknown>)) {
+        const converted = toAuthorValueSchema(v)
+        if (req.has(k)) converted['required'] = true
+        props[k] = converted
+      }
+      out['properties'] = props
+    }
+    return out
+  }
+  return { ...obj }
+}
+
+/** Adapt standard JSON Schema object or existing DSH parameter map into DSH ParameterSchemaSpec. */
+export function toAuthorParamMap(raw: Record<string, unknown>): Record<string, unknown> {
+  if (raw['type'] === 'object' && raw['properties'] !== null && typeof raw['properties'] === 'object' && !Array.isArray(raw['properties'])) {
+    const req = new Set(Array.isArray(raw['required']) ? raw['required'].filter((x): x is string => typeof x === 'string') : [])
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(raw['properties'] as Record<string, unknown>)) {
+      const converted = toAuthorValueSchema(v)
+      if (req.has(k)) converted['required'] = true
+      out[k] = converted
+    }
+    return out
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    out[k] = toAuthorValueSchema(v)
+  }
+  return out
+}
+
+/** Register the role-filtered task tools into the session tools registry and return their names. */
 export async function registerTaskTools(
   registrar: ToolsRegistrar,
   core: CoreCaller,
   effect: (factory: () => () => void, label?: string) => void,
-): Promise<void> {
-  const specs = await core.call<ToolSpec[]>('tool.specs', {});
+  role?: ToolRole,
+): Promise<string[]> {
+  const specs = await core.call<ToolSpec[]>('tool.specs', role === undefined ? {} : { role })
+  const registered: string[] = []
   for (const spec of specs) {
     const definition = defineTool({
       name: spec.name,
       description: spec.description,
-      parameters: spec.parameters as never,
+      parameters: toAuthorParamMap(spec.parameters) as never,
       output: {
-        schema: spec.outputSchema as never,
-        render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: (value as { text: string }).text }],
+        schema: toAuthorValueSchema(spec.outputSchema) as never,
+        render: (_args: unknown, value: unknown) => [
+          { type: 'text' as const, text: String((value as { text?: unknown } | undefined)?.text ?? '') },
+        ],
       },
       execute: async (args: unknown, exec: unknown): Promise<Record<string, unknown>> => {
-        const caller = (exec as ToolExec | undefined)?.agent?.id;
+        const caller = (exec as ToolExec | undefined)?.agent?.id
         const out = await core.call<ToolOutput>('tool.call', {
           name: spec.name,
           args: args ?? {},
           ...(caller === undefined ? {} : { callerSessionId: caller }),
-        });
-        return out.data;
+          ...(role === undefined ? {} : { role }),
+        })
+        return out.data
       },
-    } as never);
-    effect(() => registrar.register(definition), `task-manager: ${spec.name} tool`);
+    } as never)
+    effect(() => registrar.register(definition), `task-manager: ${spec.name} tool`)
+    registered.push(spec.name)
   }
+  return registered
 }

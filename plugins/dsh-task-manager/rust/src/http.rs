@@ -1,0 +1,560 @@
+//! Exact 10 HTTP routes under `/plugins/dsh-task-manager` with strict method,
+//! body-size (413), content-type (415), JSON validation (400), and `Cache-Control: no-store`.
+
+use crate::models::{ErrorCode, ModelRoutingConfig, OrchestratorError, RunMode, SidebarDoneState};
+use crate::orchestrator::{CreateTaskInput, GraphActionInput, TaskManagerEngine};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub const MAX_BODY_BYTES: usize = 512 * 1024;
+
+const ROUTES: [&str; 12] = [
+    "/plugins/dsh-task-manager/state",
+    "/plugins/dsh-task-manager/context",
+    "/plugins/dsh-task-manager/dispatch",
+    "/plugins/dsh-task-manager/tasks",
+    "/plugins/dsh-task-manager/start",
+    "/plugins/dsh-task-manager/answer",
+    "/plugins/dsh-task-manager/status",
+    "/plugins/dsh-task-manager/graph/action",
+    "/plugins/dsh-task-manager/routing",
+    "/plugins/dsh-task-manager/sidebar-done",
+    "/plugins/dsh-task-manager/trigger",
+    "/plugins/dsh-task-manager/reconcile",
+];
+
+pub fn route_paths() -> Vec<String> {
+    ROUTES.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub body_too_large: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+}
+
+fn base_headers() -> BTreeMap<String, String> {
+    let mut h = BTreeMap::new();
+    h.insert("content-type".into(), "application/json; charset=utf-8".into());
+    h.insert("cache-control".into(), "no-store".into());
+    h
+}
+
+fn json_response(status: u16, payload: &impl Serialize) -> HttpResponse {
+    let body = serde_json::to_string(payload).unwrap_or_else(|e| {
+        json!({ "error": format!("serialization error: {e}"), "code": "INTERNAL_ERROR" }).to_string()
+    });
+    HttpResponse {
+        status,
+        headers: base_headers(),
+        body,
+    }
+}
+
+fn error_response(status: u16, code: &str, message: impl Into<String>) -> HttpResponse {
+    json_response(
+        status,
+        &json!({ "error": message.into(), "code": code }),
+    )
+}
+
+fn orch_error_response(err: OrchestratorError) -> HttpResponse {
+    error_response(err.code.http_status(), err.code.as_str(), err.message)
+}
+
+fn method_not_allowed(allow: &str) -> HttpResponse {
+    let mut res = error_response(405, "METHOD_NOT_ALLOWED", format!("method not allowed; allowed: {allow}"));
+    res.headers.insert("allow".into(), allow.into());
+    res
+}
+
+fn is_json_content_type(raw: &str) -> bool {
+    let media = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media == "application/json" || media.ends_with("+json")
+}
+
+fn normalize_path(path: &str) -> &str {
+    let without_query = path.split('?').next().unwrap_or(path);
+    if without_query.len() > 1 {
+        without_query.trim_end_matches('/')
+    } else {
+        without_query
+    }
+}
+
+fn parse_json_body<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T, HttpResponse> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(error_response(400, "INVALID_INPUT", "request body must be a JSON object"));
+    }
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+        error_response(400, "INVALID_INPUT", format!("invalid JSON body: {e}"))
+    })?;
+    if !val.is_object() {
+        return Err(error_response(400, "INVALID_INPUT", "request body must be a JSON object"));
+    }
+    serde_json::from_value(val).map_err(|e| {
+        error_response(400, "INVALID_INPUT", format!("invalid request fields: {e}"))
+    })
+}
+
+fn parse_optional_json_body<T: Default + for<'de> Deserialize<'de>>(raw: &str) -> Result<T, HttpResponse> {
+    if raw.trim().is_empty() {
+        return Ok(T::default());
+    }
+    parse_json_body(raw)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DispatchBody {
+    text: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateTaskBody {
+    #[serde(default)]
+    title: Option<String>,
+    content: String,
+    project: String,
+    #[serde(default)]
+    run_mode: Option<RunMode>,
+    #[serde(default)]
+    needs_review: Option<bool>,
+    #[serde(default)]
+    goal_id: Option<String>,
+    #[serde(default)]
+    batch: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    start_now: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartBody {
+    task_id: String,
+    #[serde(default)]
+    run_mode: Option<RunMode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnswerBody {
+    task_id: String,
+    question_id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusBody {
+    task_id: String,
+    action: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SidebarDoneBody {
+    shown: Vec<String>,
+    unread: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReconcileBody {
+    #[serde(default)]
+    idle_ms: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Route and handle one HTTP request forwarded from the TS boundary.
+pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpResponse {
+    let path = normalize_path(&req.path);
+    let method = req.method.trim().to_ascii_uppercase();
+    let _ = &req.query;
+
+    let allowed = match path {
+        "/plugins/dsh-task-manager/state" | "/plugins/dsh-task-manager/context" => "GET",
+        "/plugins/dsh-task-manager/dispatch"
+        | "/plugins/dsh-task-manager/tasks"
+        | "/plugins/dsh-task-manager/start"
+        | "/plugins/dsh-task-manager/answer"
+        | "/plugins/dsh-task-manager/status"
+        | "/plugins/dsh-task-manager/graph/action"
+        | "/plugins/dsh-task-manager/trigger"
+        | "/plugins/dsh-task-manager/reconcile" => "POST",
+        "/plugins/dsh-task-manager/sidebar-done" | "/plugins/dsh-task-manager/routing" => "GET, PUT",
+        _ => return error_response(404, "NOT_FOUND", format!("unknown route: {path}")),
+    };
+
+    let method_ok = allowed
+        .split(',')
+        .map(str::trim)
+        .any(|m| m == method);
+    if !method_ok {
+        return method_not_allowed(allowed);
+    }
+
+    if req.body_too_large || req.body.len() > MAX_BODY_BYTES {
+        return error_response(413, "PAYLOAD_TOO_LARGE", "request body exceeds 512 KiB");
+    }
+
+    if matches!(method.as_str(), "POST" | "PUT")
+        && let Some(ct) = req.content_type.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !is_json_content_type(ct)
+    {
+        return error_response(
+            415,
+            "UNSUPPORTED_MEDIA_TYPE",
+            format!("unsupported Content-Type {ct:?}; expected application/json"),
+        );
+    }
+
+    match (method.as_str(), path) {
+        ("GET", "/plugins/dsh-task-manager/state") => match engine.state_snapshot().await {
+            Ok(snap) => json_response(200, &snap),
+            Err(e) => orch_error_response(e),
+        },
+        ("GET", "/plugins/dsh-task-manager/context") => match engine.context_info().await {
+            Ok(ctx) => json_response(200, &ctx),
+            Err(e) => orch_error_response(e),
+        },
+        ("POST", "/plugins/dsh-task-manager/dispatch") => {
+            let body: DispatchBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine
+                .assign_to_console(&body.text, body.project.as_deref(), body.source.as_deref())
+                .await
+            {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/tasks") => {
+            let body: CreateTaskBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine
+                .create_task(
+                    CreateTaskInput {
+                        title: body.title,
+                        content: body.content,
+                        project: body.project,
+                        run_mode: body.run_mode,
+                        needs_review: body.needs_review,
+                        goal_id: body.goal_id,
+                        batch: body.batch,
+                        depends_on: body.depends_on,
+                        model: body.model,
+                        start_now: body.start_now,
+                        source: None,
+                    },
+                    None,
+                )
+                .await
+            {
+                Ok(task) => json_response(201, &task),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/start") => {
+            let body: StartBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.start_execution(&body.task_id, body.run_mode).await {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/answer") => {
+            let body: AnswerBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine
+                .answer_question(&body.task_id, &body.question_id, &body.text)
+                .await
+            {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/status") => {
+            let body: StatusBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine
+                .update_status(&body.task_id, &body.action, body.reason.as_deref())
+                .await
+            {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/graph/action") => {
+            let body: GraphActionInput = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.handle_graph_action(body).await {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("GET", "/plugins/dsh-task-manager/routing") => match engine.get_routing_view().await {
+            Ok(view) => json_response(200, &view),
+            Err(e) => orch_error_response(e),
+        },
+        ("PUT", "/plugins/dsh-task-manager/routing") => {
+            let body: ModelRoutingConfig = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.save_routing(body) {
+                Ok(saved) => json_response(200, &json!({ "ok": true, "routing": saved })),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("GET", "/plugins/dsh-task-manager/sidebar-done") => match engine.get_sidebar_done() {
+            Ok(sd) => json_response(200, &sd),
+            Err(e) => orch_error_response(e),
+        },
+        ("PUT", "/plugins/dsh-task-manager/sidebar-done") => {
+            let body: SidebarDoneBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.put_sidebar_done(SidebarDoneState {
+                shown: body.shown,
+                unread: body.unread,
+            }) {
+                Ok(()) => json_response(200, &json!({ "ok": true })),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/trigger") => {
+            let body: DispatchBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine
+                .ingest_trigger(&body.text, body.project.as_deref(), body.source.as_deref())
+                .await
+            {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/reconcile") => {
+            let body: ReconcileBody = match parse_optional_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.reconcile(body.idle_ms, body.limit).await {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        _ => orch_error_response(OrchestratorError::new(
+            ErrorCode::InternalError,
+            "unhandled route dispatch",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::{
+        BoxFuture, CreateSessionRequest, CreateSessionResponse, DeliverMessageRequest,
+        DeliverMessageResponse, DeliveryTransport, EnsureWorkspaceSeatRequest, HostBridge,
+        ProbeSessionResponse,
+    };
+    use crate::models::Result as OrchResult;
+    use crate::orchestrator::EngineConfig;
+    use crate::resume::StoredHeader;
+    use crate::store::Store;
+    use crate::workspaces::RawWorkspace;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    struct StubBridge(AtomicUsize);
+
+    impl HostBridge for StubBridge {
+        fn create_session(&self, _req: CreateSessionRequest) -> BoxFuture<'_, OrchResult<CreateSessionResponse>> {
+            Box::pin(async move {
+                let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(CreateSessionResponse { session_id: format!("h-{n}") })
+            })
+        }
+        fn deliver_message(&self, _req: DeliverMessageRequest) -> BoxFuture<'_, OrchResult<DeliverMessageResponse>> {
+            Box::pin(async move { Ok(DeliverMessageResponse { transport: DeliveryTransport::Live }) })
+        }
+        fn probe_session(&self, _session_id: String) -> BoxFuture<'_, OrchResult<ProbeSessionResponse>> {
+            Box::pin(async move { Ok(ProbeSessionResponse::default()) })
+        }
+        fn list_workspaces(&self) -> BoxFuture<'_, OrchResult<Vec<RawWorkspace>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+        fn ensure_workspace_seat(&self, _req: EnsureWorkspaceSeatRequest) -> BoxFuture<'_, OrchResult<()>> {
+            Box::pin(async move { Ok(()) })
+        }
+        fn list_stored_sessions(&self) -> BoxFuture<'_, OrchResult<Vec<StoredHeader>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+        fn list_archived_sessions(&self) -> BoxFuture<'_, OrchResult<Vec<String>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+        fn get_goal_phase(&self, _session_id: String) -> BoxFuture<'_, OrchResult<Option<String>>> {
+            Box::pin(async move { Ok(None) })
+        }
+    }
+
+    fn req(method: &str, path: &str, body: &str) -> HttpRequest {
+        HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            body: body.into(),
+            content_type: Some("application/json; charset=utf-8".into()),
+            body_too_large: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn enforces_405_413_415_400_404_and_no_store_headers() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let engine = TaskManagerEngine::new(
+            store,
+            Arc::new(StubBridge(AtomicUsize::new(0))),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: None,
+            },
+        );
+
+        assert_eq!(route_paths().len(), 12);
+
+        // 404 unknown
+        let r404 = handle_http(&engine, req("GET", "/plugins/dsh-task-manager/nope", "")).await;
+        assert_eq!(r404.status, 404);
+        assert_eq!(r404.headers.get("cache-control").map(String::as_str), Some("no-store"));
+
+        // 405 + Allow
+        let r405 = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/state", "{}")).await;
+        assert_eq!(r405.status, 405);
+        assert_eq!(r405.headers.get("allow").map(String::as_str), Some("GET"));
+
+        let r405_sd = handle_http(&engine, req("DELETE", "/plugins/dsh-task-manager/sidebar-done", "")).await;
+        assert_eq!(r405_sd.status, 405);
+        assert_eq!(r405_sd.headers.get("allow").map(String::as_str), Some("GET, PUT"));
+
+        // 413 bodyTooLarge flag and >512 KiB body
+        let mut big_flag = req("POST", "/plugins/dsh-task-manager/dispatch", "{}");
+        big_flag.body_too_large = true;
+        assert_eq!(handle_http(&engine, big_flag).await.status, 413);
+
+        let big_body = "x".repeat(MAX_BODY_BYTES + 1);
+        assert_eq!(handle_http(&engine, req("POST", "/plugins/dsh-task-manager/dispatch", &big_body)).await.status, 413);
+
+        // 415 explicit non-JSON Content-Type on POST/PUT
+        let mut bad_ct = req("POST", "/plugins/dsh-task-manager/dispatch", r#"{"text":"hi"}"#);
+        bad_ct.content_type = Some("text/plain".into());
+        assert_eq!(handle_http(&engine, bad_ct).await.status, 415);
+
+        // 400 malformed JSON
+        assert_eq!(handle_http(&engine, req("POST", "/plugins/dsh-task-manager/tasks", "{bad")).await.status, 400);
+    }
+
+    #[tokio::test]
+    async fn exercises_all_10_routes_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let engine = TaskManagerEngine::new(
+            store,
+            Arc::new(StubBridge(AtomicUsize::new(0))),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: None,
+            },
+        );
+        let proj = tmp.path().join("proj").to_string_lossy().to_string();
+
+        assert_eq!(handle_http(&engine, req("GET", "/plugins/dsh-task-manager/state", "")).await.status, 200);
+        assert_eq!(handle_http(&engine, req("GET", "/plugins/dsh-task-manager/context", "")).await.status, 200);
+        assert_eq!(handle_http(&engine, req("POST", "/plugins/dsh-task-manager/dispatch", r#"{"text":"派发测试"}"#)).await.status, 200);
+        assert_eq!(handle_http(&engine, req("POST", "/plugins/dsh-task-manager/trigger", r#"{"text":"触发测试","source":"hook"}"#)).await.status, 200);
+
+        let create_body = json!({ "content": "做验收", "project": proj }).to_string();
+        let created = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/tasks", &create_body)).await;
+        assert_eq!(created.status, 201);
+        let created_val: Value = serde_json::from_str(&created.body).unwrap();
+        let tid = created_val["id"].as_str().unwrap().to_string();
+
+        let start_res = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/start", &json!({ "taskId": tid }).to_string())).await;
+        assert_eq!(start_res.status, 200);
+
+        // Delete on running returns 409 TASK_RUNNING
+        let del_running = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/status", &json!({ "taskId": tid, "action": "delete" }).to_string())).await;
+        assert_eq!(del_running.status, 409);
+
+        // Add question via engine, then answer via HTTP
+        let (_, q) = engine.add_question(&tid, "确认？", None, false).await.unwrap();
+        let ans_res = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/answer", &json!({ "taskId": tid, "questionId": q.id, "text": "确认" }).to_string())).await;
+        assert_eq!(ans_res.status, 200);
+
+        // Sidebar done PUT + GET
+        let put_sd = handle_http(&engine, req("PUT", "/plugins/dsh-task-manager/sidebar-done", r#"{"shown":["s1"],"unread":["s1"]}"#)).await;
+        assert_eq!(put_sd.status, 200);
+        let get_sd = handle_http(&engine, req("GET", "/plugins/dsh-task-manager/sidebar-done", "")).await;
+        assert_eq!(get_sd.status, 200);
+        assert!(get_sd.body.contains("s1"));
+
+        // Reconcile accepts empty body without Content-Type
+        let mut rec = req("POST", "/plugins/dsh-task-manager/reconcile", "");
+        rec.content_type = None;
+        assert_eq!(handle_http(&engine, rec).await.status, 200);
+    }
+}

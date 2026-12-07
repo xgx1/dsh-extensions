@@ -1,0 +1,360 @@
+/**
+ * Dedicated Acceptance Panel for TaskPanel: full gate acceptance workbench
+ * (for the 「等待验收」 filter view) and inline gate acceptance section inside
+ * Task Detail so users can review delivery reports/evidence and accept or reject
+ * gates directly from 任务清单 without switching to 项目编排图.
+ */
+import { useState } from 'react'
+import type { ReactNode } from 'react'
+import {
+  formatRelativeTime,
+  lookupTranslation,
+  nextEscalatedModel,
+  shortModelName,
+  shortPath,
+  statusLabel,
+  type GateGoalState,
+  type LocaleId,
+  type ModelRoutingConfig,
+  type PendingAcceptanceGate,
+  type TaskGateLink,
+  type TaskRecord,
+  type Translate,
+} from './model.ts'
+
+function gateStateLabel(t: Translate, state: GateGoalState): string {
+  if (state === 'accepted') return t('gateAcceptedLabel')
+  if (state === 'ready') return t('gateReadyLabel')
+  if (state === 'rejected') return t('gateRejectedLabel')
+  return t('gatePendingLabel')
+}
+
+function gateStatePillClass(state: GateGoalState): string {
+  if (state === 'ready' || state === 'accepted') return 'dsh-taskm-pill is-await-accept'
+  if (state === 'rejected') return 'dsh-taskm-pill is-warn'
+  return 'dsh-taskm-pill'
+}
+
+export interface GateAcceptanceDetailProps {
+  readonly item: PendingAcceptanceGate
+  readonly routing: ModelRoutingConfig
+  readonly localeId: LocaleId
+  readonly busy: string | null
+  readonly error: string | null
+  readonly notice: string | null
+  readonly onDismissNotice: () => void
+  readonly onAcceptGate: (project: string, gateId: string, goalId?: string) => Promise<boolean>
+  readonly onRejectGoal: (project: string, gateId: string, goalId: string, note: string) => Promise<boolean>
+  readonly onSelectTask: (taskId: string) => void
+  readonly onOpenSession: (sessionId: string) => void
+  readonly onOpenGraph: (project: string) => void
+  readonly renderMarkdown: (text: string) => ReactNode
+}
+
+export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
+  const {
+    item, routing, localeId, busy, error, notice, onDismissNotice,
+    onAcceptGate, onRejectGoal, onSelectTask, onOpenSession, onOpenGraph, renderMarkdown,
+  } = props
+  const t: Translate = (k) => lookupTranslation(localeId, k)
+  const [rejectGoalId, setRejectGoalId] = useState<string | null>(null)
+  const [rejectDrafts, setRejectDrafts] = useState<Record<string, string>>({})
+  const ladder = routing.escalationLadder
+
+  return (
+    <div className="dsh-taskm-acceptance-panel" data-acceptance-panel={item.gate.id}>
+      <div className="dsh-taskm-detail-head">
+        <div className="dsh-taskm-meta-row">
+          <span className="dsh-taskm-badge" data-status="done">{t('acceptancePanelTitle')}</span>
+          <span className={item.gate.blocking ? 'dsh-taskm-pill is-warn' : 'dsh-taskm-pill'}>
+            {item.gate.blocking ? t('gateHard') : t('gateSoft')}
+          </span>
+          <span className="dsh-taskm-pill is-await-accept" data-acceptance-ready-count={item.readyGoalIds.length}>
+            {`${t('gateReadyPrefix')} ${item.readyGoalIds.length}/${item.gate.goalIds.length}`}
+          </span>
+          <span className="dsh-taskm-pill">{shortPath(item.project)}</span>
+        </div>
+        <h2 className="dsh-taskm-detail-title">{item.gate.title}</h2>
+        <div className="dsh-taskm-actions">
+          {item.readyGoalIds.length > 0 ? (
+            <button
+              type="button"
+              data-acceptance-accept-all=""
+              className="dsh-taskm-btn dsh-taskm-btn-success"
+              disabled={busy !== null}
+              onClick={() => { void onAcceptGate(item.project, item.gate.id) }}
+            >
+              {`${t('acceptAllReady')} (${item.readyGoalIds.length})`}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            data-acceptance-open-graph=""
+            className="dsh-taskm-btn"
+            onClick={() => onOpenGraph(item.project)}
+          >
+            {t('openInGraph')}
+          </button>
+        </div>
+      </div>
+
+      {error ? <div className="dsh-taskm-banner is-error" role="alert">{error}</div> : null}
+      {notice ? (
+        <div className="dsh-taskm-banner is-notice" role="status">
+          <span className="dsh-taskm-banner-text">{notice}</span>
+          <button type="button" className="dsh-taskm-btn" onClick={onDismissNotice}>{t('close')}</button>
+        </div>
+      ) : null}
+
+      <div className="dsh-taskm-acceptance-goals">
+        <h3 className="dsh-taskm-section-title">{t('gateGoalsTitle')}</h3>
+        {item.goals.length === 0 ? (
+          <div className="dsh-taskm-hint-inline">{t('gateNoGoals')}</div>
+        ) : (
+          item.goals.map((g) => {
+            const firstTask = g.tasks[0]
+            const nextModel = firstTask ? nextEscalatedModel(firstTask, ladder) : ladder[1] ?? ladder[0]
+            const isReady = g.state === 'ready'
+            const isAccepted = g.state === 'accepted'
+            return (
+              <div key={g.goalId} className="dsh-taskm-section" data-acceptance-goal={g.goalId} data-acceptance-state={g.state}>
+                <div className="dsh-taskm-meta-row">
+                  <strong>{g.goalTitle}</strong>
+                  <span className={gateStatePillClass(g.state)}>{gateStateLabel(t, g.state)}</span>
+                  {g.batch ? <span className="dsh-taskm-pill">{g.batch}</span> : null}
+                  {g.primaryModel ? <span className="dsh-taskm-pill" title={g.primaryModel}>{shortModelName(g.primaryModel)}</span> : null}
+                </div>
+                {g.decisionNote ? <div className="dsh-taskm-hint-inline">{g.decisionNote}</div> : null}
+                <div className="dsh-taskm-actions">
+                  {isReady ? (
+                    <button
+                      type="button"
+                      data-acceptance-accept-goal={g.goalId}
+                      className="dsh-taskm-btn dsh-taskm-btn-primary"
+                      disabled={busy !== null}
+                      onClick={() => { void onAcceptGate(item.project, item.gate.id, g.goalId) }}
+                    >
+                      {t('acceptGoal')}
+                    </button>
+                  ) : null}
+                  {(isReady || isAccepted) ? (
+                    <button
+                      type="button"
+                      data-acceptance-reject-toggle={g.goalId}
+                      className="dsh-taskm-btn dsh-taskm-btn-danger"
+                      disabled={busy !== null}
+                      onClick={() => setRejectGoalId((cur) => (cur === g.goalId ? null : g.goalId))}
+                    >
+                      {t('rejectGoal')}
+                    </button>
+                  ) : null}
+                  {g.primaryExecSessionId ? (
+                    <button type="button" className="dsh-taskm-btn" onClick={() => onOpenSession(g.primaryExecSessionId!)}>
+                      {t('openExec')}
+                    </button>
+                  ) : null}
+                </div>
+
+                {rejectGoalId === g.goalId ? (
+                  <div className="dsh-taskm-field" data-acceptance-reject-box={g.goalId}>
+                    {nextModel ? <span className="dsh-taskm-hint-inline">{`${t('nextModelHint')}：${nextModel}`}</span> : null}
+                    <textarea
+                      className="dsh-taskm-textarea"
+                      rows={3}
+                      data-acceptance-reject-input={g.goalId}
+                      value={rejectDrafts[g.goalId] ?? ''}
+                      placeholder={t('rejectPlaceholder')}
+                      onChange={(e) => setRejectDrafts((prev) => ({ ...prev, [g.goalId]: e.target.value }))}
+                    />
+                    <div className="dsh-taskm-actions">
+                      <button
+                        type="button"
+                        data-acceptance-reject-submit={g.goalId}
+                        className="dsh-taskm-btn dsh-taskm-btn-danger"
+                        disabled={busy !== null || !(rejectDrafts[g.goalId] ?? '').trim()}
+                        onClick={async () => {
+                          const note = (rejectDrafts[g.goalId] ?? '').trim()
+                          if (!note) return
+                          const ok = await onRejectGoal(item.project, item.gate.id, g.goalId, note)
+                          if (ok) {
+                            setRejectDrafts((prev) => ({ ...prev, [g.goalId]: '' }))
+                            setRejectGoalId(null)
+                          }
+                        }}
+                      >
+                        {t('submitReject')}
+                      </button>
+                      <button type="button" className="dsh-taskm-btn" onClick={() => setRejectGoalId(null)}>{t('cancel')}</button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {g.tasks.length > 0 ? (
+                  <div className="dsh-taskm-acceptance-tasks">
+                    {g.tasks.map((tk) => {
+                      const reports = tk.reports && tk.reports.length > 0 ? tk.reports : (tk.report ? [tk.report] : [])
+                      const latest = reports.length > 0 ? reports[reports.length - 1]! : undefined
+                      return (
+                        <div key={tk.id} className="dsh-taskm-q-card" data-acceptance-task={tk.id}>
+                          <div className="dsh-taskm-meta-row">
+                            <span className="dsh-taskm-badge" data-status={tk.status}>{statusLabel(t, tk.status)}</span>
+                            <strong>{tk.title}</strong>
+                            {tk.model ? <span className="dsh-taskm-pill" title={tk.model}>{shortModelName(tk.model)}</span> : null}
+                            {latest ? <span className="dsh-taskm-meta">{formatRelativeTime(latest.at, localeId)}</span> : null}
+                          </div>
+                          <div className="dsh-taskm-actions">
+                            <button type="button" data-acceptance-open-task={tk.id} className="dsh-taskm-btn" onClick={() => onSelectTask(tk.id)}>
+                              {t('viewTaskDetail')}
+                            </button>
+                            {tk.execSessionId ? (
+                              <button type="button" className="dsh-taskm-btn" onClick={() => onOpenSession(tk.execSessionId!)}>
+                                {t('openExec')}
+                              </button>
+                            ) : null}
+                          </div>
+                          {latest ? (
+                            isReady ? (
+                              <div className="dsh-taskm-acceptance-report" data-acceptance-report={tk.id}>
+                                {renderMarkdown(latest.text)}
+                                {latest.evidence && latest.evidence.length > 0 ? (
+                                  <ul className="dsh-taskm-evidence">
+                                    {latest.evidence.map((ev, idx) => <li key={idx}>{ev}</li>)}
+                                  </ul>
+                                ) : null}
+                              </div>
+                            ) : (
+                              <details className="dsh-taskm-report-history">
+                                <summary>{t('reportTitle')}</summary>
+                                <div className="dsh-taskm-acceptance-report" data-acceptance-report={tk.id}>{renderMarkdown(latest.text)}</div>
+                              </details>
+                            )
+                          ) : null}
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <div className="dsh-taskm-hint-inline">{t('goalNoTasks')}</div>
+                )}
+              </div>
+            )
+          })
+        )}
+      </div>
+    </div>
+  )
+}
+
+export interface TaskGateAcceptanceSectionProps {
+  readonly task: TaskRecord
+  readonly linkedGates: readonly TaskGateLink[]
+  readonly routing: ModelRoutingConfig
+  readonly localeId: LocaleId
+  readonly busy: string | null
+  readonly onAcceptGate: (project: string, gateId: string, goalId: string) => Promise<boolean>
+  readonly onRejectGoal: (project: string, gateId: string, goalId: string, note: string) => Promise<boolean>
+  readonly onOpenGatePanel: (gateKey: string) => void
+}
+
+export function TaskGateAcceptanceSection(props: TaskGateAcceptanceSectionProps) {
+  const { task, linkedGates, routing, localeId, busy, onAcceptGate, onRejectGoal, onOpenGatePanel } = props
+  const t: Translate = (k) => lookupTranslation(localeId, k)
+  const [rejectGateId, setRejectGateId] = useState<string | null>(null)
+  const [rejectDrafts, setRejectDrafts] = useState<Record<string, string>>({})
+  if (linkedGates.length === 0) return null
+
+  const nextModel = nextEscalatedModel(task, routing.escalationLadder)
+  const goalTitle = linkedGates[0]!.goalTitle
+
+  return (
+    <div className="dsh-taskm-section" data-task-acceptance-panel="true">
+      <div className="dsh-taskm-meta-row">
+        <h3 className="dsh-taskm-section-title">{t('taskGatesSectionTitle')}</h3>
+        <span className="dsh-taskm-pill">{goalTitle}</span>
+      </div>
+      {linkedGates.map((link) => {
+        const isReady = link.state === 'ready'
+        const isAccepted = link.state === 'accepted'
+        return (
+          <div key={link.key} className="dsh-taskm-q-card" data-task-gate-row={link.gate.id} data-task-gate-state={link.state}>
+            <div className="dsh-taskm-meta-row">
+              <strong>{link.gate.title}</strong>
+              <span className={link.gate.blocking ? 'dsh-taskm-pill is-warn' : 'dsh-taskm-pill'}>
+                {link.gate.blocking ? t('gateHard') : t('gateSoft')}
+              </span>
+              <span className={gateStatePillClass(link.state)}>{gateStateLabel(t, link.state)}</span>
+            </div>
+            {link.decisionNote ? <div className="dsh-taskm-hint-inline">{link.decisionNote}</div> : null}
+            <div className="dsh-taskm-actions">
+              {isReady ? (
+                <button
+                  type="button"
+                  data-task-gate-accept={link.gate.id}
+                  className="dsh-taskm-btn dsh-taskm-btn-success"
+                  disabled={busy !== null}
+                  onClick={() => { void onAcceptGate(link.project, link.gate.id, link.goalId) }}
+                >
+                  {t('acceptGoal')}
+                </button>
+              ) : null}
+              {(isReady || isAccepted) ? (
+                <button
+                  type="button"
+                  data-task-gate-reject-toggle={link.gate.id}
+                  className="dsh-taskm-btn dsh-taskm-btn-danger"
+                  disabled={busy !== null}
+                  onClick={() => setRejectGateId((cur) => (cur === link.gate.id ? null : link.gate.id))}
+                >
+                  {t('rejectGoal')}
+                </button>
+              ) : null}
+              {isReady ? (
+                <button
+                  type="button"
+                  data-task-gate-open-panel={link.gate.id}
+                  className="dsh-taskm-btn"
+                  onClick={() => onOpenGatePanel(link.key)}
+                >
+                  {t('acceptancePanelTitle')}
+                </button>
+              ) : null}
+            </div>
+            {rejectGateId === link.gate.id ? (
+              <div className="dsh-taskm-field" data-task-gate-reject-box={link.gate.id}>
+                {nextModel ? <span className="dsh-taskm-hint-inline">{`${t('nextModelHint')}：${nextModel}`}</span> : null}
+                <textarea
+                  className="dsh-taskm-textarea"
+                  rows={3}
+                  data-task-gate-reject-input={link.gate.id}
+                  value={rejectDrafts[link.gate.id] ?? ''}
+                  placeholder={t('rejectPlaceholder')}
+                  onChange={(e) => setRejectDrafts((prev) => ({ ...prev, [link.gate.id]: e.target.value }))}
+                />
+                <div className="dsh-taskm-actions">
+                  <button
+                    type="button"
+                    data-task-gate-reject-submit={link.gate.id}
+                    className="dsh-taskm-btn dsh-taskm-btn-danger"
+                    disabled={busy !== null || !(rejectDrafts[link.gate.id] ?? '').trim()}
+                    onClick={async () => {
+                      const note = (rejectDrafts[link.gate.id] ?? '').trim()
+                      if (!note) return
+                      const ok = await onRejectGoal(link.project, link.gate.id, link.goalId, note)
+                      if (ok) {
+                        setRejectDrafts((prev) => ({ ...prev, [link.gate.id]: '' }))
+                        setRejectGateId(null)
+                      }
+                    }}
+                  >
+                    {t('submitReject')}
+                  </button>
+                  <button type="button" className="dsh-taskm-btn" onClick={() => setRejectGateId(null)}>{t('cancel')}</button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        )
+      })}
+    </div>
+  )
+}

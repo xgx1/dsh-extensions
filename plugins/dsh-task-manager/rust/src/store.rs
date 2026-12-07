@@ -1,11 +1,22 @@
+//! Clean greenfield SQLite WAL store for dsh-task-manager v0.8.
+//!
+//! Tables (all STRICT):
+//! - `meta(key, value)` — tracks schema_version = "2"
+//! - `tasks(id, project, status, updated_at, body)` — canonical task records
+//! - `console_managers(scope, session_id, cwd, preset, created_at, updated_at)`
+//! - `sidebar_done(session_id, shown, unread)`
+//! - `active_turns(session_id, started_at)`
+//! - `processed_triggers(fingerprint, processed_at)`
+//!
+//! When opening a legacy v0.7 database (missing schema_version=2), legacy tables
+//! (`docs`) are dropped cleanly so old tasks are wiped per ADR-0017.
+
 use crate::models::{
-    CaptainRegistryData, CaptainSummary, ConsoleState, ErrorCode,
-    OrchestratorError, Result, TaskRecord, TaskSettings, normalize_captain_entry,
-    normalize_console_state, normalize_settings, normalize_task, now_ms,
+    ConsoleState, ErrorCode, ManagerEntry, ModelRoutingConfig, OrchestratorError, ProjectGraph,
+    Result, SidebarDoneState, TaskRecord, now_ms,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
@@ -13,13 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 const DB_FILE: &str = "task-manager.db";
-const LEGACY_IMPORT_KEY: &str = "legacy-import";
-const LEGACY_DOCS: [(&str, &str); 4] = [
-    ("tasks", "tasks.json"),
-    ("captains", "captains.json"),
-    ("console", "console.json"),
-    ("settings", "settings.json"),
-];
+const SCHEMA_VERSION_KEY: &str = "schema_version";
+const MODEL_ROUTING_KEY: &str = "model_routing";
+const SCHEMA_VERSION_V2: &str = "2";
 
 const PRAGMAS: &str = "\
 PRAGMA journal_mode = WAL;
@@ -27,15 +34,49 @@ PRAGMA busy_timeout = 5000;
 PRAGMA synchronous = NORMAL;
 ";
 
-const DDL: &str = "\
-CREATE TABLE IF NOT EXISTS docs (kind TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+const DDL_V2: &str = "\
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  project TEXT NOT NULL,
+  status TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  body TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated_at DESC);
+CREATE TABLE IF NOT EXISTS console_managers (
+  scope TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  preset TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS sidebar_done (
+  session_id TEXT PRIMARY KEY,
+  shown INTEGER NOT NULL,
+  unread INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS active_turns (
+  session_id TEXT PRIMARY KEY,
+  started_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS processed_triggers (
+  fingerprint TEXT PRIMARY KEY,
+  processed_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS project_graphs (
+  project TEXT PRIMARY KEY,
+  body TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
 ";
 
 pub struct Store {
     state_dir: PathBuf,
-    #[cfg(test)]
-    db_path: PathBuf,
     conn: Mutex<Connection>,
 }
 
@@ -57,12 +98,9 @@ impl Store {
             )
         })?;
         conn.execute_batch(PRAGMAS).map_err(|e| db_err("apply pragmas", e))?;
-        conn.execute_batch(DDL).map_err(|e| db_err("initialize schema", e))?;
-        import_legacy(&mut conn, &canonical_dir)?;
+        init_v2_schema(&mut conn)?;
         Ok(Self {
             state_dir: canonical_dir,
-            #[cfg(test)]
-            db_path,
             conn: Mutex::new(conn),
         })
     }
@@ -71,737 +109,547 @@ impl Store {
         &self.state_dir
     }
 
-    #[cfg(test)]
-    pub(crate) fn db_path(&self) -> &Path {
-        &self.db_path
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn checkpoint(&self) {
-        if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    pub fn checkpoint_truncate(&self) {
+        let conn = self.lock_conn();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    // --- Tasks ---
+
+    pub fn list_tasks(&self) -> Result<Vec<TaskRecord>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT body FROM tasks ORDER BY updated_at DESC, id ASC")
+            .map_err(|e| db_err("prepare list_tasks", e))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| db_err("query list_tasks", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let body = row.map_err(|e| db_err("read task row", e))?;
+            let record: TaskRecord = serde_json::from_str(&body).map_err(|e| {
+                OrchestratorError::new(ErrorCode::InternalError, format!("corrupt task row: {e}"))
+            })?;
+            out.push(record);
+        }
+        Ok(out)
+    }
+
+    pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>> {
+        let conn = self.lock_conn();
+        let body: Option<String> = conn
+            .query_row("SELECT body FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| db_err("get_task", e))?;
+        match body {
+            Some(raw) => serde_json::from_str(&raw).map(Some).map_err(|e| {
+                OrchestratorError::new(ErrorCode::InternalError, format!("corrupt task row: {e}"))
+            }),
+            None => Ok(None),
         }
     }
 
-    pub(crate) fn load_tasks(&self) -> Result<Vec<TaskRecord>> {
-        let raw = self.read_doc("tasks")?;
-        parse_tasks_doc(raw.as_deref())
+    pub fn upsert_task(&self, task: &TaskRecord) -> Result<()> {
+        let body = serde_json::to_string(task).map_err(|e| {
+            OrchestratorError::new(ErrorCode::InternalError, format!("serialize task: {e}"))
+        })?;
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err("begin upsert_task", e))?;
+        tx.execute(
+            "INSERT INTO tasks (id, project, status, updated_at, body) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(id) DO UPDATE SET project = excluded.project, status = excluded.status, \
+             updated_at = excluded.updated_at, body = excluded.body",
+            params![task.id, task.project, task.status.as_str(), task.updated_at, body],
+        )
+        .map_err(|e| db_err("upsert_task", e))?;
+        tx.commit().map_err(|e| db_err("commit upsert_task", e))
     }
 
-    pub(crate) fn mutate_tasks<R, F>(&self, f: F) -> Result<R>
+    pub fn mutate_task<F>(&self, task_id: &str, f: F) -> Result<TaskRecord>
     where
-        F: FnOnce(&mut Vec<TaskRecord>) -> Result<R>,
+        F: FnOnce(&mut TaskRecord) -> Result<()>,
     {
-        self.mutate_doc("tasks", parse_tasks_doc, f)
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err("begin mutate_task", e))?;
+        let raw: Option<String> = tx
+            .query_row("SELECT body FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| db_err("read mutate_task", e))?;
+        let Some(raw) = raw else {
+            return Err(OrchestratorError::new(
+                ErrorCode::TaskNotFound,
+                format!("task {task_id} not found"),
+            ));
+        };
+        let mut task: TaskRecord = serde_json::from_str(&raw).map_err(|e| {
+            OrchestratorError::new(ErrorCode::InternalError, format!("corrupt task row: {e}"))
+        })?;
+        f(&mut task)?;
+        task.updated_at = now_ms();
+        let body = serde_json::to_string(&task).map_err(|e| {
+            OrchestratorError::new(ErrorCode::InternalError, format!("serialize task: {e}"))
+        })?;
+        tx.execute(
+            "UPDATE tasks SET project = ?2, status = ?3, updated_at = ?4, body = ?5 WHERE id = ?1",
+            params![task.id, task.project, task.status.as_str(), task.updated_at, body],
+        )
+        .map_err(|e| db_err("update mutate_task", e))?;
+        tx.commit().map_err(|e| db_err("commit mutate_task", e))?;
+        Ok(task)
     }
 
-    pub(crate) fn load_captains(&self) -> Result<CaptainRegistryData> {
-        let raw = self.read_doc("captains")?;
-        parse_captains_doc(raw.as_deref())
+    pub fn delete_task(&self, task_id: &str) -> Result<bool> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err("begin delete_task", e))?;
+        let n = tx
+            .execute("DELETE FROM tasks WHERE id = ?1", params![task_id])
+            .map_err(|e| db_err("delete_task", e))?;
+        tx.commit().map_err(|e| db_err("commit delete_task", e))?;
+        Ok(n > 0)
     }
 
-    pub(crate) fn mutate_captains<R, F>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&mut CaptainRegistryData) -> Result<R>,
-    {
-        self.mutate_doc("captains", parse_captains_doc, f)
+    // --- Console Managers (global + per-project) ---
+
+    pub fn load_console(&self) -> Result<ConsoleState> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT scope, session_id, cwd, preset, created_at, updated_at FROM console_managers",
+            )
+            .map_err(|e| db_err("prepare load_console", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ManagerEntry {
+                        session_id: row.get(1)?,
+                        cwd: row.get(2)?,
+                        preset: row.get(3)?,
+                        created_at: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(|e| db_err("query load_console", e))?;
+        let mut global = None;
+        let mut projects = BTreeMap::new();
+        for row in rows {
+            let (scope, entry) = row.map_err(|e| db_err("read manager row", e))?;
+            if scope == "global" {
+                global = Some(entry);
+            } else {
+                projects.insert(scope, entry);
+            }
+        }
+        Ok(ConsoleState { global, projects })
     }
 
-    pub(crate) fn load_console(&self) -> Result<ConsoleState> {
-        let raw = self.read_doc("console")?;
-        parse_console_doc(raw.as_deref())
+    pub fn save_manager(&self, scope: &str, entry: &ManagerEntry) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err("begin save_manager", e))?;
+        tx.execute(
+            "INSERT INTO console_managers (scope, session_id, cwd, preset, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(scope) DO UPDATE SET session_id = excluded.session_id, cwd = excluded.cwd, \
+             preset = excluded.preset, created_at = excluded.created_at, updated_at = excluded.updated_at",
+            params![scope, entry.session_id, entry.cwd, entry.preset, entry.created_at, entry.updated_at],
+        )
+        .map_err(|e| db_err("save_manager", e))?;
+        tx.commit().map_err(|e| db_err("commit save_manager", e))
     }
 
-    pub(crate) fn mutate_console<R, F>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&mut ConsoleState) -> Result<R>,
-    {
-        self.mutate_doc("console", parse_console_doc, f)
+    // --- Sidebar Done State (replaces taskbar.db) ---
+
+    pub fn load_sidebar_done(&self) -> Result<SidebarDoneState> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT session_id, shown, unread FROM sidebar_done ORDER BY session_id ASC")
+            .map_err(|e| db_err("prepare load_sidebar_done", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })
+            .map_err(|e| db_err("query load_sidebar_done", e))?;
+        let mut shown = Vec::new();
+        let mut unread = Vec::new();
+        for row in rows {
+            let (id, s, u) = row.map_err(|e| db_err("read sidebar_done", e))?;
+            if s != 0 {
+                shown.push(id.clone());
+            }
+            if u != 0 {
+                unread.push(id);
+            }
+        }
+        Ok(SidebarDoneState { shown, unread })
     }
 
-    pub(crate) fn load_settings(&self) -> Result<TaskSettings> {
-        let raw = self.read_doc("settings")?;
-        parse_settings_doc(raw.as_deref())
+    pub fn save_sidebar_done(&self, state: &SidebarDoneState) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err("begin save_sidebar_done", e))?;
+        tx.execute("DELETE FROM sidebar_done", [])
+            .map_err(|e| db_err("clear sidebar_done", e))?;
+        let mut flags: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
+        for id in &state.shown {
+            flags.entry(id.as_str()).or_insert((0, 0)).0 = 1;
+        }
+        for id in &state.unread {
+            flags.entry(id.as_str()).or_insert((0, 0)).1 = 1;
+        }
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO sidebar_done (session_id, shown, unread) VALUES (?1, ?2, ?3)")
+                .map_err(|e| db_err("prepare insert sidebar_done", e))?;
+            for (id, (shown, unread)) in flags {
+                stmt.execute(params![id, shown, unread])
+                    .map_err(|e| db_err("insert sidebar_done", e))?;
+            }
+        }
+        tx.commit().map_err(|e| db_err("commit save_sidebar_done", e))
     }
 
-    pub(crate) fn save_settings(&self, settings: &TaskSettings) -> Result<TaskSettings> {
-        let normalized = canonicalize_settings(settings)?;
-        with_blocking(|| {
-            let mut conn = self.lock_conn()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| db_err("begin immediate transaction", e))?;
-            write_doc_tx(&tx, "settings", &normalized)?;
-            tx.commit().map_err(|e| db_err("commit settings", e))?;
-            Ok(normalized)
-        })
+    // --- Active Turns (replaces resume.db) ---
+
+    pub fn track_turn(&self, session_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO active_turns (session_id, started_at) VALUES (?1, ?2) \
+             ON CONFLICT(session_id) DO UPDATE SET started_at = excluded.started_at",
+            params![session_id, now_ms()],
+        )
+        .map_err(|e| db_err("track_turn", e))?;
+        Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn mutate_settings<R, F>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&mut TaskSettings) -> Result<R>,
-    {
-        with_blocking(|| {
-            let mut conn = self.lock_conn()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| db_err("begin immediate transaction", e))?;
-            let raw = read_doc_tx(&tx, "settings")?;
-            let mut state = parse_settings_doc(raw.as_deref())?;
-            let out = f(&mut state)?;
-            let normalized = canonicalize_settings(&state)?;
-            write_doc_tx(&tx, "settings", &normalized)?;
-            tx.commit().map_err(|e| db_err("commit settings", e))?;
-            Ok(out)
-        })
+    pub fn get_turn_started_at(&self, session_id: &str) -> Result<Option<i64>> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT started_at FROM active_turns WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| db_err("get_turn_started_at", e))
     }
 
-    fn read_doc(&self, kind: &str) -> Result<Option<String>> {
-        with_blocking(|| {
-            let conn = self.lock_conn()?;
-            read_doc_conn(&conn, kind)
-        })
+    pub fn drop_turn(&self, session_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM active_turns WHERE session_id = ?1", params![session_id])
+            .map_err(|e| db_err("drop_turn", e))?;
+        Ok(())
     }
 
-    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(|_| {
-            OrchestratorError::new(ErrorCode::InternalError, "store database mutex poisoned")
-        })
+    pub fn list_active_turns(&self) -> Result<Vec<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT session_id FROM active_turns ORDER BY started_at ASC, session_id ASC")
+            .map_err(|e| db_err("prepare list_active_turns", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| db_err("query list_active_turns", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| db_err("read active_turn", e))?);
+        }
+        Ok(out)
     }
 
-    fn mutate_doc<T, R, P, F>(&self, kind: &str, parse: P, f: F) -> Result<R>
-    where
-        T: serde::Serialize,
-        P: FnOnce(Option<&str>) -> Result<T>,
-        F: FnOnce(&mut T) -> Result<R>,
-    {
-        with_blocking(|| {
-            let mut conn = self.lock_conn()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| db_err("begin immediate transaction", e))?;
-            let raw = read_doc_tx(&tx, kind)?;
-            let mut state = parse(raw.as_deref())?;
-            let out = f(&mut state)?;
-            write_doc_tx(&tx, kind, &state)?;
-            tx.commit().map_err(|e| db_err("commit transaction", e))?;
-            Ok(out)
-        })
-    }
-}
+    // --- Project Graphs ---
 
-impl Drop for Store {
-    fn drop(&mut self) {
-        self.checkpoint();
+    pub fn list_graphs(&self) -> Result<Vec<ProjectGraph>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT body FROM project_graphs ORDER BY updated_at DESC, project ASC")
+            .map_err(|e| db_err("prepare list_graphs", e))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| db_err("query list_graphs", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let body = row.map_err(|e| db_err("read graph row", e))?;
+            let graph: ProjectGraph = serde_json::from_str(&body).map_err(|e| {
+                OrchestratorError::new(ErrorCode::InternalError, format!("corrupt graph row: {e}"))
+            })?;
+            out.push(graph);
+        }
+        Ok(out)
     }
-}
 
-pub(crate) fn summarize_captains(
-    captains: &CaptainRegistryData,
-    tasks: &[TaskRecord],
-) -> Vec<CaptainSummary> {
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for task in tasks {
-        if let Some(cat) = task.category.as_deref() {
-            *counts.entry(cat).or_insert(0) += 1;
+    pub fn get_graph(&self, project: &str) -> Result<Option<ProjectGraph>> {
+        let conn = self.lock_conn();
+        let body: Option<String> = conn
+            .query_row(
+                "SELECT body FROM project_graphs WHERE project = ?1",
+                params![project],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| db_err("get_graph", e))?;
+        match body {
+            Some(raw) => {
+                let graph: ProjectGraph = serde_json::from_str(&raw).map_err(|e| {
+                    OrchestratorError::new(ErrorCode::InternalError, format!("corrupt graph row: {e}"))
+                })?;
+                Ok(Some(graph))
+            }
+            None => Ok(None),
         }
     }
-    // CaptainRegistryData is a BTreeMap, so iteration is already sorted by category.
-    captains
-        .iter()
-        .map(|(category, rec)| CaptainSummary {
-            category: category.clone(),
-            charter: rec.charter.clone(),
-            session_id: rec.session_id.clone(),
-            created_at: rec.created_at,
-            last_dispatch_at: rec.last_dispatch_at,
-            task_count: counts.get(category.as_str()).copied().unwrap_or(0),
-        })
-        .collect()
+
+    pub fn upsert_graph(&self, graph: &ProjectGraph) -> Result<()> {
+        let body = serde_json::to_string(graph).map_err(|e| {
+            OrchestratorError::new(ErrorCode::InternalError, format!("serialize graph: {e}"))
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO project_graphs (project, body, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(project) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
+            params![graph.project, body, graph.updated_at],
+        )
+        .map_err(|e| db_err("upsert_graph", e))?;
+        Ok(())
+    }
+
+    pub fn delete_graph(&self, project: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM project_graphs WHERE project = ?1", params![project])
+            .map_err(|e| db_err("delete_graph", e))?;
+        Ok(())
+    }
+
+    // --- Model Routing Config (persisted in meta table) ---
+
+    pub fn load_routing(&self) -> Result<ModelRoutingConfig> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![MODEL_ROUTING_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| db_err("load_routing", e))?;
+        match raw {
+            Some(json_str) => serde_json::from_str(&json_str).map_err(|e| {
+                OrchestratorError::new(ErrorCode::InternalError, format!("corrupt model_routing: {e}"))
+            }),
+            None => Ok(ModelRoutingConfig::default()),
+        }
+    }
+
+    pub fn save_routing(&self, cfg: &ModelRoutingConfig) -> Result<()> {
+        let body = serde_json::to_string(cfg).map_err(|e| {
+            OrchestratorError::new(ErrorCode::InternalError, format!("serialize model_routing: {e}"))
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![MODEL_ROUTING_KEY, body],
+        )
+        .map_err(|e| db_err("save_routing", e))?;
+        Ok(())
+    }
+
+    // --- External Trigger Deduplication ---
+
+    pub fn mark_trigger_seen(&self, fingerprint: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        let n = conn
+            .execute(
+                "INSERT OR IGNORE INTO processed_triggers (fingerprint, processed_at) VALUES (?1, ?2)",
+                params![fingerprint, now_ms()],
+            )
+            .map_err(|e| db_err("mark_trigger_seen", e))?;
+        Ok(n > 0)
+    }
 }
 
-fn create_state_dir(dir: &Path) -> Result<()> {
+fn init_v2_schema(conn: &mut Connection) -> Result<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| db_err("begin schema init", e))?;
+    let has_meta: bool = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| db_err("check meta table", e))?
+        .unwrap_or(false);
+    let version: Option<String> = if has_meta {
+        tx.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![SCHEMA_VERSION_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| db_err("read schema_version", e))?
+    } else {
+        None
+    };
+    if version.as_deref() != Some(SCHEMA_VERSION_V2) {
+        // Wipe legacy v0.7 docs table and any stale tables per ADR-0017.
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS docs;\
+             DROP TABLE IF EXISTS tasks;\
+             DROP TABLE IF EXISTS console_managers;\
+             DROP TABLE IF EXISTS sidebar_done;\
+             DROP TABLE IF EXISTS active_turns;\
+             DROP TABLE IF EXISTS processed_triggers;\
+             DROP TABLE IF EXISTS project_graphs;\
+             DROP TABLE IF EXISTS meta;",
+        )
+        .map_err(|e| db_err("drop legacy schema", e))?;
+        tx.execute_batch(DDL_V2).map_err(|e| db_err("create v2 schema", e))?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            params![SCHEMA_VERSION_KEY, SCHEMA_VERSION_V2],
+        )
+        .map_err(|e| db_err("write schema_version", e))?;
+    } else {
+        tx.execute_batch(DDL_V2).map_err(|e| db_err("ensure v2 schema", e))?;
+    }
+    tx.commit().map_err(|e| db_err("commit schema init", e))
+}
+
+fn create_state_dir(path: &Path) -> Result<()> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     builder.mode(0o700);
-    builder.create(dir).map_err(|e| {
+    builder.create(path).map_err(|e| {
         OrchestratorError::new(
             ErrorCode::InternalError,
-            format!("failed to create state dir {}: {e}", dir.display()),
+            format!("failed to create state dir {}: {e}", path.display()),
         )
     })
 }
 
-fn import_legacy(conn: &mut Connection, state_dir: &Path) -> Result<()> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| db_err("begin legacy import transaction", e))?;
-    let already_imported: Option<String> = tx
-        .query_row(
-            "SELECT value FROM meta WHERE key = ?1",
-            params![LEGACY_IMPORT_KEY],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| db_err("query legacy-import marker", e))?;
-    if already_imported.is_some() {
-        tx.commit().map_err(|e| db_err("commit legacy import check", e))?;
-        return Ok(());
-    }
-    for (kind, file_name) in LEGACY_DOCS {
-        let file_path = state_dir.join(file_name);
-        let Ok(body) = fs::read_to_string(&file_path) else {
-            continue;
-        };
-        if body.trim().is_empty() {
-            continue;
-        }
-        if serde_json::from_str::<Value>(&body).is_err() {
-            continue;
-        }
-        tx.execute(
-            "INSERT OR IGNORE INTO docs (kind, body) VALUES (?1, ?2)",
-            params![kind, body],
-        )
-        .map_err(|e| db_err("insert legacy doc", e))?;
-    }
-    tx.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-        params![LEGACY_IMPORT_KEY, now_ms().to_string()],
-    )
-    .map_err(|e| db_err("write legacy-import marker", e))?;
-    tx.commit().map_err(|e| db_err("commit legacy import", e))?;
-    Ok(())
-}
-
-fn read_doc_conn(conn: &Connection, kind: &str) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT body FROM docs WHERE kind = ?1",
-        params![kind],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(|e| db_err("read doc", e))
-}
-
-fn read_doc_tx(tx: &Transaction<'_>, kind: &str) -> Result<Option<String>> {
-    tx.query_row(
-        "SELECT body FROM docs WHERE kind = ?1",
-        params![kind],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(|e| db_err("read doc", e))
-}
-
-/// Offload blocking SQLite work off Tokio's multi-threaded async worker pool.
-fn with_blocking<R>(f: impl FnOnce() -> R) -> R {
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
-    }
-}
-
-fn write_doc_tx<T: serde::Serialize>(tx: &Transaction<'_>, kind: &str, value: &T) -> Result<()> {
-    let body = serde_json::to_string(value).map_err(|e| {
-        OrchestratorError::new(
-            ErrorCode::InternalError,
-            format!("failed to serialize docs.{kind}: {e}"),
-        )
-    })?;
-    tx.execute(
-        "INSERT OR REPLACE INTO docs (kind, body) VALUES (?1, ?2)",
-        params![kind, body],
-    )
-    .map_err(|e| db_err("write doc", e))?;
-    Ok(())
-}
-
-fn parse_json_value(kind: &str, raw: &str) -> Result<Value> {
-    serde_json::from_str::<Value>(raw).map_err(|e| {
-        OrchestratorError::new(
-            ErrorCode::InternalError,
-            format!("corrupt JSON in docs.{kind}: {e}"),
-        )
-    })
-}
-
-fn parse_tasks_doc(raw: Option<&str>) -> Result<Vec<TaskRecord>> {
-    let Some(body) = raw else {
-        return Ok(Vec::new());
-    };
-    let val = parse_json_value("tasks", body)?;
-    let arr = val.as_array().ok_or_else(|| {
-        OrchestratorError::new(
-            ErrorCode::InternalError,
-            "corrupt docs.tasks: expected JSON array",
-        )
-    })?;
-    Ok(arr.iter().filter_map(normalize_task).collect())
-}
-
-fn parse_captains_doc(raw: Option<&str>) -> Result<CaptainRegistryData> {
-    let Some(body) = raw else {
-        return Ok(BTreeMap::new());
-    };
-    let val = parse_json_value("captains", body)?;
-    let obj = val.as_object().ok_or_else(|| {
-        OrchestratorError::new(
-            ErrorCode::InternalError,
-            "corrupt docs.captains: expected JSON object",
-        )
-    })?;
-    let mut out: CaptainRegistryData = BTreeMap::new();
-    for (category, entry) in obj {
-        if category == "__proto__" || category == "constructor" || category == "prototype" {
-            continue;
-        }
-        if let Some(rec) = normalize_captain_entry(entry) {
-            out.insert(category.clone(), rec);
-        }
-    }
-    Ok(out)
-}
-
-fn parse_console_doc(raw: Option<&str>) -> Result<ConsoleState> {
-    let Some(body) = raw else {
-        return Ok(ConsoleState::default());
-    };
-    let val = parse_json_value("console", body)?;
-    if !val.is_object() {
-        return Err(OrchestratorError::new(
-            ErrorCode::InternalError,
-            "corrupt docs.console: expected JSON object",
-        ));
-    }
-    Ok(normalize_console_state(&val))
-}
-
-fn parse_settings_doc(raw: Option<&str>) -> Result<TaskSettings> {
-    let Some(body) = raw else {
-        return Ok(TaskSettings::default());
-    };
-    let val = parse_json_value("settings", body)?;
-    if !val.is_object() {
-        return Err(OrchestratorError::new(
-            ErrorCode::InternalError,
-            "corrupt docs.settings: expected JSON object",
-        ));
-    }
-    Ok(normalize_settings(&val))
-}
-
-fn canonicalize_settings(settings: &TaskSettings) -> Result<TaskSettings> {
-    let val = serde_json::to_value(settings).map_err(|e| {
-        OrchestratorError::new(
-            ErrorCode::InternalError,
-            format!("failed to normalize settings: {e}"),
-        )
-    })?;
-    Ok(normalize_settings(&val))
-}
-
-fn db_err(op: &str, err: rusqlite::Error) -> OrchestratorError {
-    OrchestratorError::new(ErrorCode::InternalError, format!("sqlite {op} failed: {err}"))
+fn db_err(action: &str, err: rusqlite::Error) -> OrchestratorError {
+    OrchestratorError::new(ErrorCode::InternalError, format!("sqlite {action} failed: {err}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{CaptainRecord, ConsoleManagerRecord, RunMode, Status, TaskSituation};
-    use std::sync::Arc;
-    use std::thread;
+    use crate::models::{RunMode, Status};
     use tempfile::TempDir;
 
-    fn assert_send_sync<T: Send + Sync>() {}
-
-    fn sample_task(id: &str, category: Option<&str>) -> TaskRecord {
+    fn sample_task(id: &str) -> TaskRecord {
+        let now = now_ms();
         TaskRecord {
-            id: id.to_string(),
-            title: format!("task-{id}"),
-            content: String::new(),
-            status: Status::NotStarted,
+            id: id.into(),
+            title: "测试任务".into(),
+            content: "做一件事".into(),
+            status: Status::Queued,
+            project: "/tmp/proj".into(),
+            directory: "/tmp/proj".into(),
             run_mode: RunMode::Cwd,
-            directory: "/tmp".to_string(),
-            situation: None,
             worktree_branch: None,
-            merge_commit: None,
-            merge_error: None,
-            auto_retries: None,
-            conversations: None,
-            category: category.map(ToString::to_string),
-            captain_session_id: None,
-            dispatch_round: 0,
+            worktree_path: None,
+            global_session_id: None,
+            project_session_id: None,
+            exec_session_id: None,
+            source: None,
+            goal_id: None,
+            batch: None,
+            depends_on: Vec::new(),
+            pause_reason: None,
+            model: None,
+            escalation_index: 0,
+            model_history: Vec::new(),
+            needs_review: false,
+            acknowledged: false,
+            auto_retries: 0,
+            questions: vec![],
             report: None,
-            test_doc: None,
-            test_started_at: None,
-            execution_started_at: None,
-            needs_final_review: false,
-            last_nudge_at: None,
-            last_reply: None,
-            console_session_id: None,
-            project: None,
-            sources: None,
-            questions: None,
-            next_steps: None,
-            created_at: 1,
-            updated_at: 1,
-            extra: BTreeMap::new(),
+            reports: Vec::new(),
+            created_at: now,
+            updated_at: now,
         }
     }
 
     #[test]
-    fn store_is_send_sync_and_opens_wal_with_0700_dir() {
-        assert_send_sync::<Store>();
-        let tmp = TempDir::new().unwrap();
-        let nested = tmp.path().join("state");
-        let store = Store::open(&nested).unwrap();
-        assert_eq!(store.state_dir(), fs::canonicalize(&nested).unwrap());
-        assert_eq!(store.db_path(), store.state_dir().join("task-manager.db"));
-        #[cfg(unix)]
+    fn wipes_legacy_docs_table_cleanly_on_v2_open() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join(DB_FILE);
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(store.state_dir()).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700);
-        }
-        let journal_mode: String = {
-            let conn = store.conn.lock().unwrap();
-            conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap()
-        };
-        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
-        store.checkpoint();
-    }
-
-    #[test]
-    fn legacy_import_is_idempotent_skips_corrupt_and_preserves_disk_files() {
-        let tmp = TempDir::new().unwrap();
-        let tasks_json = serde_json::to_string(&vec![sample_task("legacy-1", Some("ops"))]).unwrap();
-        fs::write(tmp.path().join("tasks.json"), &tasks_json).unwrap();
-        fs::write(tmp.path().join("captains.json"), "{not valid json").unwrap();
-        fs::write(tmp.path().join("console.json"), "   ").unwrap();
-        fs::write(
-            tmp.path().join("settings.json"),
-            r#"{"allowedModels":["p/m"],"situationModels":{"simple":"p/m"}}"#, 
-        )
-        .unwrap();
-
-        let store = Store::open(tmp.path()).unwrap();
-        let tasks = store.load_tasks().unwrap();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].id, "legacy-1");
-        // Corrupt captains.json was skipped instead of poisoning docs.
-        assert!(store.load_captains().unwrap().is_empty());
-        assert!(store.load_console().unwrap().global.is_none());
-        assert_eq!(store.load_settings().unwrap().allowed_models, vec!["p/m"]);
-
-        // Mutate DB and reopen: legacy files must neither be overwritten nor re-imported.
-        store
-            .mutate_tasks(|list| {
-                list[0].title = "updated".to_string();
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(fs::read_to_string(tmp.path().join("tasks.json")).unwrap(), tasks_json);
-        drop(store);
-
-        let reopened = Store::open(tmp.path()).unwrap();
-        assert_eq!(reopened.load_tasks().unwrap()[0].title, "updated");
-    }
-
-    #[test]
-    fn corrupt_db_json_returns_internal_error_and_refuses_overwrite() {
-        let tmp = TempDir::new().unwrap();
-        let store = Store::open(tmp.path()).unwrap();
-        {
-            let conn = store.conn.lock().unwrap();
-            conn.execute(
-                "INSERT OR REPLACE INTO docs (kind, body) VALUES ('tasks', '{corrupt')",
-                [],
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE docs (kind TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;\
+                 INSERT INTO docs VALUES ('tasks', '[{\"id\":\"old\"}]');",
             )
             .unwrap();
         }
-        let load_err = store.load_tasks().unwrap_err();
-        assert_eq!(load_err.code, ErrorCode::InternalError);
-
-        let mut called = false;
-        let mutate_err = store
-            .mutate_tasks(|tasks| {
-                called = true;
-                tasks.push(sample_task("new", None));
-                Ok(())
-            })
-            .unwrap_err();
-        assert_eq!(mutate_err.code, ErrorCode::InternalError);
-        assert!(!called);
-
-        // Verify the corrupt payload was NOT silently overwritten.
-        let raw: String = {
-            let conn = store.conn.lock().unwrap();
-            conn.query_row("SELECT body FROM docs WHERE kind = 'tasks'", [], |r| r.get(0))
-                .unwrap()
-        };
-        assert_eq!(raw, "{corrupt");
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.list_tasks().unwrap().is_empty());
+        // Re-opening keeps v2 data intact.
+        store.upsert_task(&sample_task("t1")).unwrap();
+        drop(store);
+        let store2 = Store::open(dir.path()).unwrap();
+        assert_eq!(store2.list_tasks().unwrap().len(), 1);
     }
 
     #[test]
-    fn failed_mutation_rolls_back_transaction() {
-        let tmp = TempDir::new().unwrap();
-        let store = Store::open(tmp.path()).unwrap();
-        store
-            .mutate_tasks(|list| {
-                list.push(sample_task("t1", None));
+    fn crud_tasks_managers_sidebar_turns_and_triggers() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let t = sample_task("t-1");
+        store.upsert_task(&t).unwrap();
+        let updated = store
+            .mutate_task("t-1", |rec| {
+                rec.status = Status::Running;
                 Ok(())
             })
             .unwrap();
-        let err = store
-            .mutate_tasks(|list| {
-                list[0].title = "should-not-persist".to_string();
-                Err::<(), _>(OrchestratorError::new(ErrorCode::InvalidInput, "abort"))
-            })
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidInput);
-        assert_eq!(store.load_tasks().unwrap()[0].title, "task-t1");
-    }
-
-    #[test]
-    fn concurrent_mutations_across_threads_and_handles_never_lose_updates() {
-        let tmp = TempDir::new().unwrap();
-        let store = Arc::new(Store::open(tmp.path()).unwrap());
-        store
-            .mutate_tasks(|list| {
-                list.push(sample_task("counter", None));
-                Ok(())
-            })
-            .unwrap();
-
-        let mut handles = Vec::new();
-        for i in 0..30 {
-            let s = Arc::clone(&store);
-            handles.push(thread::spawn(move || {
-                s.mutate_tasks(|list| {
-                    list[0].dispatch_round += 1;
-                    Ok(())
-                })
-                .unwrap();
-                s.mutate_captains(|reg| {
-                    reg.insert(
-                        format!("cat-{i:02}"),
-                        CaptainRecord {
-                            charter: format!("charter-{i}"),
-                            session_id: None,
-                            created_at: i as i64,
-                            last_dispatch_at: None,
-                        },
-                    );
-                    Ok(())
-                })
-                .unwrap();
-            }));
-        }
-        // Also spawn a second Store handle against the same DB to verify busy_timeout + BEGIN IMMEDIATE.
-        let path_clone = tmp.path().to_path_buf();
-        handles.push(thread::spawn(move || {
-            let other = Store::open(&path_clone).unwrap();
-            for _ in 0..10 {
-                other
-                    .mutate_tasks(|list| {
-                        list[0].dispatch_round += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-            }
-        }));
-
-        for h in handles {
-            h.join().unwrap();
-        }
-        assert_eq!(store.load_tasks().unwrap()[0].dispatch_round, 40);
-        assert_eq!(store.load_captains().unwrap().len(), 30);
-    }
-
-    #[test]
-    fn settings_save_and_mutate_normalize_routes() {
-        let tmp = TempDir::new().unwrap();
-        let store = Store::open(tmp.path()).unwrap();
-        let mut situation_models = BTreeMap::new();
-        situation_models.insert(TaskSituation::Simple, "p/a".into());
-        situation_models.insert(TaskSituation::Complex, "p/unlisted".into());
-        let input = TaskSettings {
-            allowed_models: vec!["p/a".into(), "p/a".into(), "bad-route".into()],
-            situation_models,
-        };
-        let saved = store.save_settings(&input).unwrap();
-        assert_eq!(saved.allowed_models, vec!["p/a"]);
-        assert_eq!(saved.situation_models.get(&TaskSituation::Simple).map(String::as_str), Some("p/a"));
-        assert!(!saved.situation_models.contains_key(&TaskSituation::Complex));
+        assert_eq!(updated.status, Status::Running);
+        assert!(store.delete_task("t-1").unwrap());
+        assert!(store.get_task("t-1").unwrap().is_none());
 
         store
-            .mutate_settings(|s| {
-                s.allowed_models.push("p/b".into());
-                s.situation_models.insert(TaskSituation::Complex, "p/b".into());
-                Ok(())
-            })
+            .save_manager(
+                "global",
+                &ManagerEntry {
+                    session_id: "sg".into(),
+                    cwd: "/tmp/c".into(),
+                    preset: "task-console-global".into(),
+                    created_at: 1,
+                    updated_at: 2,
+                },
+            )
             .unwrap();
-        let loaded = store.load_settings().unwrap();
-        assert_eq!(loaded.allowed_models, vec!["p/a", "p/b"]);
-        assert_eq!(loaded.situation_models.get(&TaskSituation::Complex).map(String::as_str), Some("p/b"));
-    }
-
-    #[test]
-    fn summarize_captains_is_sorted_and_counts_accurately() {
-        let mut captains = CaptainRegistryData::new();
-        captains.insert(
-            "zeta".into(),
-            CaptainRecord {
-                charter: "z".into(),
-                session_id: Some("s-z".into()),
-                created_at: 10,
-                last_dispatch_at: Some(20),
-            },
-        );
-        captains.insert(
-            "alpha".into(),
-            CaptainRecord {
-                charter: "a".into(),
-                session_id: None,
-                created_at: 5,
-                last_dispatch_at: None,
-            },
-        );
-        let tasks = vec![
-            sample_task("1", Some("zeta")),
-            sample_task("2", Some("zeta")),
-            sample_task("3", Some("unregistered")),
-            sample_task("4", None),
-        ];
-        let summary = summarize_captains(&captains, &tasks);
-        assert_eq!(summary.len(), 2);
-        assert_eq!(summary[0].category, "alpha");
-        assert_eq!(summary[0].task_count, 0);
-        assert_eq!(summary[1].category, "zeta");
-        assert_eq!(summary[1].task_count, 2);
-    }
-
-    #[test]
-    fn compat_open_copy_of_dsh_dev_task_manager_db_readonly() {
-        let Ok(home) = std::env::var("HOME") else {
-            return;
-        };
-        let src_dir = PathBuf::from(home).join(".dsh-dev/task-manager");
-        let src_db = src_dir.join(DB_FILE);
-        if !src_db.exists() {
-            return;
-        }
-        let tmp = TempDir::new().unwrap();
-        for suffix in ["", "-wal", "-shm"] {
-            let name = format!("{DB_FILE}{suffix}");
-            let src = src_dir.join(&name);
-            if src.exists() {
-                fs::copy(&src, tmp.path().join(&name)).unwrap();
-            }
-        }
-        // Open the copied database and verify all four document kinds load cleanly.
-        let store = Store::open(tmp.path()).unwrap();
-        let tasks = store.load_tasks().unwrap();
-        let captains = store.load_captains().unwrap();
         let console = store.load_console().unwrap();
-        let settings = store.load_settings().unwrap();
-        // Only schema/round-trip is asserted: the dev instance rewrites (and may clear) tasks at runtime.
-        for task in &tasks {
-            assert!(!task.id.is_empty(), "every stored task keeps its id");
-        }
-        let _ = console.global.as_ref();
-        let _ = &settings.allowed_models;
-        let _ = summarize_captains(&captains, &tasks);
-    }
+        assert_eq!(console.global.unwrap().session_id, "sg");
 
-    /// The PRODUCTION home's database, opened by the Rust core (read-only copy).
-    ///
-    /// A cutover fails loudly if the core cannot read the live `~/.dsh` store; this
-    /// test proves the schema/round-trip before anyone restarts 3080.
-    #[test]
-    fn compat_open_copy_of_production_task_manager_db_readonly() {
-        let Ok(home) = std::env::var("HOME") else {
-            return;
+        let sd = SidebarDoneState {
+            shown: vec!["s1".into()],
+            unread: vec!["s1".into(), "s2".into()],
         };
-        let src_dir = PathBuf::from(home).join(".dsh/task-manager");
-        let src_db = src_dir.join(DB_FILE);
-        if !src_db.exists() {
-            return;
-        }
-        let tmp = TempDir::new().unwrap();
-        for suffix in ["", "-wal", "-shm"] {
-            let name = format!("{DB_FILE}{suffix}");
-            let src = src_dir.join(&name);
-            if src.exists() {
-                fs::copy(&src, tmp.path().join(&name)).unwrap();
-            }
-        }
-        let store = Store::open(tmp.path()).unwrap();
-        let tasks = store.load_tasks().unwrap();
-        let captains = store.load_captains().unwrap();
-        let console = store.load_console().unwrap();
-        let settings = store.load_settings().unwrap();
-        // Content changes at runtime; schema and round-trip are what matter here.
-        for task in &tasks {
-            assert!(!task.id.is_empty(), "every stored task keeps its id");
-        }
-        let _ = console.global.as_ref();
-        let _ = &settings.allowed_models;
-        let _ = summarize_captains(&captains, &tasks);
-    }
+        store.save_sidebar_done(&sd).unwrap();
+        assert_eq!(store.load_sidebar_done().unwrap(), sd);
 
-    #[test]
-    fn console_mutation_and_wrong_json_shape_rejection() {
-        let tmp = TempDir::new().unwrap();
-        let store = Store::open(tmp.path()).unwrap();
-        store
-            .mutate_console(|c| {
-                c.global = Some(ConsoleManagerRecord {
-                    session_id: "s-global".into(),
-                    created_at: 42,
-                    last_used_at: Some(99),
-                    sources: Some(vec!["inbox".into()]),
-                    ..Default::default()
-                });
-                Ok(())
-            })
-            .unwrap();
-        let loaded = store.load_console().unwrap();
-        assert_eq!(loaded.global.as_ref().unwrap().session_id, "s-global");
+        store.track_turn("s-a").unwrap();
+        assert_eq!(store.list_active_turns().unwrap(), vec!["s-a"]);
+        store.drop_turn("s-a").unwrap();
+        assert!(store.list_active_turns().unwrap().is_empty());
 
-        // Wrong top-level JSON types must also return InternalError and never wipe.
-        {
-            let conn = store.conn.lock().unwrap();
-            conn.execute("INSERT OR REPLACE INTO docs (kind, body) VALUES ('tasks', '{}')", []).unwrap();
-            conn.execute("INSERT OR REPLACE INTO docs (kind, body) VALUES ('captains', '[]')", []).unwrap();
-            conn.execute("INSERT OR REPLACE INTO docs (kind, body) VALUES ('console', '123')", []).unwrap();
-            conn.execute("INSERT OR REPLACE INTO docs (kind, body) VALUES ('settings', '[]')", []).unwrap();
-        }
-        assert_eq!(store.load_tasks().unwrap_err().code, ErrorCode::InternalError);
-        assert_eq!(store.load_captains().unwrap_err().code, ErrorCode::InternalError);
-        assert_eq!(store.load_console().unwrap_err().code, ErrorCode::InternalError);
-        assert_eq!(store.load_settings().unwrap_err().code, ErrorCode::InternalError);
-    }
-
-    #[test]
-    fn stored_docs_use_compact_json_without_pretty_newlines() {
-        let tmp = TempDir::new().unwrap();
-        let store = Store::open(tmp.path()).unwrap();
-        store
-            .mutate_tasks(|tasks| {
-                tasks.push(sample_task("compact-1", Some("ops")));
-                Ok(())
-            })
-            .unwrap();
-        let conn = store.conn.lock().unwrap();
-        let raw: String = conn
-            .query_row("SELECT body FROM docs WHERE kind = 'tasks'", [], |r| r.get(0))
-            .unwrap();
-        assert!(!raw.contains('\n'), "stored blob should be compact JSON: {raw}");
+        assert!(store.mark_trigger_seen("fp1").unwrap());
+        assert!(!store.mark_trigger_seen("fp1").unwrap());
+        store.checkpoint_truncate();
     }
 }

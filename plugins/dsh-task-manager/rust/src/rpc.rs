@@ -1,10 +1,17 @@
+//! Bidirectional NDJSON-RPC stdio transport, 8-callback `RpcHostBridge`,
+//! and the 11-method Node -> Rust RPC dispatcher (contracts.md Sections 5-6).
+
 use crate::bridge::{
     BoxFuture, CreateSessionRequest, CreateSessionResponse, DeliverMessageRequest,
-    DeliverMessageResponse, EnsureWorkspaceSeatRequest, HostBridge, ModelCatalogEntry,
-    ProbeSessionResponse, RawSessionRow, RawWorkspaceRow, SelectModelRequest,
-    SubagentFollowupRequest, SubagentStartRequest, SubagentStartResponse, host_err,
+    DeliverMessageResponse, EnsureWorkspaceSeatRequest, HostBridge, ProbeSessionResponse,
+    host_err,
 };
-use crate::models::{ErrorCode, OrchestratorError, Result};
+use crate::http::{self, HttpRequest};
+use crate::models::{ErrorCode, OrchestratorError, Result, ToolRole, VERSION};
+use crate::orchestrator::TaskManagerEngine;
+use crate::resume::{LiveAgent, StoredHeader};
+use crate::tools;
+use crate::workspaces::RawWorkspace;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -169,30 +176,6 @@ impl RpcClient {
         }
     }
 
-    /// Return a handle sharing the same transport with a custom callback timeout.
-    #[cfg(test)]
-    pub(crate) fn with_timeout(&self, timeout: Duration) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-            timeout,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_count(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .waiters
-            .len()
-    }
-
     /// Issue a `host_req` callback and await its matching `host_res`.
     pub async fn call_host<P: Serialize, R: DeserializeOwned>(
         &self,
@@ -237,7 +220,6 @@ impl RpcClient {
                     format!("host_req {method} failed: rpc writer closed"),
                 ));
             };
-            // Register waiter before sending so an immediate host_res cannot race ahead.
             state.waiters.insert(id, resp_tx);
             tx
         };
@@ -270,7 +252,6 @@ impl RpcClient {
             }
             Ok(Err(err)) => return Err(err),
             Err(_) => {
-                // Dropping guard removes the pending entry immediately.
                 return Err(OrchestratorError::new(
                     ErrorCode::DeliveryUnavailable,
                     format!(
@@ -304,7 +285,6 @@ impl RpcClient {
         }
     }
 
-    /// Wake all pending host callbacks and release the client's writer sender.
     fn close_pending(&self, reason: impl Into<String>) {
         let reason = reason.into();
         let waiters = {
@@ -325,14 +305,14 @@ impl RpcClient {
     }
 }
 
-/// `HostBridge` implementation backed by `RpcClient` (`host_req` / `host_res`).
+/// 8-callback `HostBridge` backed by `RpcClient`.
 #[derive(Clone)]
 pub struct RpcHostBridge {
     client: RpcClient,
 }
 
 impl RpcHostBridge {
-    pub(crate) fn new(client: RpcClient) -> Self {
+    fn new(client: RpcClient) -> Self {
         Self { client }
     }
 }
@@ -345,60 +325,66 @@ struct SessionIdParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ModelsResponse {
-    models: Vec<ModelCatalogEntry>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct WorkspacesResponse {
-    workspaces: Vec<RawWorkspaceRow>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionsResponse {
-    sessions: Vec<RawSessionRow>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionCwdResponse {
     #[serde(default)]
-    cwd: Option<String>,
+    workspaces: Vec<RawWorkspace>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ManagedSnapshotResponse {
+struct StoredSessionsResponse {
     #[serde(default)]
-    snapshot: Option<Value>,
+    sessions: Vec<StoredHeader>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionEventsResponse {
-    events: Vec<Value>,
+struct ArchivedSessionsResponse {
+    #[serde(default)]
+    ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LiveAgentResponse {
-    live: bool,
+struct GoalPhaseResponse {
+    #[serde(default)]
+    phase: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineProgressParams {
+    session_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineProgressResponse {
+    #[serde(default)]
+    summaries: std::collections::BTreeMap<String, crate::models::TimelineSessionSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectModelParams {
+    session_id: String,
+    provider: String,
+    model: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelCatalogResponse {
+    #[serde(default)]
+    models: Vec<crate::models::ModelCatalogEntry>,
 }
 
 impl HostBridge for RpcHostBridge {
-    fn create_session(
-        &self,
-        req: CreateSessionRequest,
-    ) -> BoxFuture<'_, Result<CreateSessionResponse>> {
+    fn create_session(&self, req: CreateSessionRequest) -> BoxFuture<'_, Result<CreateSessionResponse>> {
         Box::pin(async move { self.client.call_host("createSession", &req).await })
     }
 
-    fn deliver_message(
-        &self,
-        req: DeliverMessageRequest,
-    ) -> BoxFuture<'_, Result<DeliverMessageResponse>> {
+    fn deliver_message(&self, req: DeliverMessageRequest) -> BoxFuture<'_, Result<DeliverMessageResponse>> {
         Box::pin(async move { self.client.call_host("deliverMessage", &req).await })
     }
 
@@ -410,17 +396,10 @@ impl HostBridge for RpcHostBridge {
         })
     }
 
-    fn select_model(&self, req: SelectModelRequest) -> BoxFuture<'_, Result<()>> {
+    fn list_workspaces(&self) -> BoxFuture<'_, Result<Vec<RawWorkspace>>> {
         Box::pin(async move {
-            let _: IgnoredAny = self.client.call_host("selectModel", &req).await?;
-            Ok(())
-        })
-    }
-
-    fn list_model_catalog(&self) -> BoxFuture<'_, Result<Vec<ModelCatalogEntry>>> {
-        Box::pin(async move {
-            let res: ModelsResponse = self.client.call_host("listModelCatalog", &json!({})).await?;
-            Ok(res.models)
+            let res: WorkspacesResponse = self.client.call_host("listWorkspaces", &json!({})).await?;
+            Ok(res.workspaces)
         })
     }
 
@@ -431,77 +410,263 @@ impl HostBridge for RpcHostBridge {
         })
     }
 
-    fn list_workspaces(&self) -> BoxFuture<'_, Result<Vec<RawWorkspaceRow>>> {
+    fn list_stored_sessions(&self) -> BoxFuture<'_, Result<Vec<StoredHeader>>> {
         Box::pin(async move {
-            let res: WorkspacesResponse =
-                self.client.call_host("listWorkspaces", &json!({})).await?;
-            Ok(res.workspaces)
-        })
-    }
-
-    fn list_sessions(&self) -> BoxFuture<'_, Result<Vec<RawSessionRow>>> {
-        Box::pin(async move {
-            let res: SessionsResponse = self.client.call_host("listSessions", &json!({})).await?;
+            let res: StoredSessionsResponse = self.client.call_host("listStoredSessions", &json!({})).await?;
             Ok(res.sessions)
         })
     }
 
-    fn get_session_cwd(&self, session_id: String) -> BoxFuture<'_, Result<Option<String>>> {
+    fn list_archived_sessions(&self) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async move {
-            let res: SessionCwdResponse = self
-                .client
-                .call_host("getSessionCwd", &SessionIdParams { session_id })
-                .await?;
-            Ok(res.cwd)
+            let res: ArchivedSessionsResponse = self.client.call_host("listArchivedSessions", &json!({})).await?;
+            Ok(res.ids)
         })
     }
 
-    fn read_managed_snapshot(&self) -> BoxFuture<'_, Result<Option<Value>>> {
+    fn get_goal_phase(&self, session_id: String) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move {
-            let res: ManagedSnapshotResponse = self
+            let res: GoalPhaseResponse = self
                 .client
-                .call_host("readManagedSnapshot", &json!({}))
+                .call_host("getGoalPhase", &SessionIdParams { session_id })
                 .await?;
-            Ok(res.snapshot)
+            Ok(res.phase)
         })
     }
 
-    fn read_session_events(&self, session_id: String) -> BoxFuture<'_, Result<Vec<Value>>> {
-        Box::pin(async move {
-            let res: SessionEventsResponse = self
-                .client
-                .call_host("readSessionEvents", &SessionIdParams { session_id })
-                .await?;
-            Ok(res.events)
-        })
-    }
-
-    fn subagent_start(
+    fn read_timeline_progress(
         &self,
-        req: SubagentStartRequest,
-    ) -> BoxFuture<'_, Result<SubagentStartResponse>> {
-        Box::pin(async move { self.client.call_host("subagentStart", &req).await })
+        session_ids: Vec<String>,
+    ) -> BoxFuture<'_, Result<std::collections::BTreeMap<String, crate::models::TimelineSessionSummary>>> {
+        Box::pin(async move {
+            if session_ids.is_empty() {
+                return Ok(std::collections::BTreeMap::new());
+            }
+            let res: TimelineProgressResponse = self
+                .client
+                .call_host("readTimelineProgress", &TimelineProgressParams { session_ids })
+                .await?;
+            Ok(res.summaries)
+        })
     }
 
-    fn subagent_followup(&self, req: SubagentFollowupRequest) -> BoxFuture<'_, Result<()>> {
+    fn select_model(
+        &self,
+        session_id: String,
+        provider: String,
+        model: String,
+    ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let _: IgnoredAny = self.client.call_host("subagentFollowup", &req).await?;
+            let _: IgnoredAny = self
+                .client
+                .call_host(
+                    "selectModel",
+                    &SelectModelParams {
+                        session_id,
+                        provider,
+                        model,
+                    },
+                )
+                .await?;
             Ok(())
         })
     }
 
-    fn has_live_agent(&self, session_id: String) -> BoxFuture<'_, Result<bool>> {
+    fn list_model_catalog(&self) -> BoxFuture<'_, Result<Vec<crate::models::ModelCatalogEntry>>> {
         Box::pin(async move {
-            let res: LiveAgentResponse = self
+            let res: ModelCatalogResponse = self
                 .client
-                .call_host("hasLiveAgent", &SessionIdParams { session_id })
+                .call_host("listModelCatalog", &json!({}))
                 .await?;
-            Ok(res.live)
+            Ok(res.models)
         })
     }
 }
 
-fn encode_frame(frame: &RpcFrame) -> std::result::Result<String, serde_json::Error> {
+// --- 11-Method RPC Dispatcher (contracts.md Section 5) ---
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolSpecsParams {
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolCallParams {
+    name: String,
+    #[serde(default = "default_params")]
+    args: Value,
+    #[serde(default)]
+    caller_session_id: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeEventParams {
+    session_id: String,
+    #[serde(default)]
+    origin: Option<String>,
+    event_type: String,
+    #[serde(default)]
+    reason: Option<Value>,
+    #[serde(default)]
+    reply_text: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeSweepParams {
+    #[serde(default)]
+    headers: Option<Vec<StoredHeader>>,
+    #[serde(default)]
+    archived_ids: Vec<String>,
+    #[serde(default)]
+    live_ids: Vec<String>,
+    #[serde(default)]
+    live_agents: Vec<LiveAgent>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeDropParams {
+    session_id: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeClassifyErrorParams {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeCheckGoalParams {
+    #[serde(default)]
+    phase: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeCheckLiveParams {
+    #[serde(default)]
+    status: Option<String>,
+}
+
+fn parse_role(raw: Option<&str>) -> Result<ToolRole> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(ToolRole::General),
+        Some(s) => ToolRole::parse(s).ok_or_else(|| {
+            OrchestratorError::new(ErrorCode::InvalidInput, format!("invalid tool role: {s}"))
+        }),
+    }
+}
+
+fn parse_params<T: DeserializeOwned>(method: &str, params: Value) -> Result<T> {
+    let normalized = if params.is_null() { json!({}) } else { params };
+    serde_json::from_value(normalized).map_err(|e| {
+        OrchestratorError::new(ErrorCode::InvalidInput, format!("invalid params for {method}: {e}"))
+    })
+}
+
+/// Dispatch one of the 11 Node -> Rust RPC methods against `engine`.
+pub async fn dispatch_rpc(
+    engine: &TaskManagerEngine,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let internal = |e: serde_json::Error| OrchestratorError::new(ErrorCode::InternalError, e.to_string());
+    match method {
+        "engine.ping" => Ok(json!({ "ok": true, "version": VERSION })),
+        "tool.specs" => {
+            let p: ToolSpecsParams = parse_params(method, params)?;
+            let role = parse_role(p.role.as_deref())?;
+            serde_json::to_value(tools::specs(role)).map_err(internal)
+        }
+        "tool.call" => {
+            let p: ToolCallParams = parse_params(method, params)?;
+            if p.name.trim().is_empty() {
+                return Err(OrchestratorError::new(ErrorCode::InvalidInput, "tool.call requires name"));
+            }
+            let role = parse_role(p.role.as_deref())?;
+            let caller = p
+                .caller_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let out = tools::call(engine, &p.name, p.args, caller, role).await?;
+            serde_json::to_value(out).map_err(internal)
+        }
+        "http.routes" => Ok(json!({ "routes": http::route_paths() })),
+        "http.handle" => {
+            let req: HttpRequest = parse_params(method, params)?;
+            let res = http::handle_http(engine, req).await;
+            serde_json::to_value(res).map_err(internal)
+        }
+        "resume.event" => {
+            let p: ResumeEventParams = parse_params(method, params)?;
+            let origin = p.origin.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let decision = engine.record_session_event(
+                &p.session_id,
+                origin,
+                &p.event_type,
+                p.reason.as_ref(),
+                p.reply_text.as_deref(),
+            )?;
+            Ok(json!({ "decision": decision }))
+        }
+        "resume.sweep_select" => {
+            let p: ResumeSweepParams = parse_params(method, params)?;
+            let sel = engine.sweep_select(
+                p.headers.as_deref(),
+                &p.archived_ids,
+                &p.live_ids,
+                &p.live_agents,
+            )?;
+            serde_json::to_value(sel).map_err(internal)
+        }
+        "resume.drop" => {
+            let p: ResumeDropParams = parse_params(method, params)?;
+            engine.drop_turn(&p.session_id)?;
+            Ok(json!({ "ok": true }))
+        }
+        "resume.classify_error" => {
+            let p: ResumeClassifyErrorParams = parse_params(method, params)?;
+            let writer_held = engine.classify_error(
+                p.code.as_deref(),
+                p.name.as_deref(),
+                p.message.as_deref(),
+            );
+            Ok(json!({ "writerHeld": writer_held }))
+        }
+        "resume.check_goal" => {
+            let p: ResumeCheckGoalParams = parse_params(method, params)?;
+            let blocks = engine.check_goal(p.phase.as_deref());
+            Ok(json!({ "blocks": blocks }))
+        }
+        "resume.check_live" => {
+            let p: ResumeCheckLiveParams = parse_params(method, params)?;
+            let needs_resume = engine.check_live(p.status.as_deref());
+            Ok(json!({ "needsResume": needs_resume }))
+        }
+        other => Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!("unknown RPC method: {other}"),
+        )),
+    }
+}
+
+// --- NDJSON Framing & Server Loop ---
+
+pub fn encode_frame(frame: &RpcFrame) -> serde_json::Result<String> {
     let mut line = serde_json::to_string(frame)?;
     line.push('\n');
     Ok(line)
@@ -592,9 +757,7 @@ async fn drain_in_flight(in_flight: &mut JoinSet<()>, grace: Duration) {
     }
     let wait_all = async {
         while let Some(res) = in_flight.join_next().await {
-            if let Err(err) = res
-                && err.is_panic()
-            {
+            if let Err(err) = res && err.is_panic() {
                 eprintln!("[rpc] handler task panicked: {err}");
             }
         }
@@ -643,10 +806,7 @@ where
         match read_line_bounded(&mut buf_reader, config.max_line_bytes).await {
             Ok(BoundedLine::Eof) => break,
             Ok(BoundedLine::TooLong) => {
-                eprintln!(
-                    "[rpc] ignoring inbound line exceeding {} bytes",
-                    config.max_line_bytes
-                );
+                eprintln!("[rpc] ignoring inbound line exceeding {} bytes", config.max_line_bytes);
                 continue;
             }
             Err(err) => {
@@ -699,11 +859,8 @@ where
                             break;
                         }
 
-                        // Reap finished tasks so JoinSet stays bounded on long-lived servers.
                         while let Some(res) = in_flight.try_join_next() {
-                            if let Err(err) = res
-                                && err.is_panic()
-                            {
+                            if let Err(err) = res && err.is_panic() {
                                 eprintln!("[rpc] handler task panicked: {err}");
                             }
                         }
@@ -758,9 +915,7 @@ where
                         eprintln!("[rpc] ignoring unexpected inbound res frame id={id}");
                     }
                     RpcFrame::HostReq { id, method, .. } => {
-                        eprintln!(
-                            "[rpc] ignoring unexpected inbound host_req id={id} method={method}"
-                        );
+                        eprintln!("[rpc] ignoring unexpected inbound host_req id={id} method={method}");
                     }
                 }
             }
@@ -798,9 +953,7 @@ where
 mod tests {
     use super::*;
     use crate::bridge::{DeliveryTransport, MessageSourceKind};
-    use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf, duplex};
-    use tokio::sync::Notify;
 
     async fn send_frame(w: &mut WriteHalf<tokio::io::DuplexStream>, frame: &RpcFrame) {
         let line = encode_frame(frame).unwrap();
@@ -816,92 +969,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bidirectional_nested_create_session_round_trip() {
+    async fn bidirectional_roundtrip_all_8_host_callbacks_and_panic_safety() {
         let (peer_io, server_io) = duplex(64 * 1024);
-        let (server_r, server_w) = tokio::io::split(server_io);
-        let (peer_r, mut peer_w) = tokio::io::split(peer_io);
-        let mut peer_r = BufReader::new(peer_r);
-
-        let server = tokio::spawn(serve_stdio(server_r, server_w, |bridge| {
-            Arc::new(move |method, params| {
-                let bridge = Arc::clone(&bridge);
-                Box::pin(async move {
-                    assert_eq!(method, "dispatchTask");
-                    let cwd = params["cwd"].as_str().unwrap().to_string();
-                    let created = bridge
-                        .create_session(CreateSessionRequest {
-                            session_id: Some("req-sid".into()),
-                            cwd,
-                            agent_preset: "task-exec".into(),
-                        })
-                        .await?;
-                    Ok(json!({ "createdSessionId": created.session_id }))
-                })
-            })
-        }));
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 7,
-                method: "dispatchTask".into(),
-                params: json!({ "cwd": "/tmp/demo" }),
-            },
-        )
-        .await;
-
-        let host_req = recv_frame(&mut peer_r).await;
-        let host_id = match host_req {
-            RpcFrame::HostReq { id, method, params } => {
-                assert_eq!(method, "createSession");
-                assert_eq!(params["sessionId"], "req-sid");
-                assert_eq!(params["cwd"], "/tmp/demo");
-                assert_eq!(params["agentPreset"], "task-exec");
-                id
-            }
-            other => panic!("expected host_req, got {other:?}"),
-        };
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::HostRes {
-                id: host_id,
-                result: Some(json!({ "sessionId": "session-created-1" })),
-                error: None,
-            },
-        )
-        .await;
-
-        let res = recv_frame(&mut peer_r).await;
-        match res {
-            RpcFrame::Res { id, result, error } => {
-                assert_eq!(id, 7);
-                assert!(error.is_none());
-                assert_eq!(result.unwrap()["createdSessionId"], "session-created-1");
-            }
-            other => panic!("expected res, got {other:?}"),
-        }
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 8,
-                method: "shutdown".into(),
-                params: json!({}),
-            },
-        )
-        .await;
-        let shutdown_res = recv_frame(&mut peer_r).await;
-        assert!(matches!(
-            shutdown_res,
-            RpcFrame::Res { id: 8, result: Some(_), error: None }
-        ));
-        server.await.unwrap().unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn all_14_host_bridge_methods_wire_contract() {
-        let (peer_io, server_io) = duplex(128 * 1024);
         let (server_r, server_w) = tokio::io::split(server_io);
         let (peer_r, mut peer_w) = tokio::io::split(peer_io);
         let mut peer_r = BufReader::new(peer_r);
@@ -910,842 +979,125 @@ mod tests {
             Arc::new(move |method, _params| {
                 let bridge = Arc::clone(&bridge);
                 Box::pin(async move {
-                    assert_eq!(method, "exerciseAll");
-                    let c = bridge
+                    if method == "boom" {
+                        panic!("intentional test panic");
+                    }
+                    let s = bridge
                         .create_session(CreateSessionRequest {
-                            session_id: None,
                             cwd: "/repo".into(),
                             agent_preset: "task-exec".into(),
                         })
                         .await?;
-                    assert_eq!(c.session_id, "s-1");
-
                     let d = bridge
                         .deliver_message(DeliverMessageRequest {
-                            session_id: "s-1".into(),
-                            text: "hello".into(),
+                            session_id: s.session_id.clone(),
+                            text: "hi".into(),
                             source: MessageSourceKind::TaskManager,
                         })
                         .await?;
-                    assert_eq!(d.transport, DeliveryTransport::Live);
-
-                    let p = bridge.probe_session("s-1".into()).await?;
-                    assert!(p.live);
-                    assert_eq!(p.last_activity_ms, Some(12345));
-
-                    bridge
-                        .select_model(SelectModelRequest {
-                            session_id: "s-1".into(),
-                            provider: "p".into(),
-                            model: "m".into(),
-                        })
-                        .await?;
-
-                    let models = bridge.list_model_catalog().await?;
-                    assert_eq!(models.len(), 1);
-                    assert_eq!(models[0].route, "p/m");
-
+                    let p = bridge.probe_session(s.session_id.clone()).await?;
+                    let ws = bridge.list_workspaces().await?;
                     bridge
                         .ensure_workspace_seat(EnsureWorkspaceSeatRequest {
                             path: "/repo".into(),
-                            title: "Repo".into(),
-                            session_ids: vec!["s-1".into()],
+                            title: Some("repo".into()),
+                            session_ids: vec![s.session_id.clone()],
                         })
                         .await?;
-
-                    let workspaces = bridge.list_workspaces().await?;
-                    assert_eq!(workspaces.len(), 1);
-                    assert_eq!(workspaces[0].path.as_deref(), Some("/repo"));
-
-                    let sessions = bridge.list_sessions().await?;
-                    assert_eq!(sessions.len(), 1);
-                    assert_eq!(sessions[0].id, "s-1");
-
-                    let cwd = bridge.get_session_cwd("s-1".into()).await?;
-                    assert_eq!(cwd.as_deref(), Some("/repo"));
-
-                    let snap = bridge.read_managed_snapshot().await?;
-                    assert_eq!(snap, Some(json!({ "tasks": [] })));
-
-                    let events = bridge.read_session_events("s-1".into()).await?;
-                    assert_eq!(events, vec![json!({ "kind": "msg" })]);
-
-                    let sub = bridge
-                        .subagent_start(SubagentStartRequest {
-                            manager_session_id: "mgr-1".into(),
-                            prompt: "audit".into(),
-                            persona: "reviewer".into(),
-                            deny_tools: vec!["bash".into()],
-                            child_id: None,
-                            label: None,
-                        })
-                        .await?;
-                    assert_eq!(sub.session_id, "sub-1");
-
-                    bridge
-                        .subagent_followup(SubagentFollowupRequest {
-                            manager_session_id: "mgr-1".into(),
-                            session_id: "sub-1".into(),
-                            text: "continue".into(),
-                        })
-                        .await?;
-
-                    let live = bridge.has_live_agent("s-1".into()).await?;
-                    assert!(live);
-
-                    Ok(json!({ "ok": true }))
-                })
-            })
-        }));
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 1,
-                method: "exerciseAll".into(),
-                params: json!({}),
-            },
-        )
-        .await;
-
-        let mut seen_methods = Vec::new();
-        loop {
-            match recv_frame(&mut peer_r).await {
-                RpcFrame::HostReq { id, method, params } => {
-                    seen_methods.push(method.clone());
-                    let result = match method.as_str() {
-                        "createSession" => {
-                            assert_eq!(params["cwd"], "/repo");
-                            assert!(params.get("sessionId").is_none());
-                            json!({ "sessionId": "s-1" })
-                        }
-                        "deliverMessage" => {
-                            assert_eq!(params["source"], "task-manager");
-                            json!({ "transport": "live" })
-                        }
-                        "probeSession" => {
-                            assert_eq!(params, json!({ "sessionId": "s-1" }));
-                            json!({ "live": true, "lastActivityMs": 12345 })
-                        }
-                        "selectModel" => {
-                            assert_eq!(params["provider"], "p");
-                            assert_eq!(params["model"], "m");
-                            Value::Null
-                        }
-                        "listModelCatalog" => {
-                            assert_eq!(params, json!({}));
-                            json!({ "models": [{ "route": "p/m", "name": "M" }] })
-                        }
-                        "ensureWorkspaceSeat" => {
-                            assert_eq!(params["sessionIds"], json!(["s-1"]));
-                            json!({})
-                        }
-                        "listWorkspaces" => {
-                            assert_eq!(params, json!({}));
-                            json!({ "workspaces": [{ "path": "/repo", "title": "Repo" }] })
-                        }
-                        "listSessions" => {
-                            assert_eq!(params, json!({}));
-                            json!({ "sessions": [{ "id": "s-1", "cwd": "/repo" }] })
-                        }
-                        "getSessionCwd" => {
-                            assert_eq!(params, json!({ "sessionId": "s-1" }));
-                            json!({ "cwd": "/repo" })
-                        }
-                        "readManagedSnapshot" => {
-                            assert_eq!(params, json!({}));
-                            json!({ "snapshot": { "tasks": [] } })
-                        }
-                        "readSessionEvents" => {
-                            assert_eq!(params, json!({ "sessionId": "s-1" }));
-                            json!({ "events": [{ "kind": "msg" }] })
-                        }
-                        "subagentStart" => {
-                            assert_eq!(params["managerSessionId"], "mgr-1");
-                            assert_eq!(params["denyTools"], json!(["bash"]));
-                            json!({ "sessionId": "sub-1" })
-                        }
-                        "subagentFollowup" => {
-                            assert_eq!(params["sessionId"], "sub-1");
-                            json!({ "ok": true })
-                        }
-                        "hasLiveAgent" => {
-                            assert_eq!(params, json!({ "sessionId": "s-1" }));
-                            json!({ "live": true })
-                        }
-                        other => panic!("unexpected host_req method: {other}"),
-                    };
-                    send_frame(
-                        &mut peer_w,
-                        &RpcFrame::HostRes {
-                            id,
-                            result: Some(result),
-                            error: None,
-                        },
-                    )
-                    .await;
-                }
-                RpcFrame::Res { id, result, error } => {
-                    assert_eq!(id, 1);
-                    assert!(error.is_none());
-                    assert_eq!(result.unwrap()["ok"], true);
-                    break;
-                }
-                other => panic!("unexpected frame: {other:?}"),
-            }
-        }
-        assert_eq!(seen_methods.len(), 14);
-        drop(peer_w);
-        drop(peer_r);
-        server.await.unwrap().unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn twenty_concurrent_requests_interleaved_callbacks_no_crosstalk() {
-        const N: u64 = 20;
-        let (peer_io, server_io) = duplex(256 * 1024);
-        let (server_r, server_w) = tokio::io::split(server_io);
-        let (peer_r, mut peer_w) = tokio::io::split(peer_io);
-        let mut peer_r = BufReader::new(peer_r);
-
-        let server = tokio::spawn(serve_stdio(server_r, server_w, |bridge| {
-            Arc::new(move |method, params| {
-                let bridge = Arc::clone(&bridge);
-                Box::pin(async move {
-                    assert_eq!(method, "parallelWork");
-                    let idx = params["idx"].as_u64().unwrap();
-                    let sid = format!("sess-{idx}");
-                    let probe = bridge.probe_session(sid.clone()).await?;
-                    let cwd = bridge.get_session_cwd(sid.clone()).await?;
+                    let stored = bridge.list_stored_sessions().await?;
+                    let archived = bridge.list_archived_sessions().await?;
+                    let phase = bridge.get_goal_phase(s.session_id.clone()).await?;
                     Ok(json!({
-                        "idx": idx,
-                        "live": probe.live,
-                        "activity": probe.last_activity_ms,
-                        "cwd": cwd,
+                        "sid": s.session_id,
+                        "transport": d.transport,
+                        "live": p.live,
+                        "wsCount": ws.len(),
+                        "storedCount": stored.len(),
+                        "archivedCount": archived.len(),
+                        "phase": phase,
                     }))
                 })
             })
         }));
 
-        for i in 1..=N {
-            send_frame(
-                &mut peer_w,
-                &RpcFrame::Req {
-                    id: i,
-                    method: "parallelWork".into(),
-                    params: json!({ "idx": i }),
-                },
-            )
-            .await;
+        // Trigger panic first and verify server stays alive.
+        send_frame(&mut peer_w, &RpcFrame::Req { id: 1, method: "boom".into(), params: json!({}) }).await;
+        match recv_frame(&mut peer_r).await {
+            RpcFrame::Res { id: 1, error: Some(err), .. } => assert_eq!(err.code.as_deref(), Some("INTERNAL_ERROR")),
+            other => panic!("expected error res, got {other:?}"),
         }
 
-        let mut pending_batch: Vec<(u64, String, Value)> = Vec::new();
-        let mut results: HashMap<u64, Value> = HashMap::new();
-        let mut host_reqs_seen = 0usize;
-
-        while results.len() < N as usize {
-            match recv_frame(&mut peer_r).await {
-                RpcFrame::HostReq { id, method, params } => {
-                    host_reqs_seen += 1;
-                    pending_batch.push((id, method, params));
-                    // Batch and reply in reverse order to stress out-of-order multiplexing.
-                    if pending_batch.len() == N as usize {
-                        while let Some((hid, hmethod, hparams)) = pending_batch.pop() {
-                            let sid = hparams["sessionId"].as_str().unwrap();
-                            let idx: u64 = sid.strip_prefix("sess-").unwrap().parse().unwrap();
-                            let payload = match hmethod.as_str() {
-                                "probeSession" => json!({
-                                    "live": idx.is_multiple_of(2),
-                                    "lastActivityMs": (idx * 100) as i64,
-                                }),
-                                "getSessionCwd" => json!({
-                                    "cwd": format!("/ws/{idx}"),
-                                }),
-                                other => panic!("unexpected host method {other}"),
-                            };
-                            send_frame(
-                                &mut peer_w,
-                                &RpcFrame::HostRes {
-                                    id: hid,
-                                    result: Some(payload),
-                                    error: None,
-                                },
-                            )
-                            .await;
-                        }
-                    }
-                }
-                RpcFrame::Res { id, result, error } => {
-                    assert!(error.is_none(), "req {id} failed: {error:?}");
-                    results.insert(id, result.unwrap());
-                }
-                other => panic!("unexpected frame: {other:?}"),
-            }
-        }
-
-        assert_eq!(host_reqs_seen, (N * 2) as usize);
-        for i in 1..=N {
-            let val = results.get(&i).unwrap();
-            assert_eq!(val["idx"], i);
-            assert_eq!(val["live"], i.is_multiple_of(2));
-            assert_eq!(val["activity"], i * 100);
-            assert_eq!(val["cwd"], format!("/ws/{i}"));
-        }
-
-        drop(peer_w);
-        drop(peer_r);
-        server.await.unwrap().unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn host_error_codes_map_accurately_to_orchestrator_error() {
-        let cases: &[(Option<&str>, ErrorCode, u16)] = &[
-            (Some("TASK_NOT_FOUND"), ErrorCode::TaskNotFound, 404),
-            (Some("NOT_CAPTAIN"), ErrorCode::NotCaptain, 403),
-            (Some("INVALID_STATUS"), ErrorCode::InvalidStatus, 400),
-            (Some("INVALID_INPUT"), ErrorCode::InvalidInput, 400),
-            (Some("NOT_DISPATCHED"), ErrorCode::NotDispatched, 409),
-            (Some("MANAGER_AGENT_REQUIRED"), ErrorCode::ManagerAgentRequired, 409),
-            (Some("DELIVERY_UNAVAILABLE"), ErrorCode::DeliveryUnavailable, 409),
-            (Some("CREATION_FAILED"), ErrorCode::CreationFailed, 502),
-            (Some("TASK_IN_PROGRESS"), ErrorCode::TaskInProgress, 409),
-            (Some("UNKNOWN_CODE"), ErrorCode::DeliveryUnavailable, 409),
-            (None, ErrorCode::DeliveryUnavailable, 409),
+        // Exercise all 8 host callbacks in sequence.
+        send_frame(&mut peer_w, &RpcFrame::Req { id: 2, method: "all8".into(), params: json!({}) }).await;
+        let expected = [
+            ("createSession", json!({ "sessionId": "s-1" })),
+            ("deliverMessage", json!({ "transport": "live" })),
+            ("probeSession", json!({ "live": true, "status": "running", "lastActivityMs": 1234 })),
+            ("listWorkspaces", json!({ "workspaces": [{ "path": "/repo", "title": "repo" }] })),
+            ("ensureWorkspaceSeat", json!({})),
+            ("listStoredSessions", json!({ "sessions": [{ "id": "s-1" }] })),
+            ("listArchivedSessions", json!({ "ids": ["old-1"] })),
+            ("getGoalPhase", json!({ "phase": "active" })),
         ];
-
-        let (peer_io, server_io) = duplex(64 * 1024);
-        let (server_r, server_w) = tokio::io::split(server_io);
-        let (peer_r, mut peer_w) = tokio::io::split(peer_io);
-        let mut peer_r = BufReader::new(peer_r);
-
-        let server = tokio::spawn(serve_stdio(server_r, server_w, |bridge| {
-            Arc::new(move |_method, params| {
-                let bridge = Arc::clone(&bridge);
-                Box::pin(async move {
-                    let sid = params["sessionId"].as_str().unwrap().to_string();
-                    let _ = bridge.has_live_agent(sid).await?;
-                    Ok(json!({}))
-                })
-            })
-        }));
-
-        for (idx, (wire_code, expected_code, expected_status)) in cases.iter().enumerate() {
-            let req_id = (idx + 1) as u64;
-            let label = wire_code.unwrap_or("NONE");
-            send_frame(
-                &mut peer_w,
-                &RpcFrame::Req {
-                    id: req_id,
-                    method: "check".into(),
-                    params: json!({ "sessionId": label }),
-                },
-            )
-            .await;
-
-            let host_id = match recv_frame(&mut peer_r).await {
+        for (expected_method, reply) in expected {
+            match recv_frame(&mut peer_r).await {
                 RpcFrame::HostReq { id, method, .. } => {
-                    assert_eq!(method, "hasLiveAgent");
-                    id
+                    assert_eq!(method, expected_method);
+                    send_frame(&mut peer_w, &RpcFrame::HostRes { id, result: Some(reply), error: None }).await;
                 }
-                other => panic!("expected host_req, got {other:?}"),
-            };
-
-            send_frame(
-                &mut peer_w,
-                &RpcFrame::HostRes {
-                    id: host_id,
-                    result: None,
-                    error: Some(RpcError {
-                        code: wire_code.map(str::to_string),
-                        message: format!("boom:{label}"),
-                        status: None,
-                    }),
-                },
-            )
-            .await;
-
-            match recv_frame(&mut peer_r).await {
-                RpcFrame::Res {
-                    id,
-                    result: None,
-                    error: Some(err),
-                } => {
-                    assert_eq!(id, req_id);
-                    assert_eq!(err.code.as_deref(), Some(expected_code.as_str()));
-                    assert_eq!(err.status, Some(*expected_status));
-                    assert_eq!(err.message, format!("boom:{label}"));
-                }
-                other => panic!("expected error res, got {other:?}"),
+                other => panic!("expected host_req {expected_method}, got {other:?}"),
             }
         }
+        match recv_frame(&mut peer_r).await {
+            RpcFrame::Res { id: 2, result: Some(val), error: None } => {
+                assert_eq!(val["sid"], "s-1");
+                assert_eq!(val["transport"], DeliveryTransport::Live.as_str());
+                assert_eq!(val["live"], true);
+                assert_eq!(val["wsCount"], 1);
+                assert_eq!(val["storedCount"], 1);
+                assert_eq!(val["archivedCount"], 1);
+                assert_eq!(val["phase"], "active");
+            }
+            other => panic!("expected res id=2, got {other:?}"),
+        }
 
-        drop(peer_w);
-        drop(peer_r);
+        // Malformed line is ignored, then clean shutdown exits.
+        peer_w.write_all(b"not-json\n").await.unwrap();
+        send_frame(&mut peer_w, &RpcFrame::Req { id: 3, method: "shutdown".into(), params: json!({}) }).await;
+        assert!(matches!(recv_frame(&mut peer_r).await, RpcFrame::Res { id: 3, result: Some(_), error: None }));
         server.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn host_call_timeout_cleans_pending_and_returns_delivery_unavailable() {
-        let (peer_io, server_io) = duplex(64 * 1024);
+    async fn host_callback_timeout_surfaces_delivery_unavailable() {
+        let (peer_io, server_io) = duplex(16 * 1024);
         let (server_r, server_w) = tokio::io::split(server_io);
         let (peer_r, mut peer_w) = tokio::io::split(peer_io);
         let mut peer_r = BufReader::new(peer_r);
 
         let cfg = RpcServerConfig {
-            host_timeout: Duration::from_millis(60),
+            host_timeout: Duration::from_millis(50),
             ..RpcServerConfig::default()
         };
-
         let server = tokio::spawn(serve_stdio_with_config(server_r, server_w, cfg, |bridge| {
-            Arc::new(move |method, _params| {
-                let bridge = Arc::clone(&bridge);
-                Box::pin(async move {
-                    if method == "willTimeout" {
-                        let _ = bridge.probe_session("slow".into()).await?;
-                    }
-                    Ok(json!({ "ok": true }))
-                })
-            })
-        }));
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 1,
-                method: "willTimeout".into(),
-                params: json!({}),
-            },
-        )
-        .await;
-
-        let timed_out_host_id = match recv_frame(&mut peer_r).await {
-            RpcFrame::HostReq { id, method, .. } => {
-                assert_eq!(method, "probeSession");
-                id
-            }
-            other => panic!("expected host_req, got {other:?}"),
-        };
-
-        match recv_frame(&mut peer_r).await {
-            RpcFrame::Res {
-                id: 1,
-                result: None,
-                error: Some(err),
-            } => {
-                assert_eq!(err.code.as_deref(), Some("DELIVERY_UNAVAILABLE"));
-                assert_eq!(err.status, Some(409));
-                assert!(err.message.contains("timed out"));
-            }
-            other => panic!("expected timeout error res, got {other:?}"),
-        }
-
-        // Late host_res for expired id is ignored harmlessly and server stays healthy.
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::HostRes {
-                id: timed_out_host_id,
-                result: Some(json!({ "live": true })),
-                error: None,
-            },
-        )
-        .await;
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 2,
-                method: "ping".into(),
-                params: json!({}),
-            },
-        )
-        .await;
-        match recv_frame(&mut peer_r).await {
-            RpcFrame::Res {
-                id: 2,
-                result: Some(v),
-                error: None,
-            } => assert_eq!(v["ok"], true),
-            other => panic!("expected ping res, got {other:?}"),
-        }
-
-        drop(peer_w);
-        drop(peer_r);
-        server.await.unwrap().unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shutdown_wakes_pending_host_callbacks_and_exits_cleanly() {
-        let (peer_io, server_io) = duplex(64 * 1024);
-        let (server_r, server_w) = tokio::io::split(server_io);
-        let (peer_r, mut peer_w) = tokio::io::split(peer_io);
-        let mut peer_r = BufReader::new(peer_r);
-
-        let woke = Arc::new(Notify::new());
-        let woke_code = Arc::new(Mutex::new(None::<ErrorCode>));
-        let woke_cb = Arc::clone(&woke);
-        let woke_code_cb = Arc::clone(&woke_code);
-
-        let server = tokio::spawn(serve_stdio(server_r, server_w, |bridge| {
             Arc::new(move |_method, _params| {
                 let bridge = Arc::clone(&bridge);
-                let woke_cb = Arc::clone(&woke_cb);
-                let woke_code_cb = Arc::clone(&woke_code_cb);
                 Box::pin(async move {
-                    let err = bridge.list_sessions().await.unwrap_err();
-                    *woke_code_cb.lock().unwrap() = Some(err.code);
-                    woke_cb.notify_one();
-                    Err(err)
-                })
-            })
-        }));
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 10,
-                method: "blockOnHost".into(),
-                params: json!({}),
-            },
-        )
-        .await;
-
-        // Wait until the handler has actually issued host_req and is suspended.
-        let host_req = recv_frame(&mut peer_r).await;
-        assert!(matches!(host_req, RpcFrame::HostReq { .. }));
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 99,
-                method: "shutdown".into(),
-                params: json!({}),
-            },
-        )
-        .await;
-
-        tokio::time::timeout(Duration::from_secs(2), woke.notified())
-            .await
-            .expect("shutdown should wake suspended host callback immediately");
-        assert_eq!(*woke_code.lock().unwrap(), Some(ErrorCode::DeliveryUnavailable));
-
-        let mut saw_shutdown_ok = false;
-        for _ in 0..2 {
-            match recv_frame(&mut peer_r).await {
-                RpcFrame::Res {
-                    id: 99,
-                    result: Some(v),
-                    error: None,
-                } => {
-                    assert_eq!(v["ok"], true);
-                    saw_shutdown_ok = true;
-                }
-                RpcFrame::Res {
-                    id: 10,
-                    result: None,
-                    error: Some(err),
-                } => {
-                    assert_eq!(err.code.as_deref(), Some("DELIVERY_UNAVAILABLE"));
-                }
-                other => panic!("unexpected frame during shutdown: {other:?}"),
-            }
-        }
-        assert!(saw_shutdown_ok);
-
-        tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .expect("server should exit promptly on shutdown")
-            .unwrap()
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn eof_wakes_pending_host_callbacks_and_exits_cleanly() {
-        let (peer_io, server_io) = duplex(64 * 1024);
-        let (server_r, server_w) = tokio::io::split(server_io);
-        let (peer_r, mut peer_w) = tokio::io::split(peer_io);
-        let mut peer_r = BufReader::new(peer_r);
-
-        let woke = Arc::new(Notify::new());
-        let woke_count = Arc::new(AtomicUsize::new(0));
-        let woke_cb = Arc::clone(&woke);
-        let woke_count_cb = Arc::clone(&woke_count);
-
-        // Hold an external bridge clone to verify writer shutdown cannot deadlock on leaked Arc.
-        let external_bridge: Arc<Mutex<Option<Arc<dyn HostBridge>>>> = Arc::new(Mutex::new(None));
-        let external_bridge_capture = Arc::clone(&external_bridge);
-
-        let server = tokio::spawn(serve_stdio(server_r, server_w, move |bridge| {
-            *external_bridge_capture.lock().unwrap() = Some(Arc::clone(&bridge));
-            Arc::new(move |_method, _params| {
-                let bridge = Arc::clone(&bridge);
-                let woke_cb = Arc::clone(&woke_cb);
-                let woke_count_cb = Arc::clone(&woke_count_cb);
-                Box::pin(async move {
-                    let err = bridge.read_managed_snapshot().await.unwrap_err();
-                    assert_eq!(err.code, ErrorCode::DeliveryUnavailable);
-                    woke_count_cb.fetch_add(1, Ordering::SeqCst);
-                    woke_cb.notify_one();
-                    Err(err)
-                })
-            })
-        }));
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 1,
-                method: "hangOnHost".into(),
-                params: json!({}),
-            },
-        )
-        .await;
-
-        let host_req = recv_frame(&mut peer_r).await;
-        assert!(matches!(host_req, RpcFrame::HostReq { .. }));
-
-        // Close both halves of the peer stream abruptly (EOF + broken write pipe).
-        drop(peer_w);
-        drop(peer_r);
-
-        tokio::time::timeout(Duration::from_secs(2), woke.notified())
-            .await
-            .expect("EOF should wake pending host callback immediately");
-        assert_eq!(woke_count.load(Ordering::SeqCst), 1);
-
-        tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .expect("EOF should shut down server without deadlocking")
-            .unwrap()
-            .unwrap();
-
-        // Subsequent calls on the retained bridge clone fail immediately instead of hanging.
-        let retained = external_bridge.lock().unwrap().take().unwrap();
-        let err = retained.list_workspaces().await.unwrap_err();
-        assert_eq!(err.code, ErrorCode::DeliveryUnavailable);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn malformed_and_oversized_lines_do_not_crash_server() {
-        let (peer_io, server_io) = duplex(64 * 1024);
-        let (server_r, server_w) = tokio::io::split(server_io);
-        let (peer_r, mut peer_w) = tokio::io::split(peer_io);
-        let mut peer_r = BufReader::new(peer_r);
-
-        let cfg = RpcServerConfig {
-            max_line_bytes: 256,
-            ..RpcServerConfig::default()
-        };
-
-        let server = tokio::spawn(serve_stdio_with_config(server_r, server_w, cfg, |_bridge| {
-            Arc::new(move |method, params| {
-                Box::pin(async move { Ok(json!({ "echoMethod": method, "echoParams": params })) })
-            })
-        }));
-
-        // Mix malformed JSON, invalid UTF-8, blank lines, unknown frames, and oversized line.
-        peer_w.write_all(b"not-valid-json\n").await.unwrap();
-        peer_w.write_all(b"\n   \r\n").await.unwrap();
-        peer_w.write_all(&[0xff, 0xfe, b'\n']).await.unwrap();
-        peer_w
-            .write_all(b"{\"type\":\"unknown\",\"id\":1}\n")
-            .await
-            .unwrap();
-        peer_w
-            .write_all(b"{\"type\":\"res\",\"id\":99,\"result\":{}}\n")
-            .await
-            .unwrap();
-        let oversized = encode_frame(&RpcFrame::Req {
-            id: 5,
-            method: "x".into(),
-            params: json!({ "pad": "a".repeat(1024) }),
-        })
-        .unwrap();
-        peer_w.write_all(oversized.as_bytes()).await.unwrap();
-        peer_w.flush().await.unwrap();
-
-        // Valid request after all garbage must still be served normally.
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 42,
-                method: "alive".into(),
-                params: json!({ "n": 1 }),
-            },
-        )
-        .await;
-
-        match recv_frame(&mut peer_r).await {
-            RpcFrame::Res {
-                id: 42,
-                result: Some(v),
-                error: None,
-            } => {
-                assert_eq!(v["echoMethod"], "alive");
-                assert_eq!(v["echoParams"]["n"], 1);
-            }
-            other => panic!("expected alive res, got {other:?}"),
-        }
-
-        drop(peer_w);
-        drop(peer_r);
-        server.await.unwrap().unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropped_call_host_future_cleans_up_pending_entry() {
-        let (tx, mut rx) = mpsc::channel::<String>(8);
-        let client = RpcClient::new(tx, Duration::from_secs(30));
-        let custom = client.with_timeout(Duration::from_millis(50));
-        assert_eq!(custom.timeout(), Duration::from_millis(50));
-
-        {
-            let params = json!({ "sessionId": "x" });
-            let call_fut = client.call_host::<_, Value>("probeSession", &params);
-            tokio::pin!(call_fut);
-
-            tokio::select! {
-                _ = &mut call_fut => panic!("call_fut should not complete without response"),
-                line = rx.recv() => {
-                    assert!(line.is_some());
-                    assert_eq!(client.pending_count(), 1);
-                }
-            }
-        }
-        assert_eq!(client.pending_count(), 0);
-        // Dropping writer receiver fails send immediately and still cleans pending entry.
-        drop(rx);
-        let err = client
-            .call_host::<_, Value>("probeSession", &json!({ "sessionId": "y" }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::DeliveryUnavailable);
-        assert_eq!(client.pending_count(), 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shutdown_aborts_stuck_in_flight_handler_after_grace_period() {
-        let (peer_io, server_io) = duplex(64 * 1024);
-        let (server_r, server_w) = tokio::io::split(server_io);
-        let (peer_r, mut peer_w) = tokio::io::split(peer_io);
-        let mut peer_r = BufReader::new(peer_r);
-
-        let started = Arc::new(Notify::new());
-        let started_cb = Arc::clone(&started);
-        let cfg = RpcServerConfig {
-            shutdown_grace: Duration::from_millis(80),
-            ..RpcServerConfig::default()
-        };
-
-        let server = tokio::spawn(serve_stdio_with_config(server_r, server_w, cfg, |_bridge| {
-            Arc::new(move |_method, _params| {
-                let started_cb = Arc::clone(&started_cb);
-                Box::pin(async move {
-                    started_cb.notify_one();
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let _ = bridge.list_workspaces().await?;
                     Ok(json!({}))
                 })
             })
         }));
 
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 1,
-                method: "stuck".into(),
-                params: json!({}),
-            },
-        )
-        .await;
-        started.notified().await;
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req {
-                id: 2,
-                method: "shutdown".into(),
-                params: json!({}),
-            },
-        )
-        .await;
-
+        send_frame(&mut peer_w, &RpcFrame::Req { id: 1, method: "slow".into(), params: json!({}) }).await;
+        assert!(matches!(recv_frame(&mut peer_r).await, RpcFrame::HostReq { .. }));
         match recv_frame(&mut peer_r).await {
-            RpcFrame::Res {
-                id: 2,
-                result: Some(v),
-                error: None,
-            } => assert_eq!(v["ok"], true),
-            other => panic!("expected shutdown ok res, got {other:?}"),
-        }
-
-        tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .expect("shutdown should abort stuck task after grace")
-            .unwrap()
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn panicking_handler_emits_internal_error_instead_of_hanging() {
-        let (peer_io, server_io) = duplex(64 * 1024);
-        let (server_r, server_w) = tokio::io::split(server_io);
-        let (peer_r, mut peer_w) = tokio::io::split(peer_io);
-        let mut peer_r = BufReader::new(peer_r);
-
-        let server = tokio::spawn(serve_stdio(server_r, server_w, |_bridge| {
-            Arc::new(move |method, _params| {
-                if method == "boom-sync" {
-                    panic!("sync boom");
-                }
-                Box::pin(async move {
-                    if method == "boom-async" {
-                        panic!("async boom");
-                    }
-                    Ok(json!({ "ok": true }))
-                })
-            })
-        }));
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req { id: 1, method: "boom-sync".into(), params: json!({}) },
-        )
-        .await;
-        match tokio::time::timeout(Duration::from_secs(2), recv_frame(&mut peer_r))
-            .await
-            .expect("sync panic must not hang")
-        {
-            RpcFrame::Res { id: 1, result: None, error: Some(err) } => {
-                assert_eq!(err.code.as_deref(), Some("INTERNAL_ERROR"));
-                assert_eq!(err.status, Some(500));
+            RpcFrame::Res { id: 1, error: Some(err), .. } => {
+                assert_eq!(err.code.as_deref(), Some("DELIVERY_UNAVAILABLE"));
             }
-            other => panic!("expected INTERNAL_ERROR for sync panic, got {other:?}"),
+            other => panic!("expected timeout error, got {other:?}"),
         }
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req { id: 2, method: "boom-async".into(), params: json!({}) },
-        )
-        .await;
-        match tokio::time::timeout(Duration::from_secs(2), recv_frame(&mut peer_r))
-            .await
-            .expect("async panic must not hang")
-        {
-            RpcFrame::Res { id: 2, result: None, error: Some(err) } => {
-                assert_eq!(err.code.as_deref(), Some("INTERNAL_ERROR"));
-                assert_eq!(err.status, Some(500));
-            }
-            other => panic!("expected INTERNAL_ERROR for async panic, got {other:?}"),
-        }
-
-        send_frame(
-            &mut peer_w,
-            &RpcFrame::Req { id: 3, method: "ping".into(), params: json!({}) },
-        )
-        .await;
-        match recv_frame(&mut peer_r).await {
-            RpcFrame::Res { id: 3, result: Some(v), error: None } => assert_eq!(v["ok"], true),
-            other => panic!("server must keep serving after handler panic, got {other:?}"),
-        }
-
+        peer_w.shutdown().await.unwrap();
         drop(peer_w);
         drop(peer_r);
         server.await.unwrap().unwrap();

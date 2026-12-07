@@ -1,0 +1,933 @@
+//! Exact 7 LLM tools (including task_refactor), JSON schemas, role filtering, and hard role checks.
+
+use crate::graph;
+use crate::models::{
+    ErrorCode, GateVerdict, OrchestratorError, ProjectGraph, Result, RunMode, Status,
+    TaskRecord, ToolRole, summarize_projects,
+};
+use crate::orchestrator::RoutingView;
+use std::fmt::Write;
+use crate::orchestrator::{CreateTaskInput, DispatchProjectInput, RefactorPlanInput, TaskManagerEngine};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub output_schema: Value,
+    pub roles: Vec<ToolRole>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOutput {
+    pub data: Value,
+}
+
+
+fn text_output_schema(extra: Value) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert("text".into(), json!({ "type": "string" }));
+    if let Value::Object(map) = extra {
+        for (k, v) in map {
+            props.insert(k, v);
+        }
+    }
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": ["text"]
+    })
+}
+
+fn all_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "task_dispatch".into(),
+            description: "将任务按项目目录转交给对应项目管理器并创建/复用任务卡片。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "目标项目目录路径" },
+                    "text": { "type": "string", "description": "完整任务描述" },
+                    "title": { "type": "string", "description": "可选简洁标题" },
+                    "source": { "type": "string", "description": "可选来源标识" },
+                    "runMode": { "type": "string", "enum": ["cwd", "worktree"] },
+                    "needsReview": { "type": "boolean" }
+                },
+                "required": ["project", "text"],
+                "additionalProperties": false
+            }),
+            output_schema: text_output_schema(json!({
+                "taskId": { "type": "string" },
+                "project": { "type": "string" },
+                "managerSessionId": { "type": "string" },
+                "delivered": { "type": "string" },
+                "reused": { "type": "boolean" }
+            })),
+            roles: vec![ToolRole::Global, ToolRole::General],
+        },
+        ToolSpec {
+            name: "task_create".into(),
+            description: "在指定项目目录下直接创建一张待执行任务卡片。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "项目目录路径" },
+                    "text": { "type": "string", "description": "任务内容" },
+                    "title": { "type": "string", "description": "可选任务标题" },
+                    "runMode": { "type": "string", "enum": ["cwd", "worktree"] },
+                    "needsReview": { "type": "boolean" },
+                    "goalId": { "type": "string", "description": "所属项目目标圆圈 ID（可选）" },
+                    "batch": { "type": "string", "description": "所属批次标识（如 第1批）" },
+                    "dependsOn": { "type": "array", "items": { "type": "string" }, "description": "前置依赖任务 ID 列表" },
+                    "model": { "type": "string", "description": "可选执行模型路由（provider/model，开启 AI 自动选模时生效）" }
+                },
+                "required": ["project", "text"],
+                "additionalProperties": false
+            }),
+            output_schema: text_output_schema(json!({
+                "taskId": { "type": "string" }
+            })),
+            roles: vec![ToolRole::Project, ToolRole::General],
+        },
+        ToolSpec {
+            name: "task_refactor".into(),
+            description: "自主重构项目编排图与任务清单：新增/更新/删除功能目标圆圈(goals)与中途/最终验收圈(gates)，合并重复任务、调整先后依赖与插队顺序、拆成多执行对话并自动拉起就绪任务。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "项目目录路径" },
+                    "upsertGoals": {
+                        "type": "array",
+                        "description": "新增或更新的功能目标圆圈列表",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string" },
+                                "description": { "type": "string" },
+                                "batch": { "type": "string" },
+                                "dependsOn": { "type": "array", "items": { "type": "string" } },
+                                "finalized": { "type": "boolean" },
+                                "paused": { "type": "boolean" },
+                                "pauseReason": { "type": "string" },
+                                "order": { "type": "integer" }
+                            },
+                            "required": ["id", "title"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "removeGoalIds": { "type": "array", "items": { "type": "string" } },
+                    "upsertGates": {
+                        "type": "array",
+                        "description": "新增或更新的验收圈列表（blocking=false 中途软验收，true 硬门控验收）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string" },
+                                "goalIds": { "type": "array", "items": { "type": "string" } },
+                                "blocking": { "type": "boolean" },
+                                "order": { "type": "integer" }
+                            },
+                            "required": ["id", "title"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "removeGateIds": { "type": "array", "items": { "type": "string" } },
+                    "upsertTasks": {
+                        "type": "array",
+                        "description": "新增或更新的任务卡片列表（绑定 goalId、batch、dependsOn 或暂缓/恢复）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string" },
+                                "content": { "type": "string" },
+                                "goalId": { "type": "string" },
+                                "batch": { "type": "string" },
+                                "dependsOn": { "type": "array", "items": { "type": "string" } },
+                                "runMode": { "type": "string", "enum": ["cwd", "worktree"] },
+                                "needsReview": { "type": "boolean" },
+                                "paused": { "type": "boolean" },
+                                "pauseReason": { "type": "string" },
+                                "model": { "type": "string", "description": "可选执行模型路由（provider/model）" }
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    "mergeTasks": {
+                        "type": "array",
+                        "description": "将重复或重叠的非运行中任务合并进目标任务并重写下游依赖",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "targetTaskId": { "type": "string" },
+                                "mergeFromTaskIds": { "type": "array", "items": { "type": "string" } },
+                                "title": { "type": "string" },
+                                "content": { "type": "string" }
+                            },
+                            "required": ["targetTaskId", "mergeFromTaskIds"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "removeTaskIds": { "type": "array", "items": { "type": "string" } },
+                    "autoStart": { "type": "boolean", "description": "重构后是否自动拉起满足前置依赖的就绪任务（默认 true）" }
+                },
+                "required": ["project"],
+                "additionalProperties": false
+            }),
+            output_schema: text_output_schema(json!({
+                "graph": { "type": "object" },
+                "tasks": { "type": "array" },
+                "mergedCount": { "type": "integer" },
+                "autoStarted": { "type": "array" },
+                "prunedEmptyGoalIds": { "type": "array" },
+                "emptyGoalIds": { "type": "array" }
+            })),
+            roles: vec![ToolRole::Project, ToolRole::General],
+        },
+        ToolSpec {
+            name: "task_start".into(),
+            description: "为任务拉起或唤醒执行会话（支持 cwd 或安全 git worktree 隔离）。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string", "description": "任务 ID" },
+                    "runMode": { "type": "string", "enum": ["cwd", "worktree"] }
+                },
+                "required": ["taskId"],
+                "additionalProperties": false
+            }),
+            output_schema: text_output_schema(json!({
+                "taskId": { "type": "string" },
+                "sessionId": { "type": "string" },
+                "delivered": { "type": "string" },
+                "reused": { "type": "boolean" }
+            })),
+            roles: vec![ToolRole::Project, ToolRole::General],
+        },
+
+        ToolSpec {
+            name: "task_question".into(),
+            description: "向用户发起非阻塞提问并挂在任务卡片上，任务进入 waiting 状态。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string", "description": "任务 ID" },
+                    "text": { "type": "string", "description": "需要用户拍板的问题内容" },
+                    "recommendation": { "type": "string", "description": "推荐选项或默认建议" },
+                    "blocking": { "type": "boolean", "description": "为 true 时暂停当前任务并联动阻塞所有下游依赖，待用户回复后自动恢复" }
+                },
+                "required": ["taskId", "text"],
+                "additionalProperties": false
+            }),
+            output_schema: text_output_schema(json!({
+                "taskId": { "type": "string" },
+                "questionId": { "type": "string" }
+            })),
+            roles: vec![ToolRole::Project, ToolRole::Exec, ToolRole::Global, ToolRole::General],
+        },
+        ToolSpec {
+            name: "task_report".into(),
+            description: "提交或追加任务完成/失败的结构化 Markdown 汇报并通知项目管理器（支持多次/再次汇报：处理完用户答复、追问或返工后务必再次调用以刷新任务管理面板中的最新结论并保留历史汇报）。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string", "description": "任务 ID" },
+                    "status": { "type": "string", "enum": ["done", "failed"] },
+                    "text": { "type": "string", "description": "Markdown 汇报正文（改动、验证与遗留）" },
+                    "evidence": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["taskId", "status", "text"],
+                "additionalProperties": false
+            }),
+            output_schema: text_output_schema(json!({
+                "taskId": { "type": "string" },
+                "status": { "type": "string" },
+                "notifiedProjectManager": { "type": "boolean" }
+            })),
+            roles: vec![ToolRole::Exec, ToolRole::Project, ToolRole::General],
+        },
+        ToolSpec {
+            name: "task_list".into(),
+            description: "按项目、状态或任务 ID 查询任务清单与当前进度。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "可选项目路径筛选" },
+                    "status": { "type": "string", "enum": ["queued", "running", "waiting", "paused", "done", "failed"] },
+                    "taskId": { "type": "string", "description": "可选精确任务 ID" }
+                },
+                "additionalProperties": false
+            }),
+            output_schema: text_output_schema(json!({
+                "count": { "type": "integer" },
+                "tasks": { "type": "array" },
+                "projects": { "type": "array" },
+                "graphs": { "type": "array" }
+            })),
+            roles: vec![ToolRole::Global, ToolRole::Project, ToolRole::Exec, ToolRole::General],
+        },
+    ]
+}
+
+/// Return the tool specifications allowed for `role`.
+pub fn specs(role: ToolRole) -> Vec<ToolSpec> {
+    all_specs()
+        .into_iter()
+        .filter(|spec| spec.roles.contains(&role))
+        .collect()
+}
+
+fn allowed_roles(name: &str) -> Option<&'static [ToolRole]> {
+    match name {
+        "task_dispatch" => Some(&[ToolRole::Global, ToolRole::General]),
+        "task_create" => Some(&[ToolRole::Project, ToolRole::General]),
+        "task_refactor" => Some(&[ToolRole::Project, ToolRole::General]),
+        "task_start" => Some(&[ToolRole::Project, ToolRole::General]),
+        "task_question" => Some(&[ToolRole::Project, ToolRole::Exec, ToolRole::Global, ToolRole::General]),
+        "task_report" => Some(&[ToolRole::Exec, ToolRole::Project, ToolRole::General]),
+        "task_list" => Some(&[ToolRole::Global, ToolRole::Project, ToolRole::Exec, ToolRole::General]),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DispatchArgs {
+    project: String,
+    text: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    run_mode: Option<RunMode>,
+    #[serde(default)]
+    needs_review: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateArgs {
+    project: String,
+    text: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    run_mode: Option<RunMode>,
+    #[serde(default)]
+    needs_review: Option<bool>,
+    #[serde(default)]
+    goal_id: Option<String>,
+    #[serde(default)]
+    batch: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartArgs {
+    task_id: String,
+    #[serde(default)]
+    run_mode: Option<RunMode>,
+}
+
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuestionArgs {
+    task_id: String,
+    text: String,
+    #[serde(default)]
+    recommendation: Option<String>,
+    #[serde(default)]
+    blocking: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportArgs {
+    task_id: String,
+    status: String,
+    text: String,
+    #[serde(default)]
+    evidence: Option<Vec<String>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListArgs {
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+}
+
+fn parse_args<T: for<'de> Deserialize<'de>>(name: &str, args: Value) -> Result<T> {
+    let normalized = if args.is_null() { json!({}) } else { args };
+    if !normalized.is_object() {
+        return Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!("{name} arguments must be a JSON object"),
+        ));
+    }
+    serde_json::from_value(normalized).map_err(|e| {
+        OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid {name} arguments: {e}"),
+        )
+    })
+}
+
+/// Validate role authorization and execute one of the 6 task tools.
+pub async fn call(
+    engine: &TaskManagerEngine,
+    name: &str,
+    args: Value,
+    caller_session_id: Option<&str>,
+    role: ToolRole,
+) -> Result<ToolOutput> {
+    let tool_name = name.trim();
+    let Some(roles) = allowed_roles(tool_name) else {
+        return Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!("unknown tool: {tool_name}"),
+        ));
+    };
+    if !roles.contains(&role) {
+        return Err(OrchestratorError::new(
+            ErrorCode::Forbidden,
+            format!("tool {tool_name} is forbidden for role {role:?}"),
+        ));
+    }
+
+    match tool_name {
+        "task_dispatch" => {
+            let a: DispatchArgs = parse_args(tool_name, args)?;
+            let res = engine
+                .dispatch_to_project(
+                    DispatchProjectInput {
+                        project: a.project,
+                        text: a.text,
+                        title: a.title,
+                        source: a.source,
+                        run_mode: a.run_mode,
+                        needs_review: a.needs_review,
+                    },
+                    caller_session_id,
+                )
+                .await?;
+            let action = if res.reused { "已复用并提醒" } else { "已派发" };
+            let text = format!(
+                "{action}任务 {}（{}）到项目 {}（项目管理器 {}，{}）。",
+                res.task.id, res.task.title, res.task.project, res.manager_session_id, res.delivered.as_str()
+            );
+            Ok(ToolOutput {
+                data: json!({
+                    "text": text,
+                    "taskId": res.task.id,
+                    "project": res.task.project,
+                    "managerSessionId": res.manager_session_id,
+                    "delivered": res.delivered,
+                    "reused": res.reused,
+                    "task": res.task,
+                }),
+            })
+        }
+        "task_create" => {
+            let a: CreateArgs = parse_args(tool_name, args)?;
+            let task = engine
+                .create_task(
+                    CreateTaskInput {
+                        title: a.title,
+                        content: a.text,
+                        project: a.project,
+                        run_mode: a.run_mode,
+                        needs_review: a.needs_review,
+                        goal_id: a.goal_id,
+                        batch: a.batch,
+                        depends_on: a.depends_on,
+                        model: a.model,
+                        start_now: false,
+                        source: None,
+                    },
+                    caller_session_id,
+                )
+                .await?;
+            let text = format!(
+                "已创建任务 {}（{}），项目 {}，状态 {}。",
+                task.id, task.title, task.project, task.status
+            );
+            Ok(ToolOutput {
+                data: json!({
+                    "text": text,
+                    "taskId": task.id,
+                    "task": task,
+                }),
+            })
+        }
+        "task_refactor" => {
+            let a: RefactorPlanInput = parse_args(tool_name, args)?;
+            let res = engine.refactor_project_plan(a, caller_session_id).await?;
+            let mut text = format!(
+                "已重构项目 {} 编排图：{} 个目标圆圈、{} 个验收圈、{} 张任务卡（合并 {} 项，自动启动 {} 项）。",
+                res.graph.project,
+                res.graph.goals.len(),
+                res.graph.gates.len(),
+                res.tasks.len(),
+                res.merged_count,
+                res.auto_started.len()
+            );
+            if !res.pruned_empty_goal_ids.is_empty() {
+                let _ = write!(text, "\n已自动清理因任务清空而孤立的目标：{}", res.pruned_empty_goal_ids.join(", "));
+            }
+            if !res.empty_goal_ids.is_empty() {
+                let _ = write!(
+                    text,
+                    "\n⚠ 以下目标当前无关联执行任务（0/0，无法自动调度或通过验收）：{}。若已覆盖请传 removeGoalIds 移除，否则请通过 upsertTasks 补挂任务。",
+                    res.empty_goal_ids.join(", ")
+                );
+            }
+            Ok(ToolOutput {
+                data: json!({
+                    "text": text,
+                    "graph": res.graph,
+                    "tasks": res.tasks,
+                    "mergedCount": res.merged_count,
+                    "removedTaskIds": res.removed_task_ids,
+                    "autoStarted": res.auto_started,
+                    "prunedEmptyGoalIds": res.pruned_empty_goal_ids,
+                    "emptyGoalIds": res.empty_goal_ids,
+                }),
+            })
+        }
+        "task_start" => {
+            let a: StartArgs = parse_args(tool_name, args)?;
+            let res = engine.start_execution(&a.task_id, a.run_mode).await?;
+            let verb = if res.reused { "已唤醒复用" } else { "已启动" };
+            let text = format!(
+                "{verb}任务 {} 的执行会话 {}（目录 {}，{}）。",
+                res.task.id, res.session_id, res.task.directory, res.delivered.as_str()
+            );
+            Ok(ToolOutput {
+                data: json!({
+                    "text": text,
+                    "taskId": res.task.id,
+                    "sessionId": res.session_id,
+                    "delivered": res.delivered,
+                    "reused": res.reused,
+                    "task": res.task,
+                }),
+            })
+        }
+
+        "task_question" => {
+            let a: QuestionArgs = parse_args(tool_name, args)?;
+            let (task, question) = engine
+                .add_question(&a.task_id, &a.text, a.recommendation.as_deref(), a.blocking)
+                .await?;
+            let text = format!(
+                "已在任务 {} 上登记非阻塞问题 {}，状态切换为 waiting。",
+                task.id, question.id
+            );
+            Ok(ToolOutput {
+                data: json!({
+                    "text": text,
+                    "taskId": task.id,
+                    "questionId": question.id,
+                    "question": question,
+                    "task": task,
+                }),
+            })
+        }
+        "task_report" => {
+            let a: ReportArgs = parse_args(tool_name, args)?;
+            let status = match a.status.trim() {
+                "done" => Status::Done,
+                "failed" => Status::Failed,
+                other => {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        format!("invalid report status {other:?}, expected done or failed"),
+                    ));
+                }
+            };
+            let res = engine
+                .submit_report(&a.task_id, status, &a.text, a.evidence, caller_session_id)
+                .await?;
+            let text = format!(
+                "已提交任务 {} 汇报（状态 {}，通知项目管理器：{}）。",
+                res.task.id, res.task.status, res.notified_project_manager
+            );
+            Ok(ToolOutput {
+                data: json!({
+                    "text": text,
+                    "taskId": res.task.id,
+                    "status": res.task.status,
+                    "notifiedProjectManager": res.notified_project_manager,
+                    "task": res.task,
+                }),
+            })
+        }
+        "task_list" => {
+            let a: ListArgs = parse_args(tool_name, args)?;
+            let status = match a.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(Status::parse(raw).ok_or_else(|| {
+                    OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        format!("invalid status filter: {raw}"),
+                    )
+                })?),
+                None => None,
+            };
+            let tasks = engine.list_tasks(a.project.as_deref(), status, a.task_id.as_deref())?;
+            let projects = summarize_projects(&tasks);
+            let graphs = engine.list_graphs(a.project.as_deref())?;
+            let graph_tasks = if status.is_some() || a.task_id.is_some() {
+                engine.list_tasks(a.project.as_deref(), None, None)?
+            } else {
+                tasks.clone()
+            };
+            let routing = engine.get_routing_view().await.ok();
+            let summary = format_task_list_text(&tasks, &graphs, &graph_tasks, routing.as_ref());
+            Ok(ToolOutput {
+                data: json!({
+                    "text": summary,
+                    "count": tasks.len(),
+                    "tasks": tasks,
+                    "projects": projects,
+                    "graphs": graphs,
+                    "routing": routing.as_ref().map(|r| &r.routing),
+                    "availableModels": routing.as_ref().map(|r| &r.available_models),
+                }),
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn format_task_list_text(
+    tasks: &[TaskRecord],
+    graphs: &[ProjectGraph],
+    all_tasks: &[TaskRecord],
+    routing: Option<&RoutingView>,
+) -> String {
+    if tasks.is_empty() && graphs.is_empty() {
+        return "当前无匹配任务。".to_string();
+    }
+    let mut out = format!("共 {} 项任务、{} 张项目编排图：", tasks.len(), graphs.len());
+    for t in tasks {
+        let goal_tag = t
+            .goal_id
+            .as_deref()
+            .map(|g| format!(" [goal:{g}]"))
+            .unwrap_or_default();
+        let _ = write!(out, "\n- [{}] {} ({}){} — {}", t.status, t.title, t.id, goal_tag, t.project);
+    }
+    for g in graphs {
+        let proj_tasks: Vec<TaskRecord> = all_tasks
+            .iter()
+            .filter(|t| t.project == g.project)
+            .cloned()
+            .collect();
+        let _ = write!(
+            out,
+            "\n\n### 编排图：{}（{} 个目标、{} 个验收圈）",
+            g.project,
+            g.goals.len(),
+            g.gates.len()
+        );
+        let mut goals: Vec<_> = g.goals.iter().collect();
+        goals.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        for goal in goals {
+            let linked = graph::goal_tasks(&goal.id, &proj_tasks);
+            let done = linked.iter().filter(|t| t.status == Status::Done).count();
+            let total = linked.len();
+            let mut flags = vec![if goal.finalized { "已定型" } else { "草案" }];
+            if goal.paused {
+                flags.push("已暂停");
+            }
+            let deps = if goal.depends_on.is_empty() {
+                String::new()
+            } else {
+                format!(" | deps:[{}]", goal.depends_on.join(","))
+            };
+            let empty_warn = if total == 0 {
+                " ⚠ 空目标(0/0，无法自动调度或验收；若已覆盖请 removeGoalIds，否则补挂任务)"
+            } else {
+                ""
+            };
+            let _ = write!(
+                out,
+                "\n- 目标 `{}` 「{}」：{}/{} 任务 | {}{}{}",
+                goal.id,
+                goal.title,
+                done,
+                total,
+                flags.join("/"),
+                deps,
+                empty_warn
+            );
+        }
+        let mut gates: Vec<_> = g.gates.iter().collect();
+        gates.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        for gate in gates {
+            let kind = if gate.blocking { "硬门控" } else { "中途软验收" };
+            let items: Vec<String> = gate
+                .goal_ids
+                .iter()
+                .map(|gid| {
+                    let st = match gate.decisions.get(gid).map(|d| d.verdict) {
+                        Some(GateVerdict::Accepted) => "已通过".to_string(),
+                        Some(GateVerdict::Rejected) => "已打回".to_string(),
+                        None if graph::is_goal_done(gid, &proj_tasks) => "可验收".to_string(),
+                        None => {
+                            let linked = graph::goal_tasks(gid, &proj_tasks);
+                            let done = linked.iter().filter(|t| t.status == Status::Done).count();
+                            format!("未完成({done}/{})", linked.len())
+                        }
+                    };
+                    format!("{gid}:{st}")
+                })
+                .collect();
+            let _ = write!(
+                out,
+                "\n- 验收圈 `{}` 「{}」（{}）：[{}]",
+                gate.id,
+                gate.title,
+                kind,
+                items.join(", ")
+            );
+        }
+    }
+    if let Some(rv) = routing {
+        let mgr = rv.routing.manager_model.as_deref().unwrap_or("默认");
+        let _ = write!(
+            out,
+            "\n\n### 模型路由：manager={} | aiAutoSelect={} | ladder=[{}]",
+            mgr,
+            rv.routing.ai_auto_select,
+            rv.routing.escalation_ladder.join(" -> ")
+        );
+        let routes: Vec<&str> = rv
+            .available_models
+            .iter()
+            .map(|m| m.route.as_str())
+            .collect();
+        if !routes.is_empty() {
+            let shown = routes.len().min(20);
+            let extra = if routes.len() > shown { format!(" (+{})", routes.len() - shown) } else { String::new() };
+            let _ = write!(out, "\n可用模型：[{}]{}", routes[..shown].join(", "), extra);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::{
+        BoxFuture, CreateSessionRequest, CreateSessionResponse, DeliverMessageRequest,
+        DeliverMessageResponse, DeliveryTransport, EnsureWorkspaceSeatRequest, HostBridge,
+        ProbeSessionResponse,
+    };
+    use crate::orchestrator::EngineConfig;
+    use crate::resume::StoredHeader;
+    use crate::store::Store;
+    use crate::workspaces::RawWorkspace;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    struct DummyBridge(AtomicUsize);
+
+    impl HostBridge for DummyBridge {
+        fn create_session(&self, _req: CreateSessionRequest) -> BoxFuture<'_, Result<CreateSessionResponse>> {
+            Box::pin(async move {
+                let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(CreateSessionResponse { session_id: format!("s-{n}") })
+            })
+        }
+        fn deliver_message(&self, _req: DeliverMessageRequest) -> BoxFuture<'_, Result<DeliverMessageResponse>> {
+            Box::pin(async move { Ok(DeliverMessageResponse { transport: DeliveryTransport::Live }) })
+        }
+        fn probe_session(&self, _session_id: String) -> BoxFuture<'_, Result<ProbeSessionResponse>> {
+            Box::pin(async move { Ok(ProbeSessionResponse::default()) })
+        }
+        fn list_workspaces(&self) -> BoxFuture<'_, Result<Vec<RawWorkspace>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+        fn ensure_workspace_seat(&self, _req: EnsureWorkspaceSeatRequest) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move { Ok(()) })
+        }
+        fn list_stored_sessions(&self) -> BoxFuture<'_, Result<Vec<StoredHeader>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+        fn list_archived_sessions(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+        fn get_goal_phase(&self, _session_id: String) -> BoxFuture<'_, Result<Option<String>>> {
+            Box::pin(async move { Ok(None) })
+        }
+    }
+
+    #[test]
+    fn specs_filter_exact_roles_and_valid_schemas() {
+        let names = |role: ToolRole| -> Vec<String> {
+            specs(role).into_iter().map(|s| s.name).collect()
+        };
+        assert_eq!(names(ToolRole::Global), vec!["task_dispatch", "task_question", "task_list"]);
+        assert_eq!(names(ToolRole::Project), vec!["task_create", "task_refactor", "task_start", "task_question", "task_report", "task_list"]);
+        assert_eq!(names(ToolRole::Exec), vec!["task_question", "task_report", "task_list"]);
+        assert_eq!(names(ToolRole::General).len(), 7);
+
+        for spec in specs(ToolRole::General) {
+            assert_eq!(spec.parameters["type"], "object");
+            assert_eq!(spec.output_schema["type"], "object");
+            let req = spec.output_schema["required"].as_array().unwrap();
+            assert!(req.iter().any(|v| v == "text"));
+        }
+    }
+
+    #[tokio::test]
+    async fn hard_role_enforcement_and_full_tool_flow() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let engine = TaskManagerEngine::new(
+            store,
+            Arc::new(DummyBridge(AtomicUsize::new(0))),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: None,
+            },
+        );
+        let proj = tmp.path().join("p1").to_string_lossy().to_string();
+
+        // Forbidden role combinations must be rejected with 403 Forbidden.
+        let err = call(
+            &engine,
+            "task_dispatch",
+            json!({ "project": proj, "text": "x" }),
+            None,
+            ToolRole::Exec,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+
+        let err2 = call(
+            &engine,
+            "task_start",
+            json!({ "taskId": "abc" }),
+            None,
+            ToolRole::Global,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::Forbidden);
+
+        // Allowed flow across Global -> Project -> Exec.
+        let d = call(
+            &engine,
+            "task_dispatch",
+            json!({ "project": proj, "text": "完成联调" }),
+            Some("global-1"),
+            ToolRole::Global,
+        )
+        .await
+        .unwrap();
+        let tid = d.data["taskId"].as_str().unwrap().to_string();
+
+
+        let st = call(&engine, "task_start", json!({ "taskId": tid }), None, ToolRole::Project)
+            .await
+            .unwrap();
+        let exec_sid = st.data["sessionId"].as_str().unwrap().to_string();
+
+        call(
+            &engine,
+            "task_question",
+            json!({ "taskId": tid, "text": "确认版本？" }),
+            Some(&exec_sid),
+            ToolRole::Exec,
+        )
+        .await
+        .unwrap();
+
+        let rep = call(
+            &engine,
+            "task_report",
+            json!({ "taskId": tid, "status": "done", "text": "已完成" }),
+            Some(&exec_sid),
+            ToolRole::Exec,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.data["status"], "done");
+        assert_eq!(rep.data["notifiedProjectManager"], true);
+
+        let listed = call(&engine, "task_list", json!({ "status": "done" }), None, ToolRole::General)
+            .await
+            .unwrap();
+        assert_eq!(listed.data["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn task_list_and_refactor_surface_goals_gates_and_empty_goal_warnings_in_text() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let engine = TaskManagerEngine::new(
+            store,
+            Arc::new(DummyBridge(AtomicUsize::new(0))),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: None,
+            },
+        );
+        let proj = tmp.path().join("demo").to_string_lossy().to_string();
+        let ref_out = call(
+            &engine,
+            "task_refactor",
+            json!({
+                "project": proj,
+                "autoStart": false,
+                "upsertGoals": [
+                    { "id": "g-flow", "title": "工程基座", "finalized": true, "order": 1 },
+                    { "id": "g-present", "title": "画面呈现", "dependsOn": ["g-flow"], "finalized": true, "order": 2 }
+                ],
+                "upsertGates": [
+                    { "id": "gate-final", "title": "最终门控", "goalIds": ["g-flow", "g-present"], "blocking": true, "order": 1 }
+                ],
+                "upsertTasks": [
+                    { "id": "t-flow", "title": "初始化工程", "content": "建基座", "goalId": "g-flow" }
+                ]
+            }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        let ref_text = ref_out.data["text"].as_str().unwrap();
+        assert!(ref_text.contains("g-present"), "task_refactor text must warn about empty goal g-present: {ref_text}");
+
+        let listed = call(&engine, "task_list", json!({ "project": proj }), None, ToolRole::Project)
+            .await
+            .unwrap();
+        let list_text = listed.data["text"].as_str().unwrap();
+        assert!(list_text.contains("g-flow"), "task_list text must include goals: {list_text}");
+        assert!(list_text.contains("g-present"), "task_list text must include empty goal g-present: {list_text}");
+        assert!(list_text.contains("0/0"), "task_list text must include 0/0 count for empty goal: {list_text}");
+        assert!(list_text.contains("gate-final"), "task_list text must include acceptance gates: {list_text}");
+    }
+}

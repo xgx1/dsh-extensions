@@ -1,285 +1,1124 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CLIENT_CSS,
-  NewTaskDialog,
-  ProjectList,
-  ReportDialog,
-  STATUSES,
-  STATUS_CLASS,
-  SettingsDialog,
-  SkeletonList,
+  CreateTaskModal,
+  MarkdownView,
+  SidebarBar,
+  SidebarGroup,
   StatusBadge,
-  TaskBoard,
-  TaskDetail,
-  TaskList,
-  TaskView,
-  TestDocDialog,
-  UNASSIGNED_PROJECT,
+  TaskPanel,
+  apply,
+  inject,
+  installStyles,
+  mountSidebarBar,
   resetClientModuleState,
-  type ContextInfo,
-  type ProjectSummary,
-  type Task,
 } from '../src/client/index.tsx'
+import {
+  SIDEBAR_CHANNEL,
+  SIDEBAR_DONE_PATH,
+  STATUSES,
+  publishTasks,
+  resetSharedTaskTitles,
+  type ClientContext,
+  type ContextInfo,
+  type SessionListState,
+  type SessionStatus,
+  type SessionStatusSnapshot,
+  type SessionSummary,
+  type SidebarSessions,
+  type StateSnapshot,
+  type TaskRecord,
+} from '../src/client/model.ts'
 
-function makeTask(overrides: Partial<Task> = {}): Task {
-  return {
-    id: 'task-ui-1',
-    title: 'Upgrade Task Manager UI',
-    content: 'Redesign workbench with Dracula tokens and fix client races.',
-    status: 'in-progress',
-    runMode: 'cwd',
-    directory: '/home/sx/projects/MyAI',
-    dispatchRound: 2,
-    needsFinalReview: true,
-    createdAt: 1_700_000_000_000,
-    updatedAt: 1_700_000_120_000,
-    ...overrides,
+// --- Lightweight DOM stub for React 18 createRoot + MutationObserver + ResizeObserver ---
+class StubNode {
+  nodeType: number
+  nodeName: string
+  tagName: string
+  namespaceURI = 'http://www.w3.org/1999/xhtml'
+  ownerDocument: StubDocument
+  parentNode: StubNode | null = null
+  childNodes: StubNode[] = []
+  attrs = new Map<string, string>()
+  style: Record<string, string> = {}
+  clientWidth = 260
+  disabled = false
+  checked = false
+  private _value = ''
+  private _text = ''
+  private listeners = new Map<string, Set<(e: unknown) => void>>()
+
+  constructor(nodeType: number, nodeName: string, doc: StubDocument, text = '') {
+    this.nodeType = nodeType
+    this.nodeName = nodeName
+    this.tagName = nodeName
+    this.ownerDocument = doc
+    this._text = text
+  }
+  get parentElement(): StubNode | null { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null }
+  get firstChild(): StubNode | null { return this.childNodes[0] ?? null }
+  get lastChild(): StubNode | null { return this.childNodes[this.childNodes.length - 1] ?? null }
+  get nextSibling(): StubNode | null {
+    if (!this.parentNode) return null
+    const i = this.parentNode.childNodes.indexOf(this)
+    return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null
+  }
+  get previousSibling(): StubNode | null {
+    if (!this.parentNode) return null
+    const i = this.parentNode.childNodes.indexOf(this)
+    return i > 0 ? (this.parentNode.childNodes[i - 1] ?? null) : null
+  }
+  get children(): StubNode[] { return this.childNodes.filter((n) => n.nodeType === 1) }
+  get isConnected(): boolean {
+    let cur: StubNode | null = this
+    while (cur) { if (cur === this.ownerDocument) return true; cur = cur.parentNode }
+    return false
+  }
+  get nodeValue(): string { return this._text }
+  set nodeValue(v: string) { this._text = String(v ?? '') }
+  get textContent(): string {
+    return this.nodeType === 3 || this.nodeType === 8 ? this._text : this.childNodes.map((c) => c.textContent).join('')
+  }
+  set textContent(v: string) {
+    for (const c of this.childNodes) c.parentNode = null
+    this.childNodes = []
+    const s = String(v ?? '')
+    if (s !== '') this.appendChild(new StubNode(3, '#text', this.ownerDocument, s))
+  }
+  get value(): string { return this._value }
+  set value(v: string) { this._value = String(v ?? ''); this.attrs.set('value', this._value) }
+  get defaultValue(): string { return this._value }
+  set defaultValue(v: string) { this.value = v }
+  get defaultChecked(): boolean { return this.checked }
+  set defaultChecked(v: boolean) { this.checked = Boolean(v) }
+  get id(): string { return this.attrs.get('id') ?? '' }
+  set id(v: string) { this.setAttribute('id', v) }
+  get className(): string { return this.attrs.get('class') ?? '' }
+  set className(v: string) { this.setAttribute('class', v) }
+  get title(): string { return this.attrs.get('title') ?? '' }
+  set title(v: string) { this.setAttribute('title', v) }
+  get type(): string { return this.attrs.get('type') ?? '' }
+  set type(v: string) { this.setAttribute('type', v) }
+  get name(): string { return this.attrs.get('name') ?? '' }
+  set name(v: string) { this.setAttribute('name', v) }
+  get htmlFor(): string { return this.attrs.get('for') ?? '' }
+  set htmlFor(v: string) { this.setAttribute('for', v) }
+  get options(): StubNode[] { return this.querySelectorAll('option') }
+  appendChild<T extends StubNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child)
+    child.parentNode = this; this.childNodes.push(child); return child
+  }
+  insertBefore<T extends StubNode>(child: T, ref: StubNode | null): T {
+    if (!ref) return this.appendChild(child)
+    if (child.parentNode) child.parentNode.removeChild(child)
+    const i = this.childNodes.indexOf(ref); child.parentNode = this
+    if (i === -1) this.childNodes.push(child); else this.childNodes.splice(i, 0, child)
+    return child
+  }
+  removeChild<T extends StubNode>(child: T): T {
+    const i = this.childNodes.indexOf(child)
+    if (i !== -1) this.childNodes.splice(i, 1)
+    child.parentNode = null; return child
+  }
+  remove(): void { this.parentNode?.removeChild(this) }
+  setAttribute(k: string, v: string): void {
+    const s = String(v); this.attrs.set(k, s)
+    if (k === 'value') this._value = s
+    if (k === 'disabled') this.disabled = true
+    if (k === 'checked') this.checked = true
+  }
+  setAttributeNS(_ns: string | null, k: string, v: string): void { this.setAttribute(k, v) }
+  getAttribute(k: string): string | null { return this.attrs.has(k) ? (this.attrs.get(k) ?? '') : null }
+  removeAttribute(k: string): void {
+    this.attrs.delete(k)
+    if (k === 'disabled') this.disabled = false
+    if (k === 'checked') this.checked = false
+  }
+  hasAttribute(k: string): boolean { return this.attrs.has(k) }
+  focus(): void { this.ownerDocument.activeElement = this }
+  blur(): void { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null }
+  addEventListener(type: string, cb: (e: unknown) => void): void {
+    const set = this.listeners.get(type) ?? new Set(); set.add(cb); this.listeners.set(type, set)
+  }
+  removeEventListener(type: string, cb: (e: unknown) => void): void { this.listeners.get(type)?.delete(cb) }
+  dispatchEvent(raw: Record<string, unknown> & { type: string }): boolean {
+    let stopped = false; let prevented = false
+    const ev: Record<string, unknown> & { type: string; bubbles: boolean; currentTarget: StubNode } = {
+      bubbles: true, cancelable: true, ...raw, target: raw.target ?? this, currentTarget: this,
+      get defaultPrevented() { return prevented },
+      preventDefault() { prevented = true },
+      stopPropagation() { stopped = true },
+      stopImmediatePropagation() { stopped = true },
+    }
+    let cur: StubNode | null = this
+    while (cur && !stopped) {
+      ev.currentTarget = cur
+      for (const cb of [...(cur.listeners.get(ev.type) ?? [])]) { cb(ev); if (stopped) break }
+      if (!ev.bubbles) break
+      cur = cur.parentNode
+    }
+    return !prevented
+  }
+  matches(selector: string): boolean {
+    if (this.nodeType !== 1) return false
+    return selector.split(',').some((part) => this.matchesSingle(part.trim()))
+  }
+  private matchesSingle(sel: string): boolean {
+    const parts = sel.match(/(?:\[[^\]]*\]|[^\s])+/g) ?? []
+    if (parts.length > 1) {
+      if (!this.matchesSimple(parts[parts.length - 1]!)) return false
+      let anc = this.parentElement
+      for (let idx = parts.length - 2; idx >= 0; idx -= 1) {
+        while (anc && !anc.matchesSimple(parts[idx]!)) anc = anc.parentElement
+        if (!anc) return false
+        anc = anc.parentElement
+      }
+      return true
+    }
+    return this.matchesSimple(parts[0] ?? '')
+  }
+  private matchesSimple(sel: string): boolean {
+    const withoutAttrs = sel.replace(/\[[^\]]*\]/g, '')
+    const tag = /^([a-zA-Z0-9-]+)/.exec(withoutAttrs)
+    if (tag && this.tagName.toLowerCase() !== tag[1]!.toLowerCase()) return false
+    const cls = /\.([a-zA-Z0-9_-]+)/g
+    let cm: RegExpExecArray | null
+    const classes = (this.attrs.get('class') ?? '').split(/\s+/).filter(Boolean)
+    while ((cm = cls.exec(withoutAttrs)) !== null) { if (!classes.includes(cm[1]!)) return false }
+    const attrRe = /\[([a-zA-Z0-9-]+)(?:="([^"]*)")?\]/g
+    let m: RegExpExecArray | null
+    while ((m = attrRe.exec(sel)) !== null) {
+      if (!this.attrs.has(m[1]!)) return false
+      if (m[2] !== undefined && this.attrs.get(m[1]!) !== m[2]) return false
+    }
+    return true
+  }
+  closest(selector: string): StubNode | null {
+    let cur: StubNode | null = this
+    while (cur && cur.nodeType === 1) { if (cur.matches(selector)) return cur; cur = cur.parentElement }
+    return null
+  }
+  querySelector(selector: string): StubNode | null { return this.querySelectorAll(selector)[0] ?? null }
+  querySelectorAll(selector: string): StubNode[] {
+    const found: StubNode[] = []
+    const walk = (n: StubNode): void => {
+      for (const c of n.childNodes) { if (c.nodeType === 1) { if (c.matches(selector)) found.push(c); walk(c) } }
+    }
+    walk(this); return found
   }
 }
 
-const noop = (): void => undefined
+class StubDocument extends StubNode {
+  documentElement: StubNode; head: StubNode; body: StubNode
+  activeElement: StubNode | null = null
+  visibilityState: 'visible' | 'hidden' = 'visible'
+  defaultView: unknown
+  constructor() {
+    super(9, '#document', null as unknown as StubDocument)
+    this.ownerDocument = this
+    this.documentElement = new StubNode(1, 'HTML', this)
+    this.head = new StubNode(1, 'HEAD', this)
+    this.body = new StubNode(1, 'BODY', this)
+    this.appendChild(this.documentElement)
+    this.documentElement.appendChild(this.head)
+    this.documentElement.appendChild(this.body)
+  }
+  createElement(tag: string): StubNode { return new StubNode(1, tag.toUpperCase(), this) }
+  createElementNS(ns: string, tag: string): StubNode { const el = new StubNode(1, tag.toUpperCase(), this); el.namespaceURI = ns; return el }
+  createTextNode(text: string): StubNode { return new StubNode(3, '#text', this, text) }
+  createComment(text: string): StubNode { return new StubNode(8, '#comment', this, text) }
+}
 
+function reactProps(node: StubNode): Record<string, unknown> {
+  const rec = node as unknown as Record<string, unknown>
+  const key = Object.keys(rec).find((k) => k.startsWith('__reactProps$'))
+  return key ? (rec[key] as Record<string, unknown>) : {}
+}
+async function clickNode(node: StubNode): Promise<void> {
+  await act(async () => {
+    const fn = reactProps(node).onClick
+    if (typeof fn === 'function') (fn as (e: unknown) => void)({ preventDefault() {}, stopPropagation() {}, target: node, currentTarget: node })
+    else node.dispatchEvent({ type: 'click' })
+  })
+}
+async function changeNode(node: StubNode, value: string | boolean): Promise<void> {
+  await act(async () => {
+    if (typeof value === 'boolean') node.checked = value
+    else node.value = value
+    const fn = reactProps(node).onChange
+    if (typeof fn === 'function') (fn as (e: unknown) => void)({ target: node, currentTarget: node })
+  })
+}
+async function submitForm(form: StubNode): Promise<void> {
+  await act(async () => {
+    const fn = reactProps(form).onSubmit
+    if (typeof fn === 'function') (fn as (e: unknown) => void)({ preventDefault() {}, stopPropagation() {}, target: form, currentTarget: form })
+  })
+}
+
+interface RecordedMO { callback: () => void; target: unknown; options?: MutationObserverInit; disconnected: boolean }
+interface RecordedRO { callback: () => void; targets: Set<unknown>; disconnected: boolean }
+
+function installDomEnv() {
+  const g = globalThis as Record<string, unknown>
+  const keys = ['window', 'document', 'MutationObserver', 'ResizeObserver', 'fetch', 'BroadcastChannel', 'IS_REACT_ACT_ENVIRONMENT', 'Node', 'Element', 'HTMLElement', 'SVGElement', 'HTMLIFrameElement', 'ShadowRoot']
+  const saved: Record<string, unknown> = {}
+  for (const k of keys) saved[k] = g[k]
+  const doc = new StubDocument()
+  const mos: RecordedMO[] = []; const ros: RecordedRO[] = []
+  const bcMessages: Array<{ channel: string; data: unknown }> = []
+  class MockMO {
+    rec: RecordedMO
+    constructor(cb: () => void) { this.rec = { callback: cb, target: undefined, disconnected: false }; mos.push(this.rec) }
+    observe(t: unknown, o?: MutationObserverInit) { this.rec.target = t; this.rec.options = o; this.rec.disconnected = false }
+    disconnect() { this.rec.disconnected = true }
+    takeRecords() { return [] }
+  }
+  class MockRO {
+    rec: RecordedRO
+    constructor(cb: () => void) { this.rec = { callback: cb, targets: new Set(), disconnected: false }; ros.push(this.rec) }
+    observe(t: unknown) { this.rec.targets.add(t) }
+    unobserve(t: unknown) { this.rec.targets.delete(t) }
+    disconnect() { this.rec.disconnected = true; this.rec.targets.clear() }
+  }
+  class MockBC {
+    name: string; onmessage: ((e: { data: unknown }) => void) | null = null
+    constructor(name: string) { this.name = name }
+    postMessage(data: unknown) { bcMessages.push({ channel: this.name, data }) }
+    close() {}
+  }
+  doc.defaultView = globalThis
+  g.window = globalThis; g.document = doc
+  g.Node = StubNode; g.Element = StubNode; g.HTMLElement = StubNode; g.SVGElement = StubNode
+  g.HTMLIFrameElement = class {}; g.ShadowRoot = class {}
+  g.MutationObserver = MockMO; g.ResizeObserver = MockRO; g.BroadcastChannel = MockBC
+  g.IS_REACT_ACT_ENVIRONMENT = true
+  return {
+    doc, mos, ros, bcMessages,
+    restore() { for (const k of keys) { if (saved[k] === undefined) delete g[k]; else g[k] = saved[k] } },
+  }
+}
+
+function makeTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
+  return {
+    id: 'task-1', title: 'Redesign UI', content: 'Build clean master-detail workbench',
+    status: 'queued', project: '/home/sx/projects/MyAI', directory: '/home/sx/projects/MyAI',
+    runMode: 'cwd', needsReview: false, acknowledged: false, autoRetries: 0,
+    questions: [], createdAt: 1_700_000_000_000, updatedAt: 1_700_000_050_000,
+    ...overrides,
+  }
+}
+function makeSummary(id: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return { id, displayTitle: id, running: false, updatedAt: 10, retainedBy: {}, ...overrides }
+}
+function makeList(rows: SessionSummary[], phase = 'ready'): SessionListState {
+  return { ids: rows.map((r) => r.id), byId: Object.fromEntries(rows.map((r) => [r.id, r])), phase }
+}
+function makeStatus(entries: Record<string, Partial<SessionStatus>>): SessionStatusSnapshot {
+  const map = new Map<string, SessionStatus>()
+  for (const [id, f] of Object.entries(entries)) {
+    map.set(id, { running: undefined, pendingInteraction: undefined, completionUnread: false, completionFailed: false, ...f })
+  }
+  return map
+}
+function createSource<T>(initial: T) {
+  let val = initial; const cbs = new Set<() => void>()
+  return {
+    getSnapshot: () => val,
+    subscribe: (cb: () => void) => { cbs.add(cb); return () => { cbs.delete(cb) } },
+    set(next: T) { val = next; for (const cb of cbs) cb() },
+  }
+}
+function jsonResp(body: unknown, status = 200) {
+  return { ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body), json: async () => body }
+}
+
+const cleanups: Array<() => void> = []
 afterEach(() => {
+  vi.useRealTimers()
+  while (cleanups.length > 0) cleanups.pop()!()
   resetClientModuleState()
+  resetSharedTaskTitles()
 })
 
-describe('Rendered HTML & ARIA contracts (client-ui)', () => {
-  it('renders skeleton shimmer cards during initial loading state', () => {
-    const html = renderToStaticMarkup(<TaskView />)
-    expect(html).toContain('role="status"')
-    expect(html).toContain('aria-live="polite"')
-    expect(html).toContain('dsh-taskm-skeleton-card')
-    expect(html).toContain('dsh-taskm-skeleton-line')
-    const standalone = renderToStaticMarkup(<SkeletonList count={4} />)
-    expect(standalone.match(/dsh-taskm-skeleton-card/g)?.length).toBe(4)
-  })
-
-  it('renders Operate-mode shell with tablist, segmented view switcher, and collapsed quick-dispatch', () => {
-    const html = renderToStaticMarkup(<TaskView initialLoading={false} />)
-    expect(html).toContain('role="tablist"')
-    expect(html).toContain('role="tab"')
-    expect(html).toContain('aria-selected="true"')
-    expect(html).toContain('aria-selected="false"')
-    expect(html).toContain('aria-pressed="true"')
-    expect(html).toContain('aria-pressed="false"')
-    expect(html).toContain('dsh-taskm-quick-bar')
-    expect(html).toContain('aria-expanded="false"')
-    expect(html).toContain('dsh-taskm-main-head')
-    expect(html).toContain('dsh-taskm-main-create')
-  })
-
-  it('renders unified 6-state semantic StatusBadge with SVG icons and pulse dot only on in-progress', () => {
-    for (const status of STATUSES) {
-      const html = renderToStaticMarkup(<StatusBadge status={status} />)
-      expect(html).toContain(`class="dsh-taskm-badge ${STATUS_CLASS[status]}"`)
-      expect(html).toContain(`data-status="${status}"`)
-      expect(html).toContain('<svg')
-      expect(html).toContain('aria-hidden="true"')
-      expect(html).not.toMatch(/class="dsh-taskm-badge"/)
-      if (status === 'in-progress') {
-        expect(html).toContain('dsh-taskm-pulse-dot')
-      } else {
-        expect(html).not.toContain('dsh-taskm-pulse-dot')
-      }
-    }
-  })
-
-  it('renders 6 status columns in Board view with tasks routed to their status column', () => {
-    const tasks: Task[] = STATUSES.map((status, idx) =>
-      makeTask({
-        id: `board-${idx}`,
-        title: `Card ${status}`,
-        status,
-        situation: idx % 2 === 0 ? 'complex' : 'simple',
-      }),
-    )
-    const html = renderToStaticMarkup(<TaskBoard tasks={tasks} localeId="zh" onOpen={noop} />)
-    expect(html).toContain('data-view="board"')
-    for (const status of STATUSES) {
-      expect(html).toContain(`data-board-status="${status}"`)
-      expect(html).toContain(`Card ${status}`)
-    }
-    expect(html).not.toMatch(/class="dsh-taskm-badge"/)
-  })
-
-  it('renders ProjectList with both server-computed projects and Unassigned GUI tasks', () => {
-    const tasks: Task[] = [
-      makeTask({ id: 'p1', project: '/home/sx/proj-alpha', directory: '/home/sx/proj-alpha', status: 'in-progress' }),
-      makeTask({ id: 'gui-only', project: undefined, directory: '/home/sx/scratch', status: 'not-started' }),
-    ]
-    const serverProjects: ProjectSummary[] = [
-      { project: '/home/sx/proj-alpha', total: 1, active: 1, openQuestions: 0, waitingCheck: 0, problem: 0, done: 0, latestUpdatedAt: 100 },
-      { project: '/home/sx/server-beta', total: 3, active: 2, openQuestions: 1, waitingCheck: 1, problem: 0, done: 1, latestUpdatedAt: 90 },
-    ]
-    const html = renderToStaticMarkup(
-      <ProjectList tasks={tasks} projects={serverProjects} localeId="zh" onPick={noop} onNewTask={noop} />,
-    )
-    expect(html).toContain('data-project-key="/home/sx/proj-alpha"')
-    expect(html).toContain('data-project-key="/home/sx/server-beta"')
-    expect(html).toContain(`data-project-key="${UNASSIGNED_PROJECT}"`)
-    expect(html).toContain('未归类项目')
-  })
-
-  it('renders TaskDetail with clickable session buttons, semantic situation badge, no bare badges, and suppresses duplicate ReplyBox', () => {
-    const taskWithQuestion = makeTask({
-      status: 'waiting-reply',
-      situation: 'complex',
-      category: 'frontend',
-      consoleSessionId: 'session-console-1111',
-      captainSessionId: 'session-captain-2222',
-      conversations: [
-        { id: 'session-conv-3333', shortId: 'conv3333', cwd: '/home/sx/projects/MyAI', createdAt: 1_700_000_000_000 },
-      ],
-      questions: [
-        { id: 'q-open', text: 'Use Dracula purple?', recommendation: 'Yes', at: 1_700_000_050_000 },
-        { id: 'q-done', text: 'Keep tests?', at: 1_700_000_010_000, answer: { text: 'Always', at: 1_700_000_020_000 } },
-      ],
-      nextSteps: [
-        { id: 'ns-1', text: 'Run full vitest suite', decidedBy: 'human', at: 1_700_000_060_000 },
-      ],
-    })
-    const html = renderToStaticMarkup(
-      <TaskDetail
-        task={taskWithQuestion}
-        localeId="en"
-        onStatusChange={noop}
-        onReplied={noop}
-        onAnswered={noop}
-        onDeleted={noop}
-      />,
-    )
-    // Situation badge carries semantic modifier, never bare dsh-taskm-badge
-    expect(html).toContain('dsh-taskm-badge dsh-taskm-badge-sit-complex')
-    expect(html).not.toMatch(/class="dsh-taskm-badge"/)
-    // Back button is moved to sticky .dsh-taskm-main-head, not duplicated in detail body
-    expect(html).not.toContain('dsh-taskm-back')
-    // ALL session chips are clickable <button type="button"> elements
-    expect(html).toMatch(/<button[^>]*type="button"[^>]*data-session-id="session-console-1111"/)
-    expect(html).toMatch(/<button[^>]*type="button"[^>]*data-session-id="session-captain-2222"/)
-    expect(html).toMatch(/<button[^>]*type="button"[^>]*data-session-id="session-conv-3333"/)
-    // Open question shows AnswerBox and suppresses duplicate ReplyBox
-    expect(html).toContain('data-answer-box="true"')
-    expect(html).not.toContain('data-reply-box="true"')
-    // Next steps uses dedicated responsive layout
-    expect(html).toContain('dsh-taskm-next-step')
-
-    // When waiting-reply has NO open questions, ReplyBox renders cleanly
-    const taskWithoutOpenQuestions = makeTask({
-      status: 'waiting-reply',
-      questions: [{ id: 'q-done', text: 'Done?', at: 1, answer: { text: 'Yes', at: 2 } }],
-    })
-    const replyHtml = renderToStaticMarkup(
-      <TaskDetail
-        task={taskWithoutOpenQuestions}
-        localeId="en"
-        onStatusChange={noop}
-        onReplied={noop}
-        onAnswered={noop}
-        onDeleted={noop}
-      />,
-    )
-    expect(replyHtml).toContain('data-reply-box="true"')
-    expect(replyHtml).not.toContain('data-answer-box="true"')
-  })
-
-  it('renders TaskList without duplicate ReplyBox when open questions exist', () => {
-    const task = makeTask({
-      status: 'waiting-reply',
-      questions: [{ id: 'q1', text: 'Need decision', at: 10 }],
-    })
-    const html = renderToStaticMarkup(
-      <TaskList tasks={[task]} localeId="zh" onOpen={noop} onReplied={noop} onAnswered={noop} />,
-    )
-    expect(html).toContain('data-answer-box="true"')
-    expect(html).not.toContain('data-reply-box="true"')
-    expect(html).not.toMatch(/class="dsh-taskm-badge"/)
-  })
-
-  it('[C3] renders NewTaskDialog new-worktree mode with editable target repo directory defaulting to repoRoot', () => {
-    const context: ContextInfo = {
-      currentDir: '/home/sx/projects/MyAI/sub',
-      repoRoot: '/home/sx/projects/MyAI',
-      workspaces: [{ title: 'MyAI', path: '/home/sx/projects/MyAI' }],
-      worktrees: [],
-    }
-    const html = renderToStaticMarkup(
-      <NewTaskDialog context={context} defaultRunMode="new-worktree" onClose={noop} onCreated={noop} />,
-    )
-    expect(html).toContain('role="dialog"')
-    expect(html).toContain('aria-modal="true"')
-    expect(html).toContain('<form')
-    expect(html).toContain('type="submit"')
-    expect(html).toContain('value="/home/sx/projects/MyAI"')
-    expect(html).toContain('dsh-taskm-dialog-head')
-    expect(html).toContain('dsh-taskm-dialog-body')
-    expect(html).toContain('dsh-taskm-dialog-foot')
-  })
-
-  it('renders ReportDialog, TestDocDialog (wrapped tables), and SettingsDialog with sticky dialog layout', () => {
-    const task = makeTask({
-      testDoc: {
-        text: '| Col | Val |\n|---|---|\n| A | 1 |',
-        at: 1_700_000_000_000,
-        origin: 'generated',
-        html: '<table><tr><th>Col</th><th>Val</th></tr><tr><td>A</td><td>1</td></tr></table>',
-      },
-    })
-    const reportHtml = renderToStaticMarkup(<ReportDialog task={task} localeId="en" onClose={noop} />)
-    expect(reportHtml).toContain('role="dialog"')
-    expect(reportHtml).toContain('dsh-taskm-badge dsh-taskm-badge-in-progress')
-    expect(reportHtml).toContain('dsh-taskm-dialog-foot')
-
-    const testDocHtml = renderToStaticMarkup(<TestDocDialog task={task} localeId="en" onClose={noop} />)
-    expect(testDocHtml).toContain('dsh-taskm-table-wrap')
-    expect(testDocHtml).toContain('dsh-taskm-dialog-foot')
-
-    const settingsHtml = renderToStaticMarkup(<SettingsDialog onClose={noop} />)
-    expect(settingsHtml).toContain('role="dialog"')
-    expect(settingsHtml).toContain('dsh-taskm-dialog-body')
-    expect(settingsHtml).toContain('dsh-taskm-dialog-foot')
-  })
-})
-
-describe('Dracula craft-floor & responsive CSS invariants', () => {
-  it('defines Dracula tokens, 6-state badge palette, responsive breakpoints, focus-visible, and reduced-motion', () => {
-    // Scoped Dracula surface & text defaults backed by --dsw-*
-    expect(CLIENT_CSS).toContain('#282a36')
-    expect(CLIENT_CSS).toContain('#21222c')
-    expect(CLIENT_CSS).toContain('#2d303e')
-    expect(CLIENT_CSS).toContain('#343746')
-    expect(CLIENT_CSS).toContain('#3d4052')
-    expect(CLIENT_CSS).toContain('#44475a')
-    expect(CLIENT_CSS).toContain('#f8f8f2')
-    expect(CLIENT_CSS).toContain('#c5cde8')
-    expect(CLIENT_CSS).toContain('#9eaad4')
-    expect(CLIENT_CSS).toContain('var(--dsw-alias-brand-primary,#bd93f9)')
-    expect(CLIENT_CSS).toContain('--dsw-alias-label-on-color')
-    // 6-state semantic badge tokens
-    expect(CLIENT_CSS).toContain('#8be9fd')
-    expect(CLIENT_CSS).toContain('#ffb86c')
-    expect(CLIENT_CSS).toContain('#ff6e6e')
-    expect(CLIENT_CSS).toContain('#ff79c6')
-    expect(CLIENT_CSS).toContain('#50fa7b')
-    // Modal scrim & border discipline
-    expect(CLIENT_CSS).toContain('rgba(15,16,22,0.72)')
-    expect(CLIENT_CSS).toContain('rgba(98,114,164,0.38)')
-    // Responsive breakpoints, keyboard focus ring, reduced-motion
+describe('Dracula semantic CSS & responsive layout invariants', () => {
+  it('contains ZERO hardcoded hex/rgb colors and enforces collapse + @container responsive rules', () => {
+    expect(CLIENT_CSS).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+    expect(CLIENT_CSS).not.toMatch(/\brgba?\s*\(/i)
+    expect(CLIENT_CSS).toContain('--dsw-alias-bg-base')
+    expect(CLIENT_CSS).toContain('--dsw-alias-label-primary')
+    expect(CLIENT_CSS).toContain('--dsw-alias-state-warn')
+    expect(CLIENT_CSS).toContain('--dsw-alias-state-error-primary')
+    expect(CLIENT_CSS).toContain('--dsw-alias-state-success-primary')
+    expect(CLIENT_CSS).toContain('[data-sidebar-collapsed="true"] [data-dsh-taskbar-anchor]')
     expect(CLIENT_CSS).toContain('container-type:inline-size')
     expect(CLIENT_CSS).toContain('@container (max-width: 720px)')
-    expect(CLIENT_CSS).toContain('@media (max-width: 640px)')
-    expect(CLIENT_CSS).toContain('@media (min-width: 1200px)')
-    expect(CLIENT_CSS).toContain('@media (max-height: 680px)')
-    expect(CLIENT_CSS).toContain('@media (prefers-reduced-motion: reduce)')
     expect(CLIENT_CSS).toContain(':focus-visible')
+    expect(CLIENT_CSS).toContain('prefers-reduced-motion: reduce')
     expect(CLIENT_CSS).toContain('tabular-nums')
-  })
-
-  it('enforces craft-floor bans: no border-left bars, no backdrop-filter, no break-all, no #6272a4 text', () => {
     expect(CLIENT_CSS).not.toMatch(/border-left\s*:/i)
     expect(CLIENT_CSS).not.toMatch(/backdrop-filter\s*:/i)
     expect(CLIENT_CSS).not.toMatch(/word-break\s*:\s*break-all/i)
-    expect(CLIENT_CSS).not.toMatch(/color\s*:\s*#6272a4/i)
-    expect(CLIENT_CSS).not.toMatch(/background-clip\s*:\s*text/i)
+    expect(CLIENT_CSS).not.toContain('max-height:180px')
+    expect(CLIENT_CSS).toContain('.dsh-taskm-acceptance-report')
+    expect(CLIENT_CSS).toContain('.dsh-taskm-table')
+    expect(CLIENT_CSS).toContain('.dsh-taskm-field .dsh-taskm-input,.dsh-taskm-field .dsh-taskm-select{width:100%;height:36px;flex:none;}')
+    expect(CLIENT_CSS.indexOf('.dsh-taskm-dialog-foot-split')).toBeGreaterThan(CLIENT_CSS.indexOf('.dsh-taskm-dialog-foot{'))
+  })
+
+  it('deduplicates <style data-dsh-taskm-style> via ref-counting', () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const r1 = installStyles(); const r2 = installStyles()
+    expect(env.doc.head.querySelectorAll('style[data-dsh-taskm-style]')).toHaveLength(1)
+    r1()
+    expect(env.doc.head.querySelectorAll('style[data-dsh-taskm-style]')).toHaveLength(1)
+    r2()
+    expect(env.doc.head.querySelectorAll('style[data-dsh-taskm-style]')).toHaveLength(0)
+  })
+})
+
+describe('SidebarBar & mountSidebarBar', () => {
+  it('renders 3 groups in priority order waiting -> running -> done with linked task title & crisp SVGs', () => {
+    const html = renderToStaticMarkup(
+      <div>
+        <SidebarGroup kind="waiting" label="等待回复" rows={[{ id: 'w1', title: 'Session W', taskTitle: 'Fix Auth' }]} onJump={() => {}} />
+        <SidebarGroup kind="running" label="运行中" rows={[{ id: 'r1', title: 'Session R', active: true }]} onJump={() => {}} />
+        <SidebarGroup kind="done" label="运行结束" rows={[{ id: 'd1', title: 'Session D' }, { id: 'd2', title: 'Session E', failed: true }]} onJump={() => {}} onDismiss={() => {}} onClear={() => {}} />
+      </div>,
+    )
+    expect(html.indexOf('data-taskbar-group="waiting"')).toBeLessThan(html.indexOf('data-taskbar-group="running"'))
+    expect(html.indexOf('data-taskbar-group="running"')).toBeLessThan(html.indexOf('data-taskbar-group="done"'))
+    expect(html).toContain('data-taskbar-task-title="Fix Auth"')
+    expect(html).toContain('data-taskbar-active="true"')
+    expect(html).toContain('data-taskbar-failed="true"')
+    expect(html).toContain('data-taskbar-close=""')
+    expect(html).toContain('data-taskbar-clear=""')
+    expect(html).toContain('<svg ')
+    expect(html).not.toMatch(/[🟢🔴🟡✕✖]/u)
+  })
+
+  it('mounts above sidebar.workspaces, opens session, dismisses with PUT+BroadcastChannel, and hides on collapse', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === SIDEBAR_DONE_PATH && (!init || !init.method || init.method === 'GET')) {
+        return jsonResp({ shown: ['s-done'], unread: ['s-done'] })
+      }
+      if (url === SIDEBAR_DONE_PATH && init?.method === 'PUT') return jsonResp({ ok: true })
+      return jsonResp({ tasks: [], projects: [], console: { projects: {} } })
+    })
+    ;(globalThis as Record<string, unknown>).fetch = fetchMock
+
+    publishTasks([makeTask({ id: 't-link', title: 'Linked Card', execSessionId: 's-wait' })])
+    const opened: string[] = []
+    const listSrc = createSource(makeList([
+      makeSummary('s-wait', { displayTitle: 'Chat Wait', updatedAt: 10 }),
+      makeSummary('s-run', { displayTitle: 'Chat Run', running: true, updatedAt: 20 }),
+      makeSummary('s-done', { displayTitle: 'Chat Done', updatedAt: 30 }),
+    ]))
+    const statusSrc = createSource(makeStatus({
+      's-wait': { pendingInteraction: { id: 'p1' } },
+      's-run': { running: true },
+    }))
+    const sessions: SidebarSessions = { list: listSrc, status: statusSrc, open: (id) => opened.push(id) }
+
+    const sidebar = env.doc.createElement('div')
+    const slot = env.doc.createElement('div')
+    slot.setAttribute('data-slot', 'sidebar.workspaces')
+    sidebar.appendChild(slot)
+    env.doc.body.appendChild(sidebar)
+
+    let dispose!: () => void
+    await act(async () => { dispose = mountSidebarBar(sessions) })
+    cleanups.push(() => { act(() => { dispose() }) })
+
+    const anchor = sidebar.querySelector('[data-dsh-taskbar-anchor]')
+    expect(anchor).not.toBeNull()
+    expect(anchor!.nextSibling).toBe(slot)
+    expect(anchor!.querySelector('[data-taskbar-task-title="Linked Card"]')).not.toBeNull()
+
+    // Click waiting row -> opens session
+    const waitBtn = anchor!.querySelector('button[data-taskbar-row][data-session-id="s-wait"]')!
+    await clickNode(waitBtn)
+    expect(opened).toEqual(['s-wait'])
+
+    // Dismiss done row -> PUT to /plugins/dsh-task-manager/sidebar-done + BroadcastChannel post
+    const closeBtn = anchor!.querySelector('button[data-taskbar-close][data-session-id="s-done"]')!
+    await clickNode(closeBtn)
+    await act(async () => { await new Promise((r) => setTimeout(r, 10)) })
+    const putCalls = fetchMock.mock.calls.filter((c) => c[0] === SIDEBAR_DONE_PATH && (c[1] as RequestInit | undefined)?.method === 'PUT')
+    expect(putCalls.length).toBeGreaterThanOrEqual(1)
+    expect(env.bcMessages.some((m) => m.channel === SIDEBAR_CHANNEL)).toBe(true)
+
+    // Collapse sidebar -> SidebarBar returns null
+    sidebar.setAttribute('data-sidebar-collapsed', 'true')
+    await act(async () => {
+      for (const ro of env.ros) ro.callback()
+    })
+    expect(anchor!.querySelector('[data-dsh-taskbar]')).toBeNull()
+  })
+
+  it('disconnects body observer once slot appears, re-attaches on remount, preserves offline no-wipe, and restores focus on dismiss', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: false, status: 503, text: async () => '', json: async () => ({}) }))
+    ;(globalThis as Record<string, unknown>).fetch = fetchMock
+
+    const listSrc = createSource(makeList([
+      makeSummary('r1', { displayTitle: 'One', running: true, updatedAt: 10 }),
+      makeSummary('r2', { displayTitle: 'Two', running: true, updatedAt: 20 }),
+    ]))
+    const statusSrc = createSource(makeStatus({ r1: { running: true }, r2: { running: true } }))
+    const sessions: SidebarSessions = { list: listSrc, status: statusSrc, open: () => {} }
+
+    let dispose!: () => void
+    await act(async () => { dispose = mountSidebarBar(sessions) })
+    cleanups.push(() => { act(() => { dispose() }) })
+
+    // Slot absent -> body observer active with subtree: true
+    expect(env.mos).toHaveLength(1)
+    expect(env.mos[0]!.target).toBe(env.doc.body)
+    expect(env.mos[0]!.options).toEqual({ childList: true, subtree: true })
+    expect(env.mos[0]!.disconnected).toBe(false)
+
+    // Slot appears -> body observer disconnects, non-subtree parent observer attaches
+    const sidebar = env.doc.createElement('div')
+    const slot = env.doc.createElement('div')
+    slot.setAttribute('data-slot', 'sidebar.workspaces')
+    sidebar.appendChild(slot); env.doc.body.appendChild(sidebar)
+    await act(async () => { env.mos[0]!.callback() })
+    expect(env.mos[0]!.disconnected).toBe(true)
+    expect(env.mos[1]!.target).toBe(sidebar)
+    expect(env.mos[1]!.options).toEqual({ childList: true })
+
+    // Offline GET failure -> transitions to offline and NEVER fires a wiping PUT
+    await act(async () => { await new Promise((r) => setTimeout(r, 10)) })
+    await act(async () => {
+      listSrc.set(makeList([makeSummary('r1', { displayTitle: 'One', updatedAt: 30 }), makeSummary('r2', { displayTitle: 'Two', updatedAt: 40 })]))
+      statusSrc.set(makeStatus({}))
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    const puts = fetchMock.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'PUT')
+    expect(puts).toHaveLength(0)
+
+    // Dismiss first done row -> focus moves to remaining row r1
+    const anchor = sidebar.querySelector('[data-dsh-taskbar-anchor]')!
+    const closeR2 = anchor.querySelector('button[data-taskbar-close][data-session-id="r2"]')!
+    expect(closeR2).not.toBeNull()
+    await clickNode(closeR2)
+    expect(env.doc.activeElement?.getAttribute('data-session-id')).toBe('r1')
+
+    // Detach anchor -> parent observer re-attaches new anchor cleanly
+    anchor.remove()
+    await act(async () => { env.mos[1]!.callback() })
+    expect(sidebar.querySelector('[data-dsh-taskbar-anchor]')).not.toBeNull()
+    expect(sidebar.querySelector('[data-dsh-taskbar-anchor]')).not.toBe(anchor)
+  })
+})
+
+describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
+  it('renders Markdown safely as React elements with zero XSS or dangerouslySetInnerHTML', () => {
+    const html = renderToStaticMarkup(
+      <MarkdownView text={'## Report\n- Safe [link](https://example.com) and [xss](javascript:alert(1))\n<script>alert(9)</script>\n```sh\necho 1\n```'} />,
+    )
+    expect(html).toContain('<h2')
+    expect(html).toContain('href="https://example.com/"')
+    expect(html).toContain('rel="noopener noreferrer"')
+    expect(html).not.toContain('javascript:')
+    expect(html).not.toContain('<script>')
+    expect(html).toContain('&lt;script&gt;alert(9)&lt;/script&gt;')
+    expect(html).toContain('<pre') 
+    expect(html).toContain('<code')
+  })
+
+  it('renders 5-state StatusBadge with pulse dot only on running', () => {
+    for (const st of STATUSES) {
+      const html = renderToStaticMarkup(<StatusBadge status={st} localeId="zh" />)
+      expect(html).toContain(`data-status="${st}"`) 
+      if (st === 'running') expect(html).toContain('dsh-taskm-pulse')
+      else expect(html).not.toContain('dsh-taskm-pulse')
+    }
+  })
+
+  it('handles dispatch, create+ESC focus restore, start, accept recommendation, acknowledge, and 409 TASK_RUNNING delete guard', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const initialTasks: TaskRecord[] = [
+      makeTask({
+        id: 't-run', title: 'Running Job', status: 'running', execSessionId: 'sess-exec-1',
+        projectSessionId: 'sess-proj-1', globalSessionId: 'sess-glob-1', source: 'webhook',
+        questions: [{ id: 'q1', text: 'Use strict mode?', recommendation: 'Yes, enable strict', at: 100 }],
+      }),
+      makeTask({
+        id: 't-done', title: 'Finished Job', status: 'done', acknowledged: false, needsReview: true,
+        report: { text: '## Done\nAll tests passed.', at: 200, evidence: ['tests/a.test.ts'] },
+      }),
+    ]
+    let currentTasks = [...initialTasks]
+    const contextInfo: ContextInfo = {
+      defaultDirectory: '/home/sx/projects/MyAI',
+      workspaces: [{ title: 'MyAI', path: '/home/sx/projects/MyAI' }],
+    }
+    const opened: string[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) {
+        const snap: StateSnapshot = { tasks: currentTasks, projects: [], console: { global: { sessionId: 'sess-glob-1', cwd: '/home/sx/projects/MyAI', preset: 'task-console-global', createdAt: 1, updatedAt: 1 }, projects: {} } }
+        return jsonResp(snap)
+      }
+      if (url.endsWith('/context')) return jsonResp(contextInfo)
+      if (url.endsWith('/dispatch')) return jsonResp({ managerSessionId: 'sess-glob-1', delivered: true })
+      if (url.endsWith('/tasks')) {
+        const created = makeTask({ id: 't-new', title: String(body.title || 'New'), content: String(body.content), project: String(body.project), directory: String(body.project), runMode: (body.runMode as 'cwd' | 'worktree') ?? 'cwd', needsReview: Boolean(body.needsReview), updatedAt: 9_999_999_999_999 })
+        currentTasks = [created, ...currentTasks]
+        return jsonResp(created, 201)
+      }
+      if (url.endsWith('/start')) {
+        const t = currentTasks.find((x) => x.id === body.taskId)!
+        const updated: TaskRecord = { ...t, status: 'running', execSessionId: 'sess-exec-new' }
+        currentTasks = currentTasks.map((x) => (x.id === updated.id ? updated : x))
+        return jsonResp({ task: updated, sessionId: 'sess-exec-new', delivered: true, reused: false })
+      }
+      if (url.endsWith('/answer')) {
+        const t = currentTasks.find((x) => x.id === body.taskId)!
+        const updated: TaskRecord = {
+          ...t, questions: t.questions.map((q) => (q.id === body.questionId ? { ...q, answer: { text: String(body.text), at: 300 } } : q)),
+        }
+        currentTasks = currentTasks.map((x) => (x.id === updated.id ? updated : x))
+        return jsonResp({ task: updated, delivered: 'live' })
+      }
+      if (url.endsWith('/status')) {
+        const t = currentTasks.find((x) => x.id === body.taskId)!
+        if (body.action === 'delete' && t.status === 'running') {
+          return jsonResp({ code: 'TASK_RUNNING', error: 'running task cannot be deleted' }, 409)
+        }
+        if (body.action === 'acknowledge') {
+          const updated: TaskRecord = { ...t, acknowledged: true }
+          currentTasks = currentTasks.map((x) => (x.id === updated.id ? updated : x))
+          return jsonResp({ ok: true, task: updated })
+        }
+        return jsonResp({ ok: true, task: t })
+      }
+      return jsonResp({}, 404)
+    })
+    ;(globalThis as Record<string, unknown>).fetch = fetchMock
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+
+    await act(async () => {
+      root.render(<TaskPanel localeId="zh" onOpenSession={(id) => opened.push(id)} />)
+    })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+    // Master-detail shell renders task list cards and unread green dot without sub-steps UI
+    expect(container.querySelector('[data-task-id="t-run"]')).not.toBeNull()
+    expect(container.querySelector('[data-task-id="t-done"] [data-unread-dot="true"]')).not.toBeNull()
+    expect(container.textContent).not.toContain('子步骤')
+    expect(container.querySelector('[data-task-source="webhook"]')).not.toBeNull()
+
+    // Clicking single-line dispatch input opens full multi-line DispatchModal, preserves draft on ESC, and dispatches with workspace
+    const dispatchInput = container.querySelector('input[data-dispatch-input]')!
+    await clickNode(dispatchInput)
+    const dispatchDialog = container.querySelector('[data-dispatch-dialog]')!
+    expect(dispatchDialog).not.toBeNull()
+    const modalTextarea = container.querySelector('textarea[data-dispatch-modal-textarea]')!
+    expect(modalTextarea.getAttribute('rows')).toBe('12')
+    expect(env.doc.activeElement).toBe(modalTextarea)
+    await changeNode(modalTextarea, '第一行需求\n第二行细节\n第三行验收')
+    await changeNode(container.querySelector('select[data-dispatch-modal-project]')!, '/proj/alpha')
+    // ESC closes modal while preserving draft & restoring focus to trigger input
+    await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
+    expect(container.querySelector('[data-dispatch-dialog]')).toBeNull()
+    expect(env.doc.activeElement).toBe(dispatchInput)
+    // Re-open keeps multi-line draft & workspace selection, then submit dispatches
+    await clickNode(dispatchInput)
+    expect((container.querySelector('textarea[data-dispatch-modal-textarea]') as unknown as { value: string }).value).toContain('第二行细节')
+    await submitForm(container.querySelector('form[data-dispatch-modal-form]')!)
+    expect(container.querySelector('[data-dispatch-dialog]')).toBeNull()
+    const dispatchCall = fetchMock.mock.calls.find((c) => c[0] === '/plugins/dsh-task-manager/dispatch')
+    expect(JSON.parse(String((dispatchCall![1] as RequestInit).body))).toEqual({
+      text: '第一行需求\n第二行细节\n第三行验收',
+      project: '/proj/alpha',
+    })
+    const openMgrBtn = container.querySelector('button[data-open-manager]')!
+    expect(openMgrBtn).not.toBeNull()
+    await clickNode(openMgrBtn)
+    expect(opened).toContain('sess-glob-1')
+
+    // Accept recommendation button on t-run sends POST /answer with recommendation text
+    const acceptBtn = container.querySelector('button[data-accept-recommendation="q1"]')!
+    expect(acceptBtn).not.toBeNull()
+    await clickNode(acceptBtn)
+    const answerCall = fetchMock.mock.calls.find((c) => c[0] === '/plugins/dsh-task-manager/answer')
+    expect(answerCall).toBeDefined()
+    expect(JSON.parse(String((answerCall![1] as RequestInit).body))).toEqual({ taskId: 't-run', questionId: 'q1', text: 'Yes, enable strict' })
+
+    // Delete on running task -> 409 TASK_RUNNING localized hint
+    const deleteBtn = container.querySelector('button[data-action="delete"]')!
+    await clickNode(deleteBtn)
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('正在执行中的任务不允许直接删除')
+
+    // Select t-done -> acknowledge clears unread dot
+    await clickNode(container.querySelector('button[data-task-id="t-done"]')!)
+    expect(container.textContent).toContain('tests/a.test.ts')
+    await clickNode(container.querySelector('button[data-action="acknowledge"]')!)
+    expect(container.querySelector('[data-task-id="t-done"] [data-unread-dot="true"]')).toBeNull()
+
+    // Open CreateTaskModal -> ESC closes modal & restores focus to trigger button
+    const newTaskBtn = container.querySelector('button[data-new-task-trigger]')!
+    await clickNode(newTaskBtn)
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull()
+    await act(async () => {
+      env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' })
+    })
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+    expect(env.doc.activeElement).toBe(newTaskBtn)
+
+    // Re-open CreateTaskModal, create task -> then start execution
+    await clickNode(newTaskBtn)
+    await changeNode(container.querySelector('textarea[data-create-content]')!, 'Implement cache')
+    await submitForm(container.querySelector('form[data-create-form]')!)
+    expect(container.querySelector('[data-task-id="t-new"]')).not.toBeNull()
+    await clickNode(container.querySelector('button[data-action="start"]')!)
+    expect(fetchMock.mock.calls.some((c) => c[0] === '/plugins/dsh-task-manager/start')).toBe(true)
+  })
+
+  it('supports inline question reply, status/project filters, retry/fail actions, and CreateTaskModal validation', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    let currentTasks: TaskRecord[] = [
+      makeTask({
+        id: 'tw', title: 'Wait Task', status: 'waiting', project: '/p/alpha', directory: '/p/alpha',
+        questions: [{ id: 'q-inline', text: 'Which branch?', at: 10 }],
+      }),
+      makeTask({ id: 'tf', title: 'Fail Task', status: 'failed', project: '/p/beta', directory: '/p/beta' }),
+    ]
+    const actions: string[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) return jsonResp({ tasks: currentTasks, projects: [], console: { projects: {} } })
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/alpha', workspaces: [] })
+      if (url.endsWith('/answer')) {
+        const t = currentTasks.find((x) => x.id === body.taskId)!
+        const updated: TaskRecord = { ...t, status: 'running', questions: t.questions.map((q) => ({ ...q, answer: { text: String(body.text), at: 20 } })) }
+        currentTasks = currentTasks.map((x) => (x.id === updated.id ? updated : x))
+        return jsonResp({ task: updated, delivered: 'live' })
+      }
+      if (url.endsWith('/status')) {
+        actions.push(String(body.action))
+        const t = currentTasks.find((x) => x.id === body.taskId)!
+        const updated: TaskRecord = { ...t, status: body.action === 'fail' ? 'failed' : 'running' }
+        currentTasks = currentTasks.map((x) => (x.id === updated.id ? updated : x))
+        return jsonResp({ ok: true, task: updated })
+      }
+      return jsonResp({}, 404)
+    })
+    ;(globalThis as Record<string, unknown>).fetch = fetchMock
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="en" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+    // Inline reply on q-inline
+    await changeNode(container.querySelector('input[data-reply-input="q-inline"]')!, 'main')
+    await clickNode(container.querySelector('button[data-reply-submit="q-inline"]')!)
+    expect(container.textContent).toContain('Answered: main')
+
+    // Mark failed -> calls POST /status fail
+    await clickNode(container.querySelector('button[data-action="fail"]')!)
+    expect(actions).toContain('fail')
+
+    // Filter to failed tab -> both tasks match, click Retry -> calls POST /status retry
+    const tabs = container.querySelectorAll('button[role="tab"]')
+    const failedTab = tabs.find((el) => el.textContent.includes('Failed'))!
+    await clickNode(failedTab)
+    await clickNode(container.querySelector('button[data-action="retry"]')!)
+    expect(actions).toContain('retry')
+
+    // CreateTaskModal empty content validation prevents POST /tasks
+    await clickNode(container.querySelector('button[data-new-task-trigger]')!)
+    await submitForm(container.querySelector('form[data-create-form]')!)
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Task content is required')
+  })
+
+  it('renders Project Graph circles, Goal & Acceptance modals, official Timeline progress chart, and Model Routing modal', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const graphActions: Array<Record<string, unknown>> = []
+    let savedRouting: unknown = null
+    const graphSnap: StateSnapshot = {
+      tasks: [
+        makeTask({
+          id: 't-done', title: '模板固化任务', status: 'done', goalId: 'g-tpl', batch: '第1批',
+          project: '/p/game', directory: '/p/game', execSessionId: 'exec-tpl', model: 'sensenova/deepseek-flash',
+          report: { text: '### 模板已就绪', at: 10 },
+        }),
+        makeTask({
+          id: 't-run', title: '首屏渲染任务', status: 'running', goalId: 'g-ui', batch: '第1批',
+          project: '/p/game', directory: '/p/game', execSessionId: 'exec-ui', model: 'nvidia-nim/moonshotai/kimi-k3.1-pro',
+        }),
+      ],
+      projects: [],
+      console: { projects: {} },
+      graphs: [{
+        project: '/p/game', updatedAt: 100,
+        goals: [
+          { id: 'g-tpl', title: '模板固化', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 },
+          { id: 'g-ui', title: '首屏渲染', batch: '第1批', dependsOn: ['g-tpl'], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
+        ],
+        gates: [
+          { id: 'gate-1', title: '第1批验收圈', goalIds: ['g-tpl', 'g-ui'], blocking: true, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
+        ],
+      }],
+      timeline: {
+        'exec-ui': { treeTitle: '首屏渲染', done: 2, total: 4, currentStep: '接入相机', currentStatus: 'active' },
+      },
+      routing: {
+        managerModel: 'sensenova/deepseek-flash',
+        aiAutoSelect: true,
+        escalationLadder: ['sensenova/deepseek-flash', 'nvidia-nim/moonshotai/kimi-k3.1-pro', 'agy-acp/gemini-3-pro'],
+      },
+      availableModels: [
+        { route: 'sensenova/deepseek-flash', provider: 'sensenova', model: 'deepseek-flash', name: 'DeepSeek Flash', providerName: 'SenseNova' },
+        { route: 'nvidia-nim/moonshotai/kimi-k3.1-pro', provider: 'nvidia-nim', model: 'moonshotai/kimi-k3.1-pro', name: 'Kimi K3.1 Pro', providerName: 'NVIDIA' },
+        { route: 'agy-acp/gemini-3-pro', provider: 'agy-acp', model: 'gemini-3-pro', name: 'Gemini 3 Pro', providerName: 'Antigravity' },
+      ],
+    }
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) return jsonResp(graphSnap)
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/game', workspaces: [{ title: 'game', path: '/p/game' }] })
+      if (url.endsWith('/graph/action')) { graphActions.push(body); return jsonResp({ ok: true }) }
+      if (url.endsWith('/routing')) { savedRouting = body; return jsonResp({ ok: true, routing: body }) }
+      return jsonResp({}, 404)
+    })
+    ;(globalThis as Record<string, unknown>).fetch = fetchMock
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+    // Switch to Project Graph view
+    await clickNode(container.querySelector('button[data-view-switch="graph"]')!)
+    expect(container.querySelector('[data-goal-circle="g-tpl"]')).not.toBeNull()
+    expect(container.querySelector('[data-gate-circle="gate-1"]')?.getAttribute('data-gate-ready')).toBe('1')
+    // Lower progress chart displays official Timeline step progress
+    expect(container.querySelector('[data-progress-chart]')?.textContent).toContain('2/4 · 接入相机')
+
+    // Click Goal circle -> opens Goal Tasks modal showing executing task
+    await clickNode(container.querySelector('[data-goal-circle="g-ui"]')!)
+    expect(container.querySelector('[data-goal-dialog="g-ui"]')?.textContent).toContain('首屏渲染任务')
+    await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
+    expect(container.querySelector('[data-goal-dialog="g-ui"]')).toBeNull()
+
+    // Click Acceptance circle -> opens Acceptance Gate modal, shows next escalated model on reject, and submits accept
+    await clickNode(container.querySelector('[data-gate-circle="gate-1"]')!)
+    expect(container.querySelector('[data-gate-dialog="gate-1"]')?.textContent).toContain('模板已就绪')
+    await clickNode(container.querySelector('button[data-gate-reject-toggle="g-tpl"]')!)
+    expect(container.querySelector('[data-gate-dialog="gate-1"]')?.textContent).toContain('nvidia-nim/moonshotai/kimi-k3.1-pro')
+    await clickNode(container.querySelector('button[data-gate-accept="g-tpl"]')!)
+    expect(graphActions).toContainEqual({ project: '/p/game', action: 'accept', gateId: 'gate-1', goalId: 'g-tpl' })
+    await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
+
+    // Open Model Routing modal -> save routing via PUT /routing
+    await clickNode(container.querySelector('button[data-routing-trigger]')!)
+    expect(container.querySelector('[data-routing-dialog]')).not.toBeNull()
+    await clickNode(container.querySelector('button[data-routing-recommend]')!)
+    await submitForm(container.querySelector('[data-routing-dialog] form')!)
+    expect(savedRouting).toMatchObject({
+      managerModel: 'sensenova/deepseek-flash',
+      aiAutoSelect: true,
+      escalationLadder: ['sensenova/deepseek-flash', 'nvidia-nim/moonshotai/kimi-k3.1-pro', 'agy-acp/gemini-3-pro'],
+    })
+  })
+
+  it('prevents stale in-flight polls from clobbering newer mutations', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const unack = makeTask({ id: 't-race', title: 'Race Card', status: 'done', acknowledged: false })
+    let pollCount = 0
+    let resolveSlowPoll!: (v: ReturnType<typeof jsonResp>) => void
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/state')) {
+        pollCount += 1
+        if (pollCount === 1) return jsonResp({ tasks: [unack], projects: [], console: { projects: {} } })
+        return await new Promise((resolve) => { resolveSlowPoll = resolve })
+      }
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p', workspaces: [] })
+      if (url.endsWith('/status')) return jsonResp({ ok: true, task: { ...unack, acknowledged: true } })
+      return jsonResp({}, 404)
+    })
+    ;(globalThis as Record<string, unknown>).fetch = fetchMock
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="en" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    expect(container.querySelector('[data-unread-dot="true"]')).not.toBeNull()
+
+    // Kick off a slow refresh poll, then mutate (acknowledge) while poll is in flight
+    await clickNode(container.querySelector('button[data-refresh-btn]')!)
+    await clickNode(container.querySelector('button[data-action="acknowledge"]')!)
+    expect(container.querySelector('[data-unread-dot="true"]')).toBeNull()
+
+    // Resolve the stale poll with unacknowledged data -> must NOT clobber acknowledged state
+    await act(async () => {
+      resolveSlowPoll(jsonResp({ tasks: [unack], projects: [], console: { projects: {} } }))
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(container.querySelector('[data-unread-dot="true"]')).toBeNull()
+  })
+
+  it('renders latest multi-round report prominently with collapsible previous reports', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const multi = makeTask({
+      id: 't-multi', status: 'done',
+      report: { text: 'Latest URL reply: https://console.volcengine.com', at: 1_700_000_090_000, status: 'reply' },
+      reports: [
+        { text: 'Initial inventory completed', at: 1_700_000_060_000, status: 'done' },
+        { text: 'Latest URL reply: https://console.volcengine.com', at: 1_700_000_090_000, status: 'reply' },
+      ],
+    })
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (url: string) => url.endsWith('/context') ? jsonResp({ defaultDirectory: '/home/sx/projects/MyAI', workspaces: [] }) : jsonResp({ tasks: [multi], projects: [], console: { projects: {} } }))
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="en" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    expect(container.querySelector('[data-report-tag]')?.textContent).toBe('Latest reply')
+    expect(container.querySelector('[data-report-section]')?.textContent).toContain('console.volcengine.com')
+    const history = container.querySelector('[data-report-history]')
+    expect(history).not.toBeNull()
+    expect(history?.textContent).toContain('Initial inventory completed')
+  })
+
+  it('counts and filters open-question done tasks under waiting tab and filters unacknowledged done tasks under awaitingAcceptance tab', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    let currentTasks: TaskRecord[] = [
+      makeTask({
+        id: 't-tts', title: '火山 TTS 实跑', status: 'done', acknowledged: false,
+        project: '/p/ss', directory: '/p/ss', updatedAt: 300,
+        questions: [
+          { id: 'q1', text: '选哪个渠道？', at: 1, answer: { text: '告诉我网站', at: 2 } },
+          { id: 'q2', text: '3.0 开通后贴 Key', blocking: false, at: 3 },
+        ],
+      }),
+      makeTask({
+        id: 't-war', title: '战争素材搜集', status: 'done', acknowledged: false,
+        project: '/p/ss', directory: '/p/ss', updatedAt: 200,
+      }),
+      makeTask({
+        id: 't-acked', title: '已验收基座任务', status: 'done', acknowledged: true,
+        project: '/p/ss', directory: '/p/ss', updatedAt: 100,
+      }),
+    ]
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) return jsonResp({ tasks: currentTasks, projects: [], console: { projects: {} } })
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/ss', workspaces: [] })
+      if (url.endsWith('/status') && body.action === 'acknowledge') {
+        currentTasks = currentTasks.map((t) => (t.id === body.taskId ? { ...t, acknowledged: true } : t))
+        return jsonResp({ ok: true, task: currentTasks.find((t) => t.id === body.taskId) })
+      }
+      return jsonResp({}, 404)
+    })
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+    const waitingTab = container.querySelector('button[data-filter-tab="waiting"]')!
+    const acceptTab = container.querySelector('button[data-filter-tab="awaitingAcceptance"]')!
+    const doneTab = container.querySelector('button[data-filter-tab="done"]')!
+    expect(waitingTab.textContent).toContain('等待回复')
+    expect(waitingTab.textContent).toContain('1')
+    expect(acceptTab.textContent).toContain('等待验收')
+    expect(acceptTab.textContent).toContain('2')
+    expect(doneTab.textContent).toContain('已完成')
+    expect(doneTab.textContent).toContain('3')
+
+    // Click 等待回复 -> only t-tts (done with 1 open question) matches
+    await clickNode(waitingTab)
+    expect(container.querySelectorAll('button[data-task-id]').map((el) => el.getAttribute('data-task-id'))).toEqual(['t-tts'])
+
+    // Click 等待验收 -> t-tts and t-war match; t-acked excluded
+    await clickNode(acceptTab)
+    expect(container.querySelectorAll('button[data-task-id]').map((el) => el.getAttribute('data-task-id'))).toEqual(['t-tts', 't-war'])
+    expect(container.querySelector('[data-task-id="t-war"] [data-awaiting-acceptance="true"]')?.textContent).toBe('等待验收')
+
+    // Acknowledge t-war -> 等待验收 drops to 1 and t-war leaves the awaitingAcceptance list
+    await clickNode(container.querySelector('button[data-task-id="t-war"]')!)
+    await clickNode(container.querySelector('button[data-action="acknowledge"]')!)
+    expect(acceptTab.textContent).toContain('1')
+    expect(doneTab.textContent).toContain('3')
+    expect(container.querySelectorAll('button[data-task-id]').map((el) => el.getAttribute('data-task-id'))).toEqual(['t-tts'])
+  })
+
+  it('opens dedicated Acceptance Panel inside 任务清单 for graph-ready gates, accepts/advances gates, and embeds gate actions in task detail', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const graphActions: Array<Record<string, unknown>> = []
+    const tasks: TaskRecord[] = [
+      makeTask({
+        id: 't-flow-1', title: '工程基座', status: 'done', acknowledged: true, goalId: 'g-flow',
+        project: '/p/ss', directory: '/p/ss', execSessionId: 'exec-flow-1', model: 'sensenova/deepseek-flash', updatedAt: 200,
+        report: { text: '### 工程基座已就绪', evidence: ['git push local OK'], at: 150 },
+      }),
+      makeTask({
+        id: 't-flow-2', title: '仓库收尾', status: 'done', acknowledged: true, goalId: 'g-flow',
+        project: '/p/ss', directory: '/p/ss', execSessionId: 'exec-flow-2', model: 'sensenova/deepseek-flash', updatedAt: 190,
+        report: { text: '### LFS 清单已补齐', at: 140 },
+      }),
+      makeTask({
+        id: 't-slice', title: '素材手接入', status: 'running', acknowledged: false, goalId: 'g-slice',
+        project: '/p/ss', directory: '/p/ss', updatedAt: 180,
+      }),
+    ]
+    let currentGraphs = [{
+      project: '/p/ss', updatedAt: 300,
+      goals: [
+        { id: 'g-flow', title: '流程与工程基座', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'g-slice', title: '首个可玩切片', batch: '第2批', dependsOn: ['g-flow'], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
+      ],
+      gates: [
+        { id: 'gate-base', title: '中途软验收：工程可在 UE6 打开', goalIds: ['g-flow'], blocking: false, decisions: {} as Record<string, { verdict: 'accepted' | 'rejected'; note?: string; at: number }>, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-final', title: '最终硬门控：双端跑通', goalIds: ['g-flow', 'g-slice'], blocking: true, decisions: {} as Record<string, { verdict: 'accepted' | 'rejected'; note?: string; at: number }>, order: 2, createdAt: 1, updatedAt: 1 },
+      ],
+    }]
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) {
+        return jsonResp({
+          tasks, projects: [], console: { projects: {} }, graphs: currentGraphs,
+          routing: { aiAutoSelect: true, escalationLadder: ['sensenova/deepseek-flash', 'nvidia-nim/moonshotai/kimi-k3.1-pro'] },
+        })
+      }
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/ss', workspaces: [] })
+      if (url.endsWith('/graph/action')) {
+        graphActions.push(body)
+        const gateId = String(body.gateId)
+        const goalId = body.goalId ? String(body.goalId) : 'g-flow'
+        currentGraphs = currentGraphs.map((gr) => ({
+          ...gr,
+          gates: gr.gates.map((gt) => gt.id === gateId ? {
+            ...gt,
+            decisions: {
+              ...gt.decisions,
+              [goalId]: { verdict: body.action === 'accept' ? 'accepted' as const : 'rejected' as const, ...(body.note ? { note: String(body.note) } : {}), at: 400 },
+            },
+          } : gt),
+        }))
+        return jsonResp({ ok: true, graph: currentGraphs[0] })
+      }
+      return jsonResp({}, 404)
+    })
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+    // 等待验收 tab reflects the 2 done tasks of g-flow even though acknowledged===true
+    const acceptTab = container.querySelector('button[data-filter-tab="awaitingAcceptance"]')!
+    expect(acceptTab.textContent).toContain('等待验收')
+    expect(acceptTab.textContent).toContain('2')
+    expect(container.querySelector('[data-task-id="t-flow-1"] [data-awaiting-acceptance="true"]')?.textContent).toBe('待验收门控 2')
+
+    // Click 等待验收 -> left pane shows 可验收门控 (2) + 待验收任务 (2), right pane auto-opens 验收面板 for gate-base
+    await clickNode(acceptTab)
+    expect(container.querySelector('[data-acceptance-gates-group]')?.textContent).toContain('可验收门控')
+    expect(container.querySelectorAll('button[data-acceptance-gate]').map((el) => el.getAttribute('data-acceptance-gate'))).toEqual(['gate-base', 'gate-final'])
+    expect(container.querySelector('[data-acceptance-panel="gate-base"]')).not.toBeNull()
+    expect(container.textContent).toContain('工程基座已就绪')
+    expect(container.textContent).toContain('git push local OK')
+    expect(container.textContent).toContain('LFS 清单已补齐')
+
+    // Click 验收通过 on g-flow inside gate-base -> POST /graph/action accept, advances panel to gate-final
+    await clickNode(container.querySelector('button[data-acceptance-accept-goal="g-flow"]')!)
+    expect(graphActions[0]).toEqual({ project: '/p/ss', action: 'accept', gateId: 'gate-base', goalId: 'g-flow' })
+    expect(container.querySelectorAll('button[data-acceptance-gate]').map((el) => el.getAttribute('data-acceptance-gate'))).toEqual(['gate-final'])
+    expect(container.querySelector('[data-acceptance-panel="gate-final"]')).not.toBeNull()
+
+    // Click task t-flow-1 -> Task Detail includes inline 门控验收 panel; reject gate-final with reason
+    await clickNode(container.querySelector('button[data-task-id="t-flow-1"]')!)
+    expect(container.querySelector('[data-task-acceptance-panel="true"]')).not.toBeNull()
+    expect(container.querySelector('[data-task-gate-row="gate-final"]')?.getAttribute('data-task-gate-state')).toBe('ready')
+    expect(container.querySelector('[data-task-gate-row="gate-base"]')?.getAttribute('data-task-gate-state')).toBe('accepted')
+    await clickNode(container.querySelector('button[data-task-gate-reject-toggle="gate-final"]')!)
+    await changeNode(container.querySelector('textarea[data-task-gate-reject-input="gate-final"]')!, '补齐 VR 双端录屏证据')
+    await clickNode(container.querySelector('button[data-task-gate-reject-submit="gate-final"]')!)
+    expect(graphActions[1]).toEqual({ project: '/p/ss', action: 'reject', gateId: 'gate-final', goalId: 'g-flow', note: '补齐 VR 双端录屏证据' })
+  })
+
+  it('surfaces 401 unauthorized cleanly without crashing', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async () => jsonResp({ error: 'unauthorized' }, 401))
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="en" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('401')
+  })
+})
+
+describe('Client plugin entry (src/client/index.tsx)', () => {
+  it('declares uiSession.sessionStatus in inject and mounts slots + gracefully skips sidebar when session services absent', () => {
+    expect(inject).toEqual(['slots', 'locale', 'sessions', 'uiSession', 'uiSession.sessionStatus', 'uiWorkspace'])
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const registered: Array<{ name: string; id?: string; key?: string; order?: number }> = []
+    const disposers: Array<() => void> = []
+    const minimalCtx: ClientContext = {
+      effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      locale: { register: () => () => {}, getLocale: () => ({ active: 'zh' }), subscribe: () => () => {} },
+      slots: {
+        inject(_name, reg) { const d = reg(); if (typeof d === 'function') disposers.push(d) },
+        register(opts) { registered.push(opts); return () => {} },
+      },
+    }
+    expect(() => apply(minimalCtx)).not.toThrow()
+    expect(registered).toContainEqual(expect.objectContaining({ name: 'sidebar.panellist', id: 'task-manager', order: 12 }))
+    expect(registered).toContainEqual(expect.objectContaining({ name: 'main', key: 'task-manager' }))
+    for (const d of disposers) d()
+  })
+
+  it('mounts SidebarBar and delegates clicks to uiWorkspace.openSession when full services are provided', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async () => jsonResp({ shown: [], unread: [] }))
+    const sidebar = env.doc.createElement('div')
+    const slot = env.doc.createElement('div')
+    slot.setAttribute('data-slot', 'sidebar.workspaces')
+    sidebar.appendChild(slot); env.doc.body.appendChild(sidebar)
+
+    const opened: string[] = []
+    const disposers: Array<() => void> = []
+    const fullCtx: ClientContext = {
+      effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      locale: { register: () => () => {}, getLocale: () => ({ active: 'zh' }), subscribe: () => () => {} },
+      slots: { inject(_n, reg) { const d = reg(); if (typeof d === 'function') disposers.push(d) }, register: () => () => {} },
+      sessions: { list: createSource(makeList([makeSummary('s-full', { displayTitle: 'Active', running: true })])) },
+      uiSession: { sessionStatus: createSource(makeStatus({ 's-full': { running: true } })) },
+      uiWorkspace: { openSession: (id) => opened.push(id) },
+    }
+    await act(async () => { apply(fullCtx) })
+    cleanups.push(() => { act(() => { for (const d of disposers) d() }) })
+    const btn = sidebar.querySelector('button[data-taskbar-row][data-session-id="s-full"]')!
+    expect(btn).not.toBeNull()
+    await clickNode(btn)
+    expect(opened).toEqual(['s-full'])
   })
 })

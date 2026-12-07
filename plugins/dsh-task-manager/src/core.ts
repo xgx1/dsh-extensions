@@ -1,28 +1,22 @@
 /**
- * dsh-task-manager — the stdio RPC client that fronts the Rust core.
+ * dsh-task-manager — stdio NDJSON RPC client and process-wide core lease.
  *
- * The whole task-manager brain lives in one long-lived child process
- * (`dsh-task-manager-core`), spoken to over newline-delimited JSON in BOTH
- * directions:
- *
+ * Speaks bidirectional newline-delimited JSON to one `dsh-task-manager-core` child:
  *   ts -> rust   {"type":"req","id":N,"method":...,"params":{...}}
  *   rust -> ts   {"type":"res","id":N,"result":...} | {...,"error":{code,message,status}}
- *   rust -> ts   {"type":"host_req","id":N,"method":...,"params":{...}}   (DSH callbacks)
+ *   rust -> ts   {"type":"host_req","id":N,"method":...,"params":{...}}
  *   ts -> rust   {"type":"host_res","id":N,"result":...} | error
- *
- * The child owns the SQLite store; it checkpoints the WAL on a clean EOF, so
- * closing stdin on dispose is the durable shutdown path.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
+import { delimiter, dirname, join } from 'node:path'
 import { createInterface, type Interface } from 'node:readline'
-import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** One inbound DSH callback the core is waiting on (already decoded). */
 export type HostRequestHandler = (method: string, params: unknown) => Promise<unknown>
 
-/** Failure raised by the core: carries the orchestrator error code and HTTP status. */
+/** Failure raised by the core: carries the error code and HTTP status. */
 export class CoreError extends Error {
   readonly code: string
   readonly status: number
@@ -34,30 +28,60 @@ export class CoreError extends Error {
   }
 }
 
-/**
- * The one method both a private client and the host's `taskManager` service
- * expose: a single request/response round trip to the core.
- */
+/** One request/response round trip to the core. */
 export interface CoreCaller {
-  call<T>(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<T>;
+  call<T>(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<T>
 }
 
-/** Package root (this file sits in src/ at build time and lib/ after bundling). */
+/** Fast local RPC timeout (ping, routes, specs, resume helpers). */
+export const FAST_CALL_TIMEOUT_MS = 5_000
+/** Long RPC timeout for calls that may invoke DSH host callbacks or git worktrees. */
+export const LONG_CALL_TIMEOUT_MS = 120_000
+
+const DEFAULT_STOP_TIMEOUT_MS = 2_000
+const SIGKILL_GRACE_MS = 500
+
+/** Choose default timeout by RPC class: 120s for http.handle/tool.call, 5s otherwise. */
+export function defaultTimeoutFor(method: string): number {
+  return method === 'http.handle' || method === 'tool.call' ? LONG_CALL_TIMEOUT_MS : FAST_CALL_TIMEOUT_MS
+}
+
 function packageRoot(): string {
   return dirname(dirname(fileURLToPath(import.meta.url)))
 }
 
+function isRegularFile(path: string): boolean {
+  try {
+    return existsSync(path) && statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
 /**
- * Locate the core binary: `DSH_TASK_MANAGER_CORE_BIN` wins, then the two cargo
- * profiles, then PATH.
+ * Locate the core binary: `DSH_TASK_MANAGER_CORE_BIN` wins, then
+ * `CARGO_TARGET_DIR/{release,debug}`, then local `rust/target/{release,debug}`, then `PATH`.
  */
-export function resolveCoreBin(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function resolveCoreBin(env: NodeJS.ProcessEnv = process.env, root: string = packageRoot()): string | undefined {
   const explicit = (env['DSH_TASK_MANAGER_CORE_BIN'] ?? '').trim()
   if (explicit !== '') return explicit
-  const root = packageRoot()
+  const binName = process.platform === 'win32' ? 'dsh-task-manager-core.exe' : 'dsh-task-manager-core'
+  const cargoTargetDir = (env['CARGO_TARGET_DIR'] ?? '').trim()
+  if (cargoTargetDir !== '') {
+    for (const profile of ['release', 'debug']) {
+      const candidate = join(cargoTargetDir, profile, binName)
+      if (isRegularFile(candidate)) return candidate
+    }
+  }
   for (const profile of ['release', 'debug']) {
-    const candidate = join(root, 'rust', 'target', profile, 'dsh-task-manager-core')
-    if (existsSync(candidate)) return candidate
+    const candidate = join(root, 'rust', 'target', profile, binName)
+    if (isRegularFile(candidate)) return candidate
+  }
+  for (const dir of (env['PATH'] ?? '').split(delimiter)) {
+    const trimmed = dir.trim()
+    if (trimmed === '') continue
+    const candidate = join(trimmed, binName)
+    if (isRegularFile(candidate)) return candidate
   }
   return undefined
 }
@@ -68,16 +92,20 @@ interface Pending {
   timer: NodeJS.Timeout
 }
 
-const DEFAULT_CALL_TIMEOUT_MS = 180_000
+export interface CoreClientOptions {
+  bin?: string
+  stateDir?: string
+  stopTimeoutMs?: number
+}
 
 /**
- * One request/response session with the Rust core, hosting its DSH callbacks.
- * A crashed or exited child fails every pending call and every later one until
- * `dispose()`; the owner decides whether that is fatal for its own surface.
+ * Multiplexed stdio NDJSON client with automatic restart on crash, single stdin
+ * error listener per child, and EOF -> SIGTERM -> SIGKILL graceful teardown.
  */
-export class CoreClient {
+export class CoreClient implements CoreCaller {
   private readonly bin: string | undefined
   private readonly stateDir: string | undefined
+  private readonly stopTimeoutMs: number
   private child: ChildProcessWithoutNullStreams | undefined
   private lines: Interface | undefined
   private hostHandler: HostRequestHandler | undefined
@@ -85,10 +113,17 @@ export class CoreClient {
   private readonly pending = new Map<number, Pending>()
   private dead: Error | undefined
   private disposed = false
+  private disposing: Promise<void> | undefined
 
-  constructor(options: { bin?: string; stateDir?: string } = {}) {
-    this.bin = options.bin ?? resolveCoreBin()
+  constructor(options: CoreClientOptions = {}) {
+    if (options.bin === undefined) {
+      this.bin = resolveCoreBin()
+    } else {
+      const trimmed = options.bin.trim()
+      this.bin = trimmed === '' ? undefined : trimmed
+    }
     this.stateDir = options.stateDir
+    this.stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS
   }
 
   /** Register (or clear) the DSH callback surface. */
@@ -98,153 +133,210 @@ export class CoreClient {
 
   /** Whether a live child is currently serving. */
   get alive(): boolean {
-    return this.child !== undefined && this.dead === undefined && !this.disposed;
+    return this.child !== undefined && this.dead === undefined && !this.disposed
   }
 
-  /** Start the child if it is not running; throws when the binary is missing. */
+  /** Start (or respawn) the child; throws if disposed or binary is missing. */
   start(): void {
     if (this.disposed) throw new CoreError('CORE_DISPOSED', 'the task-manager core has been disposed', 500)
     if (this.child !== undefined && this.dead === undefined) return
     if (this.bin === undefined) {
       throw new CoreError(
         'CORE_MISSING',
-        'the dsh-task-manager Rust core is not built: run `cargo build --release` in the plugin rust/ directory or set DSH_TASK_MANAGER_CORE_BIN',
+        'the dsh-task-manager Rust core is not built: run `cargo build --release --manifest-path rust/Cargo.toml` or set DSH_TASK_MANAGER_CORE_BIN',
         500,
       )
     }
-    this.dead = undefined;
-    this.lines?.close();
-    this.lines = undefined;
+    this.dead = undefined
+    this.lines?.close()
+    this.lines = undefined
     const env: NodeJS.ProcessEnv = { ...process.env }
     if (this.stateDir !== undefined) env['DSH_TASK_MANAGER_STATE_DIR'] = this.stateDir
     const child = spawn(this.bin, [], { stdio: ['pipe', 'pipe', 'pipe'], env })
-    this.child = child;
-    child.on('error', (error) => {
-      if (this.child !== child) return;
-      this.fail(new CoreError('CORE_SPAWN_FAILED', `task-manager core failed to start: ${String(error)}`, 500));
-    });
-    child.on('exit', (code, signal) => {
-      if (this.child !== child) return;
-      this.fail(new CoreError('CORE_EXITED', `task-manager core exited (code ${String(code)}, signal ${String(signal)})`, 500));
-    });
-    child.stdin.on('error', (error) => {
-      if (this.child !== child) return;
-      this.fail(new CoreError('CORE_STDIN_ERROR', `task-manager core stdin error: ${String(error)}`, 500));
-    });
+    this.child = child
+
+    child.once('error', (error) => {
+      this.fail(child, new CoreError('CORE_SPAWN_FAILED', `task-manager core failed to start: ${String(error)}`, 500), false)
+    })
+    child.once('exit', (code, signal) => {
+      this.fail(child, new CoreError('CORE_EXITED', `task-manager core exited (code ${String(code)}, signal ${String(signal)})`, 500), false)
+    })
+    // Single stdin error listener per child prevents listener accumulation across requests.
+    child.stdin.once('error', (error) => {
+      this.fail(child, new CoreError('CORE_STDIN_ERROR', `task-manager core stdin error: ${String(error)}`, 500), true)
+    })
     child.stderr.on('data', (chunk: Buffer | string) => {
       const text = String(chunk).trimEnd()
       if (text !== '') process.stderr.write(`[task-manager-core] ${text}\n`)
-    });
+    })
+
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
     this.lines = lines
     lines.on('line', (line) => {
-      if (this.child !== child) return;
-      this.onLine(line);
-    });
+      if (this.child !== child) return
+      this.onLine(line)
+    })
     lines.on('close', () => {
-      if (this.child !== child) return;
-      this.fail(new CoreError('CORE_EOF', 'task-manager core closed its stdout', 500));
-    });
+      this.fail(child, new CoreError('CORE_EOF', 'task-manager core closed its stdout', 500), false)
+    })
   }
 
   /** Round-trip one request; `params` must be lossless JSON. */
-  async call<T = unknown>(method: string, params: unknown, timeoutMs = DEFAULT_CALL_TIMEOUT_MS): Promise<T> {
-    this.start();
+  async call<T = unknown>(method: string, params: unknown, timeoutMs = defaultTimeoutFor(method)): Promise<T> {
+    this.start()
     const child = this.child
-    if (child === undefined || this.dead !== undefined) throw this.dead ?? new CoreError('CORE_UNAVAILABLE', 'task-manager core is unavailable', 500);
+    if (child === undefined || this.dead !== undefined) {
+      throw this.dead ?? new CoreError('CORE_UNAVAILABLE', 'task-manager core is unavailable', 500)
+    }
     const id = this.nextId++
     const line = `${JSON.stringify({ type: 'req', id, method, params: params ?? {} })}\n`
     const promise = new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new CoreError('CORE_TIMEOUT', `task-manager core did not answer ${method} within ${timeoutMs} ms`, 504));
+        this.pending.delete(id)
+        reject(new CoreError('CORE_TIMEOUT', `task-manager core did not answer ${method} within ${timeoutMs} ms`, 504))
       }, timeoutMs)
-      timer.unref?.();
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
-    });
-    child.stdin.write(line);
-    return await promise;
+      timer.unref?.()
+      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer })
+    })
+    try {
+      child.stdin.write(line)
+    } catch (error) {
+      const err = new CoreError('CORE_STDIN_ERROR', `task-manager core stdin write failed: ${String(error)}`, 500)
+      this.fail(child, err, true)
+    }
+    return await promise
   }
 
-  /** Close the child cleanly (EOF → the core checkpoints the WAL and exits). */
+  /** Close the child cleanly: stdin EOF -> SIGTERM -> SIGKILL. Idempotent; blocks respawn. */
   async dispose(): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
-    const child = this.child;
-    this.child = undefined;
-    this.lines?.close();
-    this.lines = undefined;
-    this.fail(new CoreError('CORE_DISPOSED', 'the task-manager core was disposed', 500));
-    if (child === undefined) return;
-    // A child that already died (spawn failure, crash) needs no graceful wait.
+    this.disposing ??= this.shutdown()
+    await this.disposing
+  }
+
+  private async shutdown(): Promise<void> {
+    this.disposed = true
+    const child = this.child
+    this.child = undefined
+    this.lines?.close()
+    this.lines = undefined
+    this.rejectPending(new CoreError('CORE_DISPOSED', 'the task-manager core was disposed', 500))
+    if (child === undefined) return
     if (child.exitCode !== null || child.signalCode !== null) {
-      child.stdin.destroy();
-      return;
+      child.stdin.destroy()
+      return
     }
     await new Promise<void>((resolve) => {
-      const done = setTimeout(() => {
-        child.kill('SIGKILL');
-        resolve();
-      }, 3_000);
-      done.unref?.();
-      child.once('exit', () => {
-        clearTimeout(done);
-        resolve();
-      });
-      child.once('error', () => {
-        clearTimeout(done);
-        resolve();
-      });
-      child.stdin.end();
-    });
+      let settled = false
+      let killTimer: NodeJS.Timeout | undefined
+      let finalTimer: NodeJS.Timeout | undefined
+
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(termTimer)
+        if (killTimer !== undefined) clearTimeout(killTimer)
+        if (finalTimer !== undefined) clearTimeout(finalTimer)
+        child.off('exit', finish)
+        child.off('error', finish)
+        resolve()
+      }
+
+      child.once('exit', finish)
+      child.once('error', finish)
+
+      const termTimer = setTimeout(() => {
+        try { child.kill('SIGTERM') } catch {}
+        killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL') } catch {}
+          finalTimer = setTimeout(finish, 200)
+          finalTimer.unref?.()
+        }, Math.min(SIGKILL_GRACE_MS, Math.max(50, this.stopTimeoutMs)))
+        killTimer.unref?.()
+      }, this.stopTimeoutMs)
+      termTimer.unref?.()
+
+      if (child.exitCode !== null || child.signalCode !== null) {
+        finish()
+        return
+      }
+      try {
+        if (!child.stdin.destroyed && child.stdin.writable) {
+          child.stdin.end()
+        } else {
+          try { child.kill('SIGTERM') } catch {}
+        }
+      } catch {
+        try { child.kill('SIGTERM') } catch {}
+      }
+    })
   }
 
-  private fail(error: Error): void {
-    if (this.dead === undefined) this.dead = error;
+  private rejectPending(error: Error): void {
+    if (this.dead === undefined) this.dead = error
     for (const [id, pending] of this.pending) {
-      clearTimeout(pending.timer);
-      pending.reject(error);
-      this.pending.delete(id);
+      clearTimeout(pending.timer)
+      pending.reject(error)
+      this.pending.delete(id)
+    }
+  }
+
+  private fail(child: ChildProcessWithoutNullStreams, error: Error, kill: boolean): void {
+    if (this.child !== child) return
+    this.child = undefined
+    this.lines?.close()
+    this.lines = undefined
+    this.rejectPending(error)
+    if (kill && child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGKILL') } catch {}
     }
   }
 
   private onLine(line: string): void {
     const text = line.trim()
-    if (text === '') return;
-    let frame: { type?: string; id?: number; result?: unknown; error?: { code?: string; message?: string; status?: number }; method?: string; params?: unknown }
+    if (text === '') return
+    let frame: {
+      type?: string
+      id?: number
+      result?: unknown
+      error?: { code?: string; message?: string; status?: number }
+      method?: string
+      params?: unknown
+    }
     try {
       frame = JSON.parse(text) as typeof frame
     } catch {
-      process.stderr.write(`[task-manager-core] ignoring malformed line: ${text.slice(0, 200)}\n`);
-      return;
+      process.stderr.write(`[task-manager-core] ignoring malformed line: ${text.slice(0, 200)}\n`)
+      return
     }
     if (frame.type === 'res' && typeof frame.id === 'number') {
-      const pending = this.pending.get(frame.id);
-      if (pending === undefined) return;
-      this.pending.delete(frame.id);
-      clearTimeout(pending.timer);
+      const pending = this.pending.get(frame.id)
+      if (pending === undefined) return
+      this.pending.delete(frame.id)
+      clearTimeout(pending.timer)
       if (frame.error !== undefined) {
-        pending.reject(new CoreError(frame.error.code ?? 'CORE_ERROR', frame.error.message ?? 'task-manager core call failed', frame.error.status ?? 500));
+        pending.reject(
+          new CoreError(frame.error.code ?? 'CORE_ERROR', frame.error.message ?? 'task-manager core call failed', frame.error.status ?? 500),
+        )
       } else {
-        pending.resolve(frame.result);
+        pending.resolve(frame.result)
       }
-      return;
+      return
     }
     if (frame.type === 'host_req' && typeof frame.id === 'number') {
-      void this.answerHost(frame.id, frame.method ?? '', frame.params);
+      void this.answerHost(frame.id, frame.method ?? '', frame.params)
     }
   }
 
   private async answerHost(id: number, method: string, params: unknown): Promise<void> {
-    const child = this.child;
-    if (child === undefined) return;
+    const child = this.child
+    if (child === undefined) return
     let reply: Record<string, unknown>
-    const handler = this.hostHandler;
+    const handler = this.hostHandler
     if (handler === undefined) {
-      reply = { type: 'host_res', id, error: { code: 'DELIVERY_UNAVAILABLE', message: 'no DSH host bridge is wired into this core client' } };
+      reply = { type: 'host_res', id, error: { code: 'DELIVERY_UNAVAILABLE', message: 'no DSH host bridge is wired into this core client' } }
     } else {
       try {
-        reply = { type: 'host_res', id, result: await handler(method, params) };
+        reply = { type: 'host_res', id, result: await handler(method, params) }
       } catch (error) {
         const shaped = error as { code?: unknown; message?: unknown }
         reply = {
@@ -254,104 +346,92 @@ export class CoreClient {
             code: typeof shaped.code === 'string' ? shaped.code : 'DELIVERY_UNAVAILABLE',
             message: error instanceof Error ? error.message : String(error),
           },
-        };
+        }
       }
     }
-    if (this.child !== child || child.stdin.destroyed || !child.stdin.writable) return;
-    child.stdin.write(`${JSON.stringify(reply)}\n`);
+    if (this.child !== child || child.stdin.destroyed || !child.stdin.writable) return
+    try {
+      child.stdin.write(`${JSON.stringify(reply)}\n`)
+    } catch {
+      // Child exited mid-reply; exit/error handlers already cleaned up.
+    }
   }
 }
-/**
- * One process-wide core per (binary, state dir).
- *
- * Every cordis scope that wants the core (the host bundle, each preset row's
- * tools entry) used to spawn its OWN child, so a web profile with three
- * task-console presets ran four `dsh-task-manager-core` processes against one
- * database. Leasing shares a single child and refcounts the owners: the child
- * exits only when the last lease is released.
- */
+
+/** Process-wide refcounted core lease shared across host bundle and tool scopes. */
 export interface CoreLease {
-  /** The shared client (one round trip per call). */
-  client: CoreClient;
-  /**
-   * Attach the DSH callback surface. A `tools` owner never displaces the host
-   * bundle's handler; a `host` owner always takes it (it outlives session scopes).
-   */
-  hostRequest(handler: HostRequestHandler, owner?: 'host' | 'tools'): boolean;
-  /** Drop this owner's reference; the last release shuts the child down. */
-  release(): void;
+  client: CoreClient
+  hostRequest(handler: HostRequestHandler, owner?: 'host' | 'tools'): boolean
+  release(): Promise<void>
 }
 
 interface LeaseRecord {
-  handler: HostRequestHandler | undefined;
-  owner: 'host' | 'tools' | undefined;
+  handler: HostRequestHandler | undefined
+  owner: 'host' | 'tools' | undefined
 }
 
 interface SharedCore {
-  client: CoreClient;
-  leases: Set<LeaseRecord>;
-  active: LeaseRecord | undefined;
+  client: CoreClient
+  leases: Set<LeaseRecord>
+  active: LeaseRecord | undefined
 }
 
-const SHARED_CORES = new Map<string, SharedCore>();
+const SHARED_CORES = new Map<string, SharedCore>()
 
-/** Pick the highest-priority remaining live lease with a callback handler (`host` > `tools`). */
 function pickLiveHandler(leases: Set<LeaseRecord>): LeaseRecord | undefined {
-  let fallback: LeaseRecord | undefined;
+  let fallback: LeaseRecord | undefined
   for (const candidate of leases) {
-    if (candidate.handler === undefined) continue;
-    if (candidate.owner === 'host') return candidate;
-    if (fallback === undefined) fallback = candidate;
+    if (candidate.handler === undefined) continue
+    if (candidate.owner === 'host') return candidate
+    if (fallback === undefined) fallback = candidate
   }
-  return fallback;
+  return fallback
 }
 
 /** Lease the process-wide core for this binary + state dir (starting it lazily). */
-export function leaseCore(options: { bin?: string; stateDir?: string } = {}): CoreLease {
-  const bin = options.bin ?? resolveCoreBin() ?? '';
-  const key = `${bin}|${options.stateDir ?? ''}`;
-  let entry = SHARED_CORES.get(key);
+export function leaseCore(options: CoreClientOptions = {}): CoreLease {
+  const bin = options.bin ?? resolveCoreBin() ?? ''
+  const key = `${bin}|${options.stateDir ?? ''}`
+  let entry = SHARED_CORES.get(key)
   if (entry === undefined) {
     entry = {
-      client: new CoreClient({ bin: options.bin, stateDir: options.stateDir }),
+      client: new CoreClient(options),
       leases: new Set(),
       active: undefined,
-    };
-    SHARED_CORES.set(key, entry);
+    }
+    SHARED_CORES.set(key, entry)
   }
-  const shared = entry;
-  const record: LeaseRecord = { handler: undefined, owner: undefined };
-  shared.leases.add(record);
-  let released = false;
+  const shared = entry
+  const record: LeaseRecord = { handler: undefined, owner: undefined }
+  shared.leases.add(record)
+  let released = false
   return {
     client: shared.client,
     hostRequest(handler, owner = 'tools') {
-      if (released) return false;
-      record.handler = handler;
-      record.owner = owner;
-      // First tools row wins (its bridge sees that session's services); the host
-      // bundle may always take over, since it outlives every session scope.
-      if (shared.active !== undefined && shared.active !== record && owner !== 'host') return false;
-      shared.active = record;
-      shared.client.onHostRequest(handler);
-      return true;
+      if (released) return false
+      record.handler = handler
+      record.owner = owner
+      if (shared.active !== undefined && shared.active !== record && owner !== 'host') return false
+      shared.active = record
+      shared.client.onHostRequest(handler)
+      return true
     },
     release() {
-      if (released) return;
-      released = true;
-      shared.leases.delete(record);
+      if (released) return Promise.resolve()
+      released = true
+      shared.leases.delete(record)
       if (shared.leases.size === 0) {
-        SHARED_CORES.delete(key);
-        shared.active = undefined;
-        shared.client.onHostRequest(undefined);
-        void shared.client.dispose();
-        return;
+        SHARED_CORES.delete(key)
+        shared.active = undefined
+        shared.client.onHostRequest(undefined)
+        return shared.client.dispose()
       }
       if (shared.active === record) {
-        const promoted = pickLiveHandler(shared.leases);
-        shared.active = promoted;
-        shared.client.onHostRequest(promoted?.handler);
+        const promoted = pickLiveHandler(shared.leases)
+        shared.active = promoted
+        shared.client.onHostRequest(promoted?.handler)
       }
+      return Promise.resolve()
     },
-  };
+  }
 }

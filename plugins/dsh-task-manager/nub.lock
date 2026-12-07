@@ -11,9 +11,33 @@ importers:
       '@deepseek-ai/cordis':
         specifier: link:../../../deepseek-harness-dev/vendor/cordis
         version: link:../../../deepseek-harness-dev/vendor/cordis
+      '@deepseek-ai/dsh-api-session-controller':
+        specifier: link:../../../deepseek-harness-dev/packages/api/session-controller
+        version: link:../../../deepseek-harness-dev/packages/api/session-controller
+      '@deepseek-ai/dsh-client-locale':
+        specifier: link:../../../deepseek-harness-dev/packages/client/locale
+        version: link:../../../deepseek-harness-dev/packages/client/locale
+      '@deepseek-ai/dsh-client-ui-conversation':
+        specifier: link:../../../deepseek-harness-dev/packages/client/ui-conversation
+        version: link:../../../deepseek-harness-dev/packages/client/ui-conversation
+      '@deepseek-ai/dsh-client-ui-session':
+        specifier: link:../../../deepseek-harness-dev/packages/client/ui-session
+        version: link:../../../deepseek-harness-dev/packages/client/ui-session
+      '@deepseek-ai/dsh-client-ui-session-status':
+        specifier: link:../../../deepseek-harness-dev/packages/client/ui-session-status
+        version: link:../../../deepseek-harness-dev/packages/client/ui-session-status
+      '@deepseek-ai/dsh-client-ui-sidebar':
+        specifier: link:../../../deepseek-harness-dev/packages/client/ui-sidebar
+        version: link:../../../deepseek-harness-dev/packages/client/ui-sidebar
+      '@deepseek-ai/dsh-client-ui-workspace':
+        specifier: link:../../../deepseek-harness-dev/packages/client/ui-workspace
+        version: link:../../../deepseek-harness-dev/packages/client/ui-workspace
       '@deepseek-ai/dsh-llm':
         specifier: link:../../../deepseek-harness-dev/packages/llm/llm
         version: link:../../../deepseek-harness-dev/packages/llm/llm
+      '@deepseek-ai/dsh-session':
+        specifier: link:../../../deepseek-harness-dev/packages/core/session
+        version: link:../../../deepseek-harness-dev/packages/core/session
       '@deepseek-ai/dsh-tools':
         specifier: link:../../../deepseek-harness-dev/packages/core/tools
         version: link:../../../deepseek-harness-dev/packages/core/tools

@@ -1,101 +1,51 @@
-# dsh-task-manager
+# dsh-task-manager (v0.9.0)
 
-DSH Web GUI 任务管理器。**业务逻辑全在 Rust**（一个常驻子进程），TypeScript 只剩 DSH 边界（会话、智能体、工作区、路由、工具注册）。
+DSH Web GUI 统一任务台：**薄 TypeScript 边界负责 DSH Cordis 交互与界面渲染，全部业务逻辑运行在常驻 Rust 核心（`dsh-task-manager-core`，双向 NDJSON over stdio）**。
 
-点击侧边栏图标行里的 **任务管理 / Task Commander** 入口（与「插件」「自动化任务」同一层级），主区域打开面板：新建任务对话框 → 任务列表 → 任务详情。
+单插件统一替代：`dsh-sidebar-taskbar`（侧边栏实时状态栏）、`dsh-resume-sessions`（重启中断续跑）与 `dsh-super-agent`（外部触发与安全 worktree 隔离）。任务台维护**任务清单、项目编排图（功能目标圈 + 多验收圈）与模型路由/返工自动升级**；会话内步骤拆解与进度仍由官方 `@deepseek-ai/dsh-timeline` 独占管理，并只读同步进下方进度图表。
 
-## 架构：Rust 核心 + 薄 TS 边界
-
-```
-DSH 进程 (Node)                          dsh-task-manager-core (Rust)
-  src/index.ts        ── req/res ──►      main.rs        路由 http.handle
-  src/tools.ts        ── tool.call ─►     tools_api.rs   14 个任务工具
-  src/tools-entry.ts                       http_router.rs 18 条 /plugins/... 路由
-  src/core.ts         ◄─ host_req ──      orchestrator.rs 编排状态机 + 终审钳制
-  src/host-bridge.ts  ── host_res ─►      orch_exec.rs    worktree 分配 / reconcile
-                                          store.rs        SQLite (WAL, STRICT)
-```
-
-协议是**双向 NDJSON over stdio**，一个 JSON 对象一行：
+## 架构分层
 
 ```
-node -> rust   {"type":"req","id":N,"method":"...","params":{...}}
-rust -> node   {"type":"res","id":N,"result":{...}}        // 或 error:{code,message,status}
-rust -> node   {"type":"host_req","id":N,"method":"...","params":{...}}   // DSH 回调
-node -> rust   {"type":"host_res","id":N,"result":{...}}   // 或 error
+DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
+  src/index.ts        -- RPC req/res ->  main.rs / rpc.rs   11 条 RPC 方法
+  src/tools-entry.ts  -- tool.call   ->  tools.rs           7 个角色鉴权工具
+  src/host-bridge.ts  <- host_req    --  orchestrator.rs    两层路由/重构/自动链式调度/模型升级/续跑
+                                         graph.rs           纯 DAG 校验/级联暂停/软硬验收门禁
+  src/client/         -- 12 HTTP API ->  http.rs            12 条 /plugins/... 路由
+                                         store.rs           SQLite WAL STRICT (v2 + project_graphs)
 ```
 
-Rust 核心暴露的 RPC 方法共五个：`engine.ping`、`tool.specs`、`tool.call`、`http.handle`、`http.routes`。
+## 6 个任务状态
 
-### 为什么不用 napi-rs
+`queued`（已派发）→ `running`（执行中）→ `waiting`（待回复）→ `paused`（已暂停，含级联阻塞下游）→ `done`（已完成，带未读绿点直至确认）｜ `failed`（失败，支持一键重试或打回升级返工）。
 
-零 Node 原生 ABI 耦合：换 Node 大版本、DSH 热重载、进程被杀，都不需要重编译原生模块；核心进程在 stdin EOF 时 `wal_checkpoint(TRUNCATE)` 再退出，WAL 不会留下需要人工修复的半截日志。
+## 7 个 LLM 工具（Rust 角色过滤 + 硬鉴权）
 
-进程按**租约**共享（`leaseCore`）：宿主 bundle 与每个预设行的 `task-manager/tools` 行共用同一个子进程，最后一个租约释放才关停。回调面先到先得，宿主 bundle 随时可接管（它活得比任何会话作用域久）。实测一个 web profile 的全部会话只跑一个核心进程；多个 DSH home 指向同一状态目录时，SQLite 的 WAL + `BEGIN IMMEDIATE` 仍然保证写入串行。
+| 工具 | 允许角色 | 说明 |
+|---|---|---|
+| `task_dispatch` | `global`, `general` | 路由给项目管理器并创建/复用卡片 |
+| `task_create` | `project`, `general` | 在指定项目创建卡片（支持 `goalId`/`batch`/`dependsOn`/`model`） |
+| `task_refactor` | `project`, `general` | 跨批次原子重构项目目标圈、验收圈、任务去重合并与插队重排 |
+| `task_start` | `project`, `general` | 启动或唤醒全功能执行会话（`cwd` / 并发自动 `worktree`，零自动 merge） |
+| `task_question` | `global`, `project`, `exec`, `general` | 向卡片挂问题与推荐答案（支持 `blocking: true` 级联暂停下游） |
+| `task_report` | `exec`, `project`, `general` | 提交/追加多轮 Markdown 执行汇报（保留历史 `reports`；若会话直接答复未调本工具，正常 `turn/end` 也会兜底同步最新答复到面板） |
+| `task_list` | 全部角色 | 查询任务清单、项目编排图、模型路由配置与管理器注册表 |
 
-## 二进制与状态目录
+## 12 条 HTTP 路由（`/plugins/dsh-task-manager`）
 
-| 项 | 解析顺序 |
-|---|---|
-| 核心二进制 | `DSH_TASK_MANAGER_CORE_BIN` → `<plugin>/rust/target/release/dsh-task-manager-core` → `.../target/debug/...` → `PATH` |
-| 状态目录 | `DSH_TASK_MANAGER_STATE_DIR` → `$DSH_HOME/task-manager` → `$HOME/.dsh/task-manager` |
+- `GET /state`、`GET /context`
+- `POST /dispatch`、`POST /tasks`、`POST /start`、`POST /answer`、`POST /status`
+- `POST /graph/action`（定稿/取消定稿、暂停/恢复、启动目标、验收/打回升级返工、请求重构）
+- `GET|PUT /routing`（管理器推荐模型、AI 自动选模开关、返工升级阶梯与实时模型目录）
+- `GET|PUT /sidebar-done`、`POST /trigger`、`POST /reconcile`
 
-构建：`cd rust && cargo build --release`（静态链接 SQLite）。
+## 构建与测试
 
-## 能力面（都在 Rust 里）
-
-| 模块 | 负责 |
-|---|---|
-| `orchestrator.rs` | 建卡/删卡/改状态、回复、nudge、队长派发、两层管理器（大管理器 + 项目管理器）、托管视图、终审钳制、`MARK` 身份校验 |
-| `orch_exec.rs` | 执行会话开工（worktree 分配与复用、预设回落、情形→模型覆盖、先投递后落盘）、`reconcile` 单飞对账 |
-| `git.rs` | `worktree list/add`、分支名校验（`git check-ref-format`）、合并与冲突回滚、脏树/领先提交探测、防御性 `git init` |
-| `workspaces.rs` | `/context` 的 cwd/仓库/worktree 解析、工作区清单（含 `.dsh/skills` 关键词，读前 2 KB 严格解析 frontmatter） |
-| `render.rs` | 全部简报/答复/报告文本 + **消毒 HTML** 渲染（白名单标签、纯转义、外链 `rel=noopener`、图片降级为 `[alt]`） |
-| `managed.rs` | `session_manager` 快照 → 卡片视图（问题取最近一条、状态叠加后重排） |
-| `store.rs` | SQLite 文档存储（`docs(kind, body)` + `meta`）、旧 JSON 幂等导入、WAL checkpoint |
-| `rpc.rs` | 双向 NDJSON-RPC 复用器（16 MiB 行长上限、120 s 回调超时、并发交错不串包、畸形行不崩） |
-| `tools_api.rs` | 14 个 `task_*` 工具的 schema/校验/执行/文案 |
-| `http_router.rs` | 18 条 `/plugins/dsh-task-manager/*` 路由，状态码与响应体在 Rust 定型 |
-
-## 工具（14 个，角色由 Rust 核心 `MANAGEMENT_TOOL_NAMES` / `tool.specs` 单一定义）
-
-管理面（11，队长的 per-child `toolFilter` 按名 deny）：`task_console_state`、`task_dispatch_project`、`task_project_sources`、`task_question`、`task_next_step`、`task_start_execution`、`task_assign`、`task_create`、`task_set_status`、`task_list`、`task_nudge`。
-
-执行面（3）：`task_claim`（领自己的派发队列）、`task_report`（身份校验的回报）、`task_test_doc`（交回测试文档）。
-
-注册点**只有**预设行 `dsh-task-manager/tools`；host bundle 主入口不得注册这些名字（会落进全局层，任何预设的会话都继承——ADR-0004 禁止的双注册）。`tests/` 与 Rust 侧都固定这条边界。
-
-## HTTP 路由（18 条，GUI 用，无身份语义）
-
-`context`(GET)、`state`(GET)、`console`(GET)、`dispatch`(POST)、`answer`(POST)、`start-execution`(POST)、`create`(POST)、`set-status`(POST)、`delete`(POST)、`settings`(GET/POST)、`reconcile`(**POST** — GET 是 405，读操作不许写库)、`managed`(GET)、`managed-reply`(POST)、`managed-report`(GET，`Accept: text/html` 给 HTML)、`captains`(GET/PUT)、`assign`(POST)、`reply`(POST)、`report`(GET/POST)。
-
-错误体统一 `{error, code}`，`code` → HTTP 状态：TASK_NOT_FOUND 404、NOT_CAPTAIN 403、INVALID_STATUS/INVALID_INPUT 400、NOT_DISPATCHED/MANAGER_AGENT_REQUIRED/DELIVERY_UNAVAILABLE/TASK_IN_PROGRESS 409、CREATION_FAILED 502。
-
-## 测试
-
-```sh
-npm run check        # rust:test + typecheck + vitest，一条命令全绿才提交
-npm run rust:clippy  # -D warnings
-npm run rust:build   # release 二进制（插件启动前必须有）
-node --experimental-strip-types tools/tm-e2e.ts http://127.0.0.1:3081   # 运行中实例的端到端
-```
-
-| 面 | 覆盖 |
-|---|---|
-| Rust 单元/集成测试 | 存储迁移/WAL、git worktree 与冲突合并、工作区解析、消毒 HTML（含 Dracula 暗色）、托管视图、RPC 协议与 panic 恢复、编排状态机、18 条 HTTP 路由（含 405/Allow 与 UTF-8 query）、14 个 `task_*` 工具 |
-| TS 测试 | stdio 客户端失败/重连/超时、14 个 host 回调映射、进程级租约幂等释放与回调晋升、14 个工具端到端 schema+render 管道、宿主入口路由/转发/413/定时器、client 组件 |
-| e2e | 真实例 create → list → set-status(done) → delete |
-
-真实二进制的 stdio 集成测试（`tests/core-integration.test.ts`）会在没构建核心时自动跳过，所以先用 `rust:build`。
-
-`tools/tm-e2e.ts` 只碰自己建的卡，失败也会尽力删掉；token 默认读 `~/.dsh-dev/.web-token`。
-
-## 安装
-
-生产切换的完整清单（含回滚与合并前必读）见 [docs/production-cutover.md](docs/production-cutover.md)。
-
-```sh
-dsh plugin --profile web add link:/home/sx/projects/MyAI/dsh-extensions/plugins/dsh-task-manager
-cd rust && cargo build --release      # 二进制必须存在，否则插件报 CORE_MISSING 并提示路径
-systemctl --user restart dsh-web
+```bash
+cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path rust/Cargo.toml
+nub run typecheck
+nub run test
+nub run build
 ```

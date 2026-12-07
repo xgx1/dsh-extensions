@@ -1,1026 +1,790 @@
 /**
- * Pure client domain types, localization dictionaries, filtering, validation,
- * project grouping, markdown table wrapping, and polling race guards.
+ * Unified client domain models, i18n, sidebar session classifier + done persistence,
+ * task filters, PollGuard, API helpers, and XSS-safe Markdown AST parser.
  */
 import type { ComponentType } from 'react'
 
-export interface LocaleSnapshot {
-  readonly active?: string
-  readonly id?: string
-  readonly revision?: number
+export const API_BASE = '/plugins/dsh-task-manager'
+export const SIDEBAR_DONE_PATH = `${API_BASE}/sidebar-done`
+export const SIDEBAR_CHANNEL = 'dsh-task-manager-sidebar'
+export const LOCALE_NS = 'dsh-task-manager'
+
+// --- Domain Models (frozen contracts.md Section 1) ---
+export type Status = 'queued' | 'running' | 'waiting' | 'paused' | 'done' | 'failed'
+export const STATUSES: readonly Status[] = ['queued', 'running', 'waiting', 'paused', 'done', 'failed']
+export type RunMode = 'cwd' | 'worktree'
+export type ToolRole = 'global' | 'project' | 'exec' | 'general'
+export type FilterTab = 'all' | 'queued' | 'running' | 'waiting' | 'awaitingAcceptance' | 'paused' | 'done' | 'failed'
+
+export interface TaskQuestion {
+  id: string; text: string; recommendation?: string; blocking?: boolean; at: number
+  answer?: { text: string; at: number }
 }
-export interface Translate {
-  (key: string): string
+export interface TaskReport { text: string; at: number; evidence?: string[]; status?: string }
+export interface TaskRecord {
+  id: string; title: string; content: string; status: Status
+  project: string; directory: string; runMode: RunMode
+  worktreeBranch?: string; worktreePath?: string
+  globalSessionId?: string; projectSessionId?: string; execSessionId?: string
+  source?: string; goalId?: string; batch?: string; dependsOn?: string[]; pauseReason?: string
+  model?: string; escalationIndex?: number; modelHistory?: ModelAttempt[]
+  needsReview: boolean; acknowledged: boolean
+  autoRetries: number
+  questions: TaskQuestion[]; report?: TaskReport; reports?: TaskReport[]
+  createdAt: number; updatedAt: number
+}
+export interface GoalNode {
+  id: string; title: string; description?: string; batch?: string
+  dependsOn: string[]; finalized: boolean; paused: boolean; pauseReason?: string
+  order: number; createdAt: number; updatedAt: number
+}
+export type GateVerdict = 'accepted' | 'rejected'
+export interface GateDecision { verdict: GateVerdict; note?: string; at: number }
+export interface AcceptanceGate {
+  id: string; title: string; goalIds: string[]; blocking: boolean
+  decisions: Record<string, GateDecision>; order: number; createdAt: number; updatedAt: number
+}
+export interface ProjectGraph {
+  project: string; goals: GoalNode[]; gates: AcceptanceGate[]; updatedAt: number
+}
+export type GateGoalState = 'ready' | 'accepted' | 'rejected' | 'pending'
+export interface AcceptanceGateGoalItem {
+  readonly goalId: string; readonly goalTitle: string; readonly batch?: string
+  readonly state: GateGoalState; readonly decisionNote?: string
+  readonly tasks: readonly TaskRecord[]
+  readonly primaryExecSessionId?: string; readonly primaryModel?: string
+}
+export interface PendingAcceptanceGate {
+  readonly key: string; readonly project: string; readonly gate: AcceptanceGate
+  readonly goals: readonly AcceptanceGateGoalItem[]
+  readonly readyGoalIds: readonly string[]; readonly acceptedGoalIds: readonly string[]
+  readonly rejectedGoalIds: readonly string[]; readonly pendingGoalIds: readonly string[]
+}
+export interface TaskGateLink {
+  readonly key: string; readonly project: string; readonly gate: AcceptanceGate
+  readonly goalId: string; readonly goalTitle: string
+  readonly state: GateGoalState; readonly decisionNote?: string
+}
+export interface TimelineSessionSummary {
+  treeTitle: string; done: number; total: number; currentStep?: string; currentStatus?: string
+}
+export interface ModelAttempt { model: string; reason: string; at: number }
+export interface ModelCatalogEntry { route: string; provider: string; model: string; name: string; providerName?: string }
+export interface ModelRoutingConfig { managerModel?: string; aiAutoSelect: boolean; escalationLadder: string[] }
+export interface ManagerEntry { sessionId: string; cwd: string; preset: string; createdAt: number; updatedAt: number }
+export interface ConsoleState { global?: ManagerEntry; projects: Record<string, ManagerEntry> }
+export interface ProjectSummary { project: string; total: number; running: number; waiting: number; unreadDone: number }
+export interface StateSnapshot {
+  tasks: TaskRecord[]; projects: ProjectSummary[]; console: ConsoleState
+  graphs?: ProjectGraph[]; timeline?: Record<string, TimelineSessionSummary>
+  routing?: ModelRoutingConfig; availableModels?: ModelCatalogEntry[]
+}
+export interface WorkspaceBrief { title: string; path: string }
+export interface ContextInfo { defaultDirectory: string; workspaces: WorkspaceBrief[] }
+export interface SidebarDoneState { readonly shown: readonly string[]; readonly unread: readonly string[] }
+
+// --- Structural DSH Client Types (zero extra package deps) ---
+export type SessionId = string
+export type LocaleId = 'zh' | 'en'
+export interface LocaleSnapshot { readonly active?: string; readonly id?: string }
+export type Translate = (key: string) => string
+export interface SessionSummary {
+  readonly id: SessionId; readonly displayTitle: string; readonly running: boolean
+  readonly updatedAt: number; readonly parentId?: SessionId; readonly origin?: string
+  readonly retainedBy: Readonly<Record<string, number | undefined>>
+}
+export interface SessionListState {
+  readonly ids: readonly SessionId[]
+  readonly byId: Readonly<Record<SessionId, SessionSummary | undefined>>
+  readonly phase: string
+}
+export interface SessionStatus {
+  readonly running: boolean | undefined; readonly pendingInteraction: unknown
+  readonly completionUnread: boolean; readonly completionFailed: boolean
+}
+export type SessionStatusSnapshot = ReadonlyMap<SessionId, SessionStatus>
+export interface SnapshotSource<T> { getSnapshot(): T; subscribe(cb: () => void): () => void }
+export interface RetainedSessionRef { readonly ready: Promise<unknown>; release(): void }
+export interface UiWorkspaceNavigation { openSession(sessionId: SessionId): void }
+export interface SidebarSessions {
+  list: SnapshotSource<SessionListState>
+  status: SnapshotSource<SessionStatusSnapshot>
+  open(id: SessionId): void
+  retain?(id: SessionId): RetainedSessionRef
 }
 export interface Slots {
   inject(name: string, register: () => void | (() => void)): void
-  register(
-    options: {
-      readonly name: string
-      readonly id?: string
-      readonly key?: string
-      readonly order?: number
-      readonly label?: string | (() => string)
-      readonly locale?: string
-    },
-    component: ComponentType<any>,
-  ): () => void
+  register(options: { readonly name: string; readonly id?: string; readonly key?: string; readonly order?: number; readonly label?: string | (() => string); readonly locale?: string }, component: ComponentType<any>): () => void
+  entries?(name: string): Array<{ options?: Record<string, unknown> }>
 }
 export interface Locale {
-  register(
-    namespace: string,
-    dictionaries: { readonly zh: Record<string, string>; readonly en: Record<string, string> },
-  ): () => void
-  bind(namespace: string): Translate
-  getLocale?(): LocaleSnapshot
-  getSnapshot?(): LocaleSnapshot
-  subscribe(callback: () => void): () => void
+  register(ns: string, dicts: { readonly zh: Record<string, string>; readonly en: Record<string, string> }): () => void
+  getLocale?(): LocaleSnapshot; getSnapshot?(): LocaleSnapshot
+  subscribe(cb: () => void): () => void
 }
 export interface ClientContext {
   effect(factory: () => void | (() => void), label?: string): void
   get?(name: string): unknown
-  slots: Slots
-  locale: Locale
+  slots: Slots; locale: Locale
+  sessions?: { list?: SnapshotSource<SessionListState>; retain?: (id: SessionId, opts: unknown) => RetainedSessionRef }
+  uiSession?: { sessionStatus?: SnapshotSource<SessionStatusSnapshot> }
+  uiWorkspace?: UiWorkspaceNavigation
 }
 
-/** Task status vocabulary, aligned with the host half. */
-export type Status = 'not-started' | 'in-progress' | 'waiting-reply' | 'problem' | 'waiting-check' | 'done'
-export type RunMode = 'cwd' | 'new-worktree' | 'existing-worktree'
-export type TaskSituation = 'simple' | 'complex' | 'long-running'
-export type TaskFilterTab = 'all' | 'assigned' | 'questions' | 'next' | 'running'
-export type ViewMode = 'list' | 'board' | 'projects'
-
-export interface ConversationSummary {
-  id: string
-  shortId: string
-  cwd?: string
-  createdAt?: number
-  origin?: string
-}
-export interface TaskReport {
-  text: string
-  at: number
-  evidence?: string[]
-}
-export interface TaskTestDoc {
-  text: string
-  at: number
-  origin: 'generated' | 'session'
-  html?: string
-}
-export interface TaskQuestion {
-  id: string
-  text: string
-  recommendation?: string
-  at: number
-  answer?: { text: string; at: number }
-}
-export interface TaskNextStep {
-  id: string
-  text: string
-  decidedBy: 'project-manager' | 'human'
-  at: number
-}
-export interface Task {
-  id: string
-  title: string
-  content: string
-  status: Status
-  runMode: RunMode
-  directory: string
-  situation?: TaskSituation
-  worktreeBranch?: string
-  mergeCommit?: string
-  mergeError?: string
-  autoRetries?: number
-  conversations?: ConversationSummary[]
-  category?: string
-  captainSessionId?: string
-  dispatchRound: number
-  report?: TaskReport
-  testDoc?: TaskTestDoc
-  testStartedAt?: number
-  executionStartedAt?: number
-  needsFinalReview: boolean
-  lastNudgeAt?: number
-  lastReply?: { text: string; at: number }
-  consoleSessionId?: string
-  project?: string
-  sources?: string[]
-  questions?: TaskQuestion[]
-  nextSteps?: TaskNextStep[]
-  createdAt: number
-  updatedAt: number
-}
-
-export interface ProjectSummary {
-  project: string
-  total: number
-  active: number
-  openQuestions: number
-  waitingCheck: number
-  problem: number
-  done: number
-  latestUpdatedAt: number
-}
-
-export type ManagedStatus = 'in-progress' | 'done' | 'problem' | 'paused'
-export interface ManagedQuestionItem {
-  id: string
-  question: string
-  header?: string
-  options?: string[]
-}
-export interface ManagedCard {
-  workerId: string
-  managerId: string
-  workspaceId: string
-  preset: string
-  title: string
-  status: ManagedStatus
-  question?: { id: string; items: ManagedQuestionItem[] }
-  lastTurnOutcome?: string
-  pendingQuestions?: number
-}
-export interface ManagedView {
-  cards: ManagedCard[]
-  unavailable?: true
-}
-
-export interface WorktreeRow {
-  path: string
-  branch?: string
-  head?: string
-  isCurrent: boolean
-}
-export interface ContextInfo {
-  currentDir: string
-  repoRoot: string | null
-  workspaces: Array<{ title: string; path: string }>
-  worktrees: WorktreeRow[]
-}
-
-/** Locale dictionaries; fallback is English. Keys of `en` and `zh` must stay in 1:1 parity. */
-export const DICTS: Readonly<Record<'en' | 'zh', Record<string, string>>> = {
-  en: {
-    sideLabel: 'Task Commander',
-    panelTitle: 'Tasks',
-    newTask: 'New task',
-    close: 'Close',
-    cancel: 'Cancel',
-    create: 'Create',
-    back: 'Back',
-    retry: 'Retry',
-    refresh: 'Refresh',
-    dismiss: 'Dismiss',
-    delete: 'Delete',
-    deleteConfirm: 'Delete this task? Only the task record is removed; linked sessions and worktrees are kept.',
-    deleteConfirmButton: 'Confirm delete',
-    deleteDisabledInProgress: 'Cannot delete a task while it is in progress.',
-    deleteError: 'Failed to delete task.',
-    answerNotDelivered: 'Answer recorded, but delivery to the execution session failed; use the reply box to reach it directly.',
-    directoryHint: 'Type an absolute path, or pick one of the existing workspaces.',
-    repoDirectory: 'Repository directory',
-    repoDirectoryHint: 'Absolute path to the git repository where the new worktree will be created.',
-    contextLoadError: 'Failed to load workspace context.',
-    settings: 'Settings',
-    settingsTitle: 'Model settings',
-    allowedModels: 'Allowed models',
-    allowedModelsHint: 'Only checked models can be assigned to task situations. None checked = host default everywhere.',
-    situationLabel: 'Task situation',
-    situationHint: 'When the settings panel maps this situation to a model, the execution session uses it; otherwise the host default.',
-    situationDefaultOption: 'Default (host model)',
-    situation_simple: 'Simple tasks',
-    situation_complex: 'Complex tasks',
-    'situation_long-running': 'Long-running tasks',
-    situationDefault: 'Host default (no override)',
-    save: 'Save',
-    settingsLoadError: 'Could not load settings.',
-    settingsSaveError: 'Could not save settings.',
-    noModels: 'No models available from the host.',
-    title: 'Title',
-    content: 'Content',
-    autoTitle: 'Generate title',
-    runLocation: 'Run in',
-    runCwd: 'Current directory',
-    runNewWorktree: 'Create a worktree',
-    runExistingWorktree: 'Use an existing worktree',
-    branch: 'Branch name',
-    branchPlaceholder: 'feature/my-task',
-    worktree: 'Worktree',
-    directory: 'Directory',
-    status: 'Status',
-    taskId: 'ID',
-    conversations: 'Conversations that took over this task',
-    empty: 'No tasks yet. Click “New task” to create one.',
-    emptyFiltered: 'No tasks match the current filter.',
-    clearFilters: 'Reset filters',
-    loading: 'Loading…',
-    loadingTasks: 'Loading tasks…',
-    loadError: 'Failed to load tasks.',
-    authExpired: 'Session expired: reopen DSH Web with the current token link.',
-    createError: 'Failed to create the task.',
-    statusChangeError: 'Failed to update task status.',
-    startExecutionError: 'Failed to start execution session.',
-    taskDisappeared: 'The task you were viewing was removed; returned to the task list.',
-    mergeErrorBanner: 'Merge failed',
-    clipboardUnavailable: 'Clipboard is unavailable in this browser context.',
-    copyFailed: 'Copy failed.',
-    noConversations: 'No conversation has run in this task’s directory yet.',
-    originSubagent: 'Subagent',
-    statusNotStarted: 'Not started',
-    statusInProgress: 'In progress',
-    statusWaitingReply: 'Waiting for reply',
-    statusProblem: 'Problem',
-    statusWaitingCheck: 'Waiting for check',
-    statusDone: 'Done',
-    createdAt: 'Created',
-    updatedAt: 'Updated',
-    testStartedAt: 'Test started',
-    noRepo: 'Current directory is not a git repository; enter a git repository path below.',
-    category: 'Category',
-    allCategories: 'All categories',
-    uncategorized: 'Uncategorized',
-    orchestration: 'Orchestration',
-    captainSession: 'Captain session',
-    dispatchRound: 'Dispatch round',
-    autoRetries: 'Auto retries',
-    notDispatched: 'Not dispatched',
-    latestReport: 'Latest report',
-    noReport: 'No captain report yet.',
-    evidence: 'Evidence',
-    needsFinalReview: 'Final review required',
-    needsFinalReviewHint: 'When enabled, a captain’s done report stops at “Waiting for check” for your review (closing the task automatically merges the task branch back into the project).',
-    openConversation: 'Open conversation',
-    openSession: 'Open session',
-    statusPaused: 'Paused',
-    managedTurnEnded: 'Turn ended',
-    managedSection: 'Managed conversations',
-    managedToggleShow: 'Show',
-    managedToggleHide: 'Hide',
-    managedEmpty: 'No active managed conversations.',
-    managedUnavailable: 'This instance has no session_manager domain, so the managed-session view is off. The task list below still works.',
-    managedQuestion: 'Waiting for your answer',
-    managedReplyHint: 'Your answer goes to the manager conversation, not to this panel.',
-    managedNoQuestions: 'No pending question.',
-    executionReport: 'Execution report',
-    reportSectionContent: 'Task',
-    reportSectionReport: 'Execution report',
-    reportSectionReply: 'My reply',
-    reportEmpty: '(no report yet)',
-    reportCopy: 'Copy Markdown',
-    reportOpenTab: 'Open in tab',
-    reportCopied: 'Copied',
-    reportFailed: 'Failed to copy report',
-    testDoc: 'Test document',
-    testDocCopy: 'Copy',
-    testDocCopied: 'Copied',
-    testDocHint: 'Auto-generated manual test document when the card enters “Waiting for check”; replaced by the formal version after manual testing.',
-    testDocFormalHint: 'Formal test document submitted by the execution session after verification.',
-    testDocEmpty: 'No test document yet — it appears when the task enters “Waiting for check”.',
-    pendingQuestion: 'Waiting for your reply',
-    replyPlaceholder: 'Type your answer here…',
-    sendReply: 'Send reply',
-    assignTitle: 'Hand a task to the managers',
-    assignPlaceholder: 'Paste the job here. The global manager picks the project and hands it to that project’s manager.',
-    quickDispatchPlaceholder: 'Quick-dispatch a task to managers…',
-    quickDispatchExpand: 'Expand quick dispatch',
-    quickDispatchCollapse: 'Collapse',
-    submitShortcutHint: 'Ctrl/Cmd + Enter to submit',
-    projectPath: 'Project path',
-    projectPathPlaceholder: 'Project path (absolute; leave blank to infer from the task text)',
-    assignButton: 'Assign',
-    assignSent: 'Sent to the global manager.',
-    assignError: 'Failed to hand the task over.',
-    todoOnly: 'Needs me',
-    filterAll: 'All',
-    filterAssigned: 'Assigned',
-    filterQuestions: 'Questions',
-    filterNext: 'Next steps',
-    filterRunning: 'Running',
-    filterTabsLabel: 'Task filters',
-    viewModeLabel: 'View mode',
-    viewList: 'List',
-    viewBoard: 'Board',
-    viewProjects: 'By project',
-    boardEmptyColumn: 'No tasks',
-    mergedCommit: 'Merged as',
-    byProject: 'By project',
-    unassignedProject: 'Unassigned',
-    unassignedProjectHint: 'Tasks created directly without an assigned project',
-    clearProjectFilter: 'Clear project filter',
-    projectTasks: 'tasks',
-    openQuestionsCount: 'open questions',
-    activeTasksCount: 'active',
-    noProjects: 'No project has a task yet.',
-    questionsSection: 'Questions',
-    projectLabel: 'Project',
-    sources: 'Sources',
-    managerSession: 'Project manager',
-    startExecution: 'Start execution',
-    resumeExecution: 'Resume execution',
-    executionStarted: 'Execution session ready.',
-    questions: 'Waiting for you',
-    selectQuestion: 'Select question to answer',
-    answeringQuestion: 'Answering',
-    recommendation: 'Suggested',
-    adoptRecommendation: 'Go with the suggestion',
-    answerPlaceholder: 'Or answer it yourself…',
-    answerButton: 'Answer',
-    nextSteps: 'Decided next steps',
-    decidedByHuman: 'Human',
-    decidedByProjectManager: 'Project manager',
-    replyError: 'Failed to send the reply.',
-    lastReply: 'Your last reply',
-    validationContentRequired: 'Task content cannot be empty.',
-    validationDirectoryRequired: 'Directory path is required.',
-    validationDirectoryAbsolute: 'Directory must be an absolute path.',
-    validationBranchRequired: 'Branch name is required.',
-    validationBranchInvalid: 'Invalid branch name: no whitespace, cannot start with “-”, and must be a valid git ref.',
-    validationWorktreeRequired: 'Select an existing worktree.',
-  },
+// --- Compact zh/en i18n Dictionary ---
+export const DICTS: Record<LocaleId, Record<string, string>> = {
   zh: {
-    sideLabel: '任务管理',
-    panelTitle: '任务列表',
-    newTask: '新建任务',
-    close: '关闭',
-    cancel: '取消',
-    create: '创建',
-    back: '返回',
-    retry: '重试',
-    refresh: '刷新',
-    dismiss: '关闭提示',
-    delete: '删除',
-    deleteConfirm: '确定删除这个任务？只删任务记录，关联会话与 worktree 不受影响。',
-    deleteConfirmButton: '确认删除',
-    deleteDisabledInProgress: '进行中的任务不可删除。',
-    deleteError: '删除任务失败。',
-    answerNotDelivered: '答复已记录，但未能送达执行会话；可用回复框直接回复。',
-    directoryHint: '可直接输入绝对路径，或从已有工作区中选择。',
-    repoDirectory: '目标仓库目录',
-    repoDirectoryHint: '将在此 git 仓库下创建新的 worktree（须为绝对路径）。',
-    contextLoadError: '加载工作区上下文失败。',
-    settings: '设置',
-    settingsTitle: '模型设置',
-    allowedModels: '允许使用的模型',
-    allowedModelsHint: '只有勾选的模型能指派给任务情形；全不勾 = 一律用宿主默认模型。',
-    situationLabel: '任务情形',
-    situationHint: '设置面板给这种情形配了模型时，执行会话就用它；没配就用宿主默认。',
-    situationDefaultOption: '默认（宿主模型）',
-    situation_simple: '简单任务',
-    situation_complex: '复杂任务',
-    'situation_long-running': '长时运行任务',
-    situationDefault: '宿主默认（不覆盖）',
-    save: '保存',
-    settingsLoadError: '设置加载失败。',
-    settingsSaveError: '设置保存失败。',
-    noModels: '宿主没有可用模型。',
-    title: '标题',
-    content: '任务内容',
-    autoTitle: '生成标题',
-    runLocation: '运行位置',
-    runCwd: '当前目录运行',
-    runNewWorktree: '创建 worktree 运行',
-    runExistingWorktree: '选择已创建的 worktree 运行',
-    branch: '分支名',
-    branchPlaceholder: 'feature/my-task',
-    worktree: 'Worktree',
-    directory: '目录',
-    status: '任务状态',
-    taskId: '任务 ID',
-    conversations: '接手过此任务的对话',
-    empty: '还没有任务，点击「新建任务」创建一个。',
-    emptyFiltered: '当前筛选条件下没有匹配的任务。',
-    clearFilters: '重置筛选',
-    loading: '加载中…',
-    loadingTasks: '正在加载任务…',
-    loadError: '任务加载失败。',
-    authExpired: '登录已失效：当前标签页使用了过期 token，请使用最新链接重新打开 DSH Web。',
-    createError: '任务创建失败。',
-    statusChangeError: '更新任务状态失败。',
-    startExecutionError: '启动执行会话失败。',
-    taskDisappeared: '当前查看的任务已不存在，已自动返回任务列表。',
-    mergeErrorBanner: '分支合并失败',
-    clipboardUnavailable: '当前浏览器环境不支持剪贴板写入。',
-    copyFailed: '复制失败。',
-    noConversations: '还没有对话在这个任务的目录里运行。',
-    originSubagent: '子代理',
-    statusNotStarted: '未开始',
-    statusInProgress: '进行中',
-    statusWaitingReply: '等待回复',
-    statusProblem: '发生问题',
-    statusWaitingCheck: '待测试',
-    statusDone: '已完成',
-    createdAt: '创建时间',
-    updatedAt: '更新时间',
-    testStartedAt: '开始测试时间',
-    noRepo: '当前目录不在 git 仓库里，请在下方填写或选择目标 git 仓库路径。',
-    category: '类别',
-    allCategories: '全部类别',
-    uncategorized: '未分类',
-    orchestration: '编排信息',
-    captainSession: '队长会话',
-    dispatchRound: '派发轮次',
-    autoRetries: '自动重试次数',
-    notDispatched: '未派发',
-    latestReport: '最近回报',
-    noReport: '尚无队长回报。',
-    evidence: '证据路径',
-    needsFinalReview: '需终审',
-    needsFinalReviewHint: '勾选后，完成回报会停在「待测试」，要你验收（关单时会自动把任务分支合回项目）。',
-    openConversation: '打开对话',
-    openSession: '打开会话',
-    statusPaused: '已暂停',
-    managedTurnEnded: '本轮已结束',
-    managedSection: '纳管对话',
-    managedToggleShow: '展开',
-    managedToggleHide: '收起',
-    managedEmpty: '当前没有纳管对话。',
-    managedUnavailable: '当前实例未启用 session_manager，纳管会话视图不可用；下方任务列表照常工作。',
-    managedQuestion: '等待你的答复',
-    managedReplyHint: '答复会送进管理对话，不留在本面板。',
-    managedNoQuestions: '当前没有待答问题。',
-    executionReport: '执行汇报',
-    reportSectionContent: '任务内容',
-    reportSectionReport: '执行汇报',
-    reportSectionReply: '我的回复',
-    reportEmpty: '（暂无汇报）',
-    reportCopy: '复制 Markdown',
-    reportOpenTab: '新标签打开',
-    reportCopied: '已复制',
-    reportFailed: '复制汇报失败',
-    testDoc: '测试文档',
-    testDocCopy: '复制',
-    testDocCopied: '已复制',
-    testDocHint: '进入待测试时自动生成人工测试文档（要测什么、怎么人工测）；人工测完会换成正式测试文档。',
-    testDocFormalHint: '执行会话完成测试后提交的正式测试文档。',
-    testDocEmpty: '还没有测试文档——卡片进入「待测试」时生成。',
-    pendingQuestion: '等待你的回复',
-    replyPlaceholder: '在这里回复…',
-    sendReply: '发送回复',
-    assignTitle: '把任务交给管理器',
-    assignPlaceholder: '把要做的事贴在这里。大管理器判断属于哪个项目，再交给该项目的项目管理器。',
-    quickDispatchPlaceholder: '快速派发任务给管理员…',
-    quickDispatchExpand: '展开快速派发',
-    quickDispatchCollapse: '收起',
-    submitShortcutHint: 'Ctrl/Cmd + Enter 提交',
-    projectPath: '项目路径',
-    projectPathPlaceholder: '项目路径（绝对路径，留空则从任务正文里找）',
-    assignButton: '派下去',
-    assignSent: '已交给大管理器。',
-    assignError: '派发失败。',
-    todoOnly: '待我处理',
-    filterAll: '全部',
-    filterAssigned: '已指派',
-    filterQuestions: '问题',
-    filterNext: '下一步',
-    filterRunning: '运行中',
-    filterTabsLabel: '任务筛选',
-    viewModeLabel: '视图切换',
-    viewList: '列表',
-    viewBoard: '看板',
-    viewProjects: '按项目',
-    boardEmptyColumn: '暂无任务',
-    mergedCommit: '已合入提交',
-    byProject: '按项目',
-    unassignedProject: '未归类项目',
-    unassignedProjectHint: '直接创建、尚未归入项目的任务',
-    clearProjectFilter: '清除项目筛选',
-    projectTasks: '任务',
-    openQuestionsCount: '个待答问题',
-    activeTasksCount: '个未完成',
-    noProjects: '还没有任何项目有任务。',
-    questionsSection: '问题',
-    projectLabel: '项目',
-    sources: '触发源',
-    managerSession: '项目管理器',
-    startExecution: '起执行会话',
-    resumeExecution: '继续执行会话',
-    executionStarted: '执行会话已就绪。',
-    questions: '等你拍板',
-    selectQuestion: '选择要答复的问题',
-    answeringQuestion: '正在答复',
-    recommendation: '建议',
-    adoptRecommendation: '按建议继续',
-    answerPlaceholder: '或者自己答一句…',
-    answerButton: '答复',
-    nextSteps: '已定的下一步',
-    decidedByHuman: '人工',
-    decidedByProjectManager: '项目管理器',
-    replyError: '回复发送失败。',
-    lastReply: '你上次的回复',
-    validationContentRequired: '任务内容不能为空。',
-    validationDirectoryRequired: '请填写运行目录。',
-    validationDirectoryAbsolute: '运行目录必须是绝对路径。',
-    validationBranchRequired: '请填写分支名。',
-    validationBranchInvalid: '分支名不合法：不能含空白、不能以「-」开头，须符合 git 分支命名规范。',
-    validationWorktreeRequired: '请选择已有的 worktree。',
+    sideLabel: '任务管理', navLabel: '会话任务栏', groupWaiting: '等待回复', groupRunning: '运行中',
+    groupDone: '运行结束', statusFailedText: '运行失败', close: '关闭', clear: '清空',
+    statusQueued: '已派发', statusRunning: '执行中', statusWaiting: '等待回复', statusPaused: '已暂停', statusDone: '已完成', statusFailed: '失败',
+    filterAll: '全部', filterQueued: '待处理', filterRunning: '执行中', filterWaiting: '等待回复', filterAwaitingAcceptance: '等待验收', filterPaused: '已暂停', filterDone: '已完成', filterFailed: '失败',
+    allProjects: '全部项目', autoProject: '自动识别项目', dispatchPlaceholder: '输入任务需求，交给大管理器自动路由…',
+    dispatch: '派发', dispatching: '派发中…', newTask: '新建任务', refresh: '刷新', retryLoad: '重试',
+    openManager: '打开管理器', openGlobal: '大管理器', openProject: '项目管理器', openExec: '执行会话',
+    startExec: '开始执行', acknowledge: '确认完成', retryExec: '重新执行', markFailed: '标记失败', deleteTask: '删除',
+    backToList: '返回列表', emptyTasks: '暂无任务，在上方派发或新建一条任务开始。', emptyFiltered: '当前筛选下没有匹配的任务。',
+    selectHint: '选择左侧任务查看详情与操作。', loading: '加载中…', needsReview: '待你确认', unreadDone: '未读',
+    sourceLabel: '来源', retriesLabel: '重试', runCwd: '当前目录', runWorktree: '独立隔离目录',
+    questionsTitle: '待答复问题', recommendation: '推荐方案', acceptRec: '采纳推荐', sendReply: '提交回复',
+    replyPlaceholder: '输入你的答复…', answeredLabel: '已答复', reportTitle: '执行汇报', evidenceTitle: '证据清单', reportLatestTag: '最新汇报', reportReplyTag: '会话最新答复', reportHistoryTitle: '历史汇报',
+    modalTitle: '新建任务', fieldTitle: '任务标题（可选）', fieldTitlePh: '留空将自动从内容截取',
+    fieldContent: '任务内容', fieldContentPh: '描述你要完成的目标、范围与验收标准…',
+    fieldProject: '项目目录', fieldCustomDir: '或输入绝对目录路径', fieldRunMode: '运行方式',
+    fieldNeedsReview: '完成后需人工确认', cancel: '取消', create: '创建任务', creating: '创建中…',
+    errContentRequired: '请填写任务内容', errProjectRequired: '请选择或输入项目目录',
+    errTaskRunning: '正在执行中的任务不允许直接删除，请先停止或变更状态后再删除。',
+    errUnauthorized: '未授权访问（401），请刷新页面或重新登录后重试。',
+    dispatchDone: '已送交大管理器处理', dispatchQueued: '已登记至大管理器',
+    dispatchModalTitle: '派发任务需求', dispatchHint: 'Ctrl+Enter 快捷派发 · 关闭弹窗会保留已写草稿', fieldWorkspace: '目标工作区',
+    pauseTask: '暂停', resumeTask: '恢复', blockingTag: '阻塞后续',
+    viewList: '任务清单', viewGraph: '项目编排图',
+    goalDraft: '待定型', goalEmpty: '未挂任务', goalReady: '可定型执行', goalRunning: '执行中', goalWaiting: '待回复',
+    goalPaused: '已暂停', goalBlocked: '前置阻塞', goalAwaitingAcceptance: '待验收',
+    goalAccepted: '已验收', goalRejected: '打回修改', goalFailed: '失败',
+    gateHard: '硬门控验收', gateSoft: '中途验收', gateReadyPrefix: '可验收',
+    acceptAllReady: '全部验收通过', acceptGoal: '验收通过', rejectGoal: '打回修改',
+    rejectPlaceholder: '写明打回原因与修改要求，将直接发回原执行会话…', submitReject: '确认打回',
+    finalizeGoal: '确认定型', unfinalizeGoal: '退回草案', startGoal: '立即执行', wakeManagerForGoal: '唤醒管理器', wakeManagerGoalSent: '已唤醒项目管理器处理空目标',
+    requestRefactor: '请求重构任务', refactorModalTitle: '请求项目管理器重构任务图',
+    refactorPlaceholder: '例如：将第2批的语音模块提前到首屏前做、合并重复的登录任务、拆分中途验收圈…',
+    refactorSent: '已发送重构请求给项目管理器',
+    graphEmptyTitle: '当前项目暂无任务',
+    graphEmptyDesc: '派发或创建任务后，系统将自动生成功能目标圆圈与验收圈编排图。',
+    graphAutoTag: '已自动生成',
+    graphAiRefineBtn: 'AI 梳理依赖',
+    graphSelectProject: '请选择一个项目查看编排图。',
+    graphLegendGoal: '功能目标圈', graphLegendGate: '验收圈',
+    progressChartTitle: '功能实时进度与当前步骤（同步官方 Timeline）',
+    colFeature: '功能目标', colStatus: '状态', colProgress: '进度', colStage: '当前到了哪一步', colActions: '操作',
+    goalTasksTitle: '关联执行任务', goalNoTasks: '该目标下尚未挂载执行任务。',
+    gateGoalsTitle: '本验收圈包含功能', gateNoGoals: '本验收圈暂未关联功能目标。',
+    gatePendingLabel: '未完成', gateReadyLabel: '可验收', gateAcceptedLabel: '已通过', gateRejectedLabel: '已打回',
+    stageDoneWaitAccept: '已完成 · 待验收', stageAccepted: '验收已通过', stageRunningNoTl: '执行中（等待 Timeline 步骤）',
+    stageReady: '前置已满足 · 可定型执行', stageEmpty: '前置已满足 · 尚未挂载执行任务', stageDraft: '待定型草案', stageFailed: '执行失败 · 后续已暂停',
+    summaryAccepted: '已验收', summaryAwait: '待验收', summaryRunning: '执行中', summaryBlocked: '暂停/阻塞', summaryPending: '待执行',
+    routingBtn: '模型路由', routingModalTitle: '模型路由与返工升级策略',
+    routingManagerLabel: '大/项目管理器模型', routingManagerHint: '推荐稳定快速的模型专职路由与重构，把强模型额度留给执行与返工',
+    routingAutoSelect: '允许 AI 为各任务自动选择执行模型',
+    routingLadderLabel: '执行与返工升级阶梯（按顺序由弱到强）',
+    routingLadderHint: '默认从第 1 档起步；你检查不通过打回返工时，自动交接并切换为下一档更强模型。',
+    routingAddModel: '添加模型到阶梯', routingApplyRecommended: '一键填入推荐可用阶梯',
+    routingSave: '保存路由', routingSaving: '保存中…', routingTier: '档',
+    reworkEscalateBtn: '打回升级返工', reworkPlaceholder: '说明哪里不行，将自动升级下一档模型交接返工…',
+    nextModelHint: '打回后将自动升级切换至', modelLabel: '模型', moveUp: '上移', moveDown: '下移',
+    acceptancePanelTitle: '验收面板', acceptanceGatesGroup: '可验收门控', acceptanceTasksGroup: '待验收任务',
+    acceptanceEmpty: '当前没有待验收的门控或任务。', taskGatesSectionTitle: '门控验收', gateReadyCountLabel: '待验收门控',
+    openInGraph: '在编排图中查看', viewTaskDetail: '查看任务详情',
+    acceptanceDoneNotice: '已验收通过', rejectionSentNotice: '已打回修改并交接返工',
+  },
+  en: {
+    sideLabel: 'Task Manager', navLabel: 'Session Task Bar', groupWaiting: 'Waiting', groupRunning: 'Running',
+    groupDone: 'Finished', statusFailedText: 'Failed', close: 'Close', clear: 'Clear',
+    statusQueued: 'Queued', statusRunning: 'Running', statusWaiting: 'Waiting', statusPaused: 'Paused', statusDone: 'Done', statusFailed: 'Failed',
+    filterAll: 'All', filterQueued: 'Queued', filterRunning: 'Running', filterWaiting: 'Waiting', filterAwaitingAcceptance: 'To Accept', filterPaused: 'Paused', filterDone: 'Done', filterFailed: 'Failed',
+    allProjects: 'All projects', autoProject: 'Auto-detect project', dispatchPlaceholder: 'Describe a task for the global manager…',
+    dispatch: 'Dispatch', dispatching: 'Dispatching…', newTask: 'New Task', refresh: 'Refresh', retryLoad: 'Retry',
+    openManager: 'Open Manager', openGlobal: 'Global Manager', openProject: 'Project Manager', openExec: 'Exec Session',
+    startExec: 'Start', acknowledge: 'Acknowledge', retryExec: 'Retry', markFailed: 'Mark Failed', deleteTask: 'Delete',
+    backToList: 'Back', emptyTasks: 'No tasks yet. Dispatch or create one above.', emptyFiltered: 'No tasks match the current filter.',
+    selectHint: 'Select a task on the left to inspect details.', loading: 'Loading…', needsReview: 'Review required', unreadDone: 'Unread',
+    sourceLabel: 'Source', retriesLabel: 'Retries', runCwd: 'Current dir', runWorktree: 'Worktree',
+    questionsTitle: 'Questions', recommendation: 'Recommendation', acceptRec: 'Accept recommendation', sendReply: 'Reply',
+    replyPlaceholder: 'Enter your reply…', answeredLabel: 'Answered', reportTitle: 'Report', evidenceTitle: 'Evidence', reportLatestTag: 'Latest report', reportReplyTag: 'Latest reply', reportHistoryTitle: 'Previous reports',
+    modalTitle: 'New Task', fieldTitle: 'Title (optional)', fieldTitlePh: 'Auto-derived from content if blank',
+    fieldContent: 'Task content', fieldContentPh: 'Describe the goal, scope, and acceptance criteria…',
+    fieldProject: 'Project directory', fieldCustomDir: 'Or enter an absolute directory path', fieldRunMode: 'Run mode',
+    fieldNeedsReview: 'Requires human review when done', cancel: 'Cancel', create: 'Create', creating: 'Creating…',
+    errContentRequired: 'Task content is required', errProjectRequired: 'Project directory is required',
+    errTaskRunning: 'Cannot delete a running task. Mark it done or failed first.',
+    errUnauthorized: 'Unauthorized (401). Refresh or sign in again.',
+    dispatchDone: 'Dispatched to global manager', dispatchQueued: 'Queued for global manager',
+    dispatchModalTitle: 'Dispatch Task', dispatchHint: 'Ctrl+Enter to dispatch · draft is preserved when closed', fieldWorkspace: 'Workspace',
+    pauseTask: 'Pause', resumeTask: 'Resume', blockingTag: 'Blocks downstream',
+    viewList: 'Task List', viewGraph: 'Project Graph',
+    goalDraft: 'Draft', goalEmpty: 'No Tasks', goalReady: 'Ready', goalRunning: 'Running', goalWaiting: 'Waiting',
+    goalPaused: 'Paused', goalBlocked: 'Blocked', goalAwaitingAcceptance: 'Ready to Accept',
+    goalAccepted: 'Accepted', goalRejected: 'Rework', goalFailed: 'Failed',
+    gateHard: 'Hard Gate', gateSoft: 'Midway Gate', gateReadyPrefix: 'Ready',
+    acceptAllReady: 'Accept All Ready', acceptGoal: 'Accept', rejectGoal: 'Reject',
+    rejectPlaceholder: 'Describe required fixes; sent directly to the original execution session…', submitReject: 'Send Rework',
+    finalizeGoal: 'Finalize', unfinalizeGoal: 'Back to Draft', startGoal: 'Start Now', wakeManagerForGoal: 'Wake Manager', wakeManagerGoalSent: 'Project manager notified to handle empty goal',
+    requestRefactor: 'Refactor Plan', refactorModalTitle: 'Ask Project Manager to Refactor Graph',
+    refactorPlaceholder: 'e.g. Move batch-2 voice feature ahead of splash screen, merge duplicate tasks…',
+    refactorSent: 'Refactor request sent to Project Manager',
+    graphEmptyTitle: 'No tasks in this project yet',
+    graphEmptyDesc: 'Goal & acceptance circles are generated automatically as soon as tasks exist.',
+    graphAutoTag: 'Auto-generated',
+    graphAiRefineBtn: 'AI Refine Deps',
+    graphSelectProject: 'Select a project to view its graph.',
+    graphLegendGoal: 'Feature Goal', graphLegendGate: 'Acceptance Gate',
+    progressChartTitle: 'Live Feature Progress (Synced with Official Timeline)',
+    colFeature: 'Feature Goal', colStatus: 'Status', colProgress: 'Progress', colStage: 'Current Step', colActions: 'Actions',
+    goalTasksTitle: 'Linked Execution Tasks', goalNoTasks: 'No execution tasks linked to this goal yet.',
+    gateGoalsTitle: 'Features in This Acceptance Gate', gateNoGoals: 'No feature goals linked to this gate.',
+    gatePendingLabel: 'In progress', gateReadyLabel: 'Ready to accept', gateAcceptedLabel: 'Accepted', gateRejectedLabel: 'Rejected',
+    stageDoneWaitAccept: 'Done · Ready to accept', stageAccepted: 'Accepted', stageRunningNoTl: 'Running (awaiting Timeline)',
+    stageReady: 'Dependencies met · Ready', stageEmpty: 'Dependencies met · No tasks linked', stageDraft: 'Draft (unfinalized)', stageFailed: 'Failed · Downstream paused',
+    summaryAccepted: 'Accepted', summaryAwait: 'To Accept', summaryRunning: 'Running', summaryBlocked: 'Paused/Blocked', summaryPending: 'Pending',
+    routingBtn: 'Model Routing', routingModalTitle: 'Model Routing & Rework Escalation',
+    routingManagerLabel: 'Manager Model (Global + Project)', routingManagerHint: 'Use a fast reliable model for routing/refactoring; reserve stronger tiers for execution & rework',
+    routingAutoSelect: 'Allow AI to auto-select execution model per task',
+    routingLadderLabel: 'Execution & Rework Escalation Ladder (weakest → strongest)',
+    routingLadderHint: 'Tasks start at Tier 1 by default; rejected tasks automatically escalate to the next stronger tier on rework.',
+    routingAddModel: 'Add model to ladder', routingApplyRecommended: 'Fill Recommended Working Tiers',
+    routingSave: 'Save Routing', routingSaving: 'Saving…', routingTier: 'Tier',
+    reworkEscalateBtn: 'Reject & Escalate', reworkPlaceholder: 'Describe issues; automatically hands off to the next stronger model…',
+    nextModelHint: 'Next rework tier', modelLabel: 'Model', moveUp: 'Up', moveDown: 'Down',
+    acceptancePanelTitle: 'Acceptance Panel', acceptanceGatesGroup: 'Ready Gates', acceptanceTasksGroup: 'Tasks to Accept',
+    acceptanceEmpty: 'No gates or tasks awaiting acceptance.', taskGatesSectionTitle: 'Gate Acceptance', gateReadyCountLabel: 'Ready Gates',
+    openInGraph: 'View in Graph', viewTaskDetail: 'View Task',
+    acceptanceDoneNotice: 'Accepted', rejectionSentNotice: 'Rejected and handed off for rework',
   },
 }
 
-export const STATUSES: readonly Status[] = [
-  'not-started',
-  'in-progress',
-  'waiting-reply',
-  'problem',
-  'waiting-check',
-  'done',
-]
-export const SITUATIONS: readonly TaskSituation[] = ['simple', 'complex', 'long-running']
-
-/** Category-filter sentinel for tasks without a category. */
-export const UNCATEGORIZED = '__uncategorized__'
-
-/** Project-filter sentinel for GUI-created tasks without an assigned `task.project`. */
-export const UNASSIGNED_PROJECT = '__unassigned_project__'
-
-export const STATUS_CLASS: Readonly<Record<Status, string>> = {
-  'not-started': 'dsh-taskm-badge-not-started',
-  'in-progress': 'dsh-taskm-badge-in-progress',
-  'waiting-reply': 'dsh-taskm-badge-waiting-reply',
-  'problem': 'dsh-taskm-badge-problem',
-  'waiting-check': 'dsh-taskm-badge-waiting-check',
-  'done': 'dsh-taskm-badge-done',
+export function resolveLocaleId(snapshot: LocaleSnapshot | undefined): LocaleId {
+  const raw = (snapshot?.active ?? snapshot?.id ?? '').toLowerCase()
+  return raw.startsWith('en') ? 'en' : 'zh'
+}
+export function lookupTranslation(locale: LocaleId, key: string): string {
+  return DICTS[locale]?.[key] ?? DICTS.zh[key] ?? key
+}
+export function statusLabel(t: Translate, status: Status): string {
+  return t(`status${status.charAt(0).toUpperCase()}${status.slice(1)}`)
 }
 
-export const SITUATION_CLASS: Readonly<Record<TaskSituation, string>> = {
-  simple: 'dsh-taskm-badge-sit-simple',
-  complex: 'dsh-taskm-badge-sit-complex',
-  'long-running': 'dsh-taskm-badge-sit-long',
+// --- Sidebar Session Classification & Done Persistence (dsh-sidebar-taskbar parity) ---
+export const EMPTY_DONE: SidebarDoneState = { shown: [], unread: [] }
+export type SidebarGroupKind = 'waiting' | 'running' | 'done'
+export interface SidebarRow {
+  id: SessionId; title: string; taskTitle?: string; failed?: boolean; active?: boolean
 }
+export interface SidebarGroups { waiting: SidebarRow[]; running: SidebarRow[]; done: SidebarRow[] }
 
-/** Structured HTTP error thrown by both `getJSON` and `postJSON`. */
-export class ApiError extends Error {
-  readonly status: number
-  readonly code?: string
-
-  constructor(message: string, status: number, code?: string) {
-    super(message)
-    this.name = 'ApiError'
-    this.status = status
-    this.code = code
+export function isSubagentSession(session: SessionSummary): boolean {
+  return session.origin === 'subagent'
+}
+function rootOf(list: SessionListState, start: SessionSummary): SessionId | undefined {
+  const visited = new Set<SessionId>()
+  let cur: SessionSummary | undefined = start
+  while (cur !== undefined && isSubagentSession(cur)) {
+    const parent: SessionSummary | undefined = cur.parentId === undefined ? undefined : list.byId[cur.parentId]
+    if (parent === undefined || visited.has(cur.id)) return undefined
+    visited.add(cur.id)
+    cur = parent
   }
+  return cur?.id
 }
-
-/** Build a typed ApiError from an HTTP status and decoded response body. */
-export function parseApiError(status: number, body: unknown): ApiError {
-  let message = `HTTP ${status}`
-  let code: string | undefined
-  if (typeof body === 'object' && body !== null) {
-    const record = body as Record<string, unknown>
-    if (typeof record['error'] === 'string' && record['error'].trim() !== '') {
-      message = record['error']
-    } else if (typeof record['message'] === 'string' && record['message'].trim() !== '') {
-      message = record['message']
+export function runningRoots(list: SessionListState, status: SessionStatusSnapshot): ReadonlySet<SessionId> {
+  const out = new Set<SessionId>()
+  for (const row of Object.values(list.byId)) {
+    if (row === undefined || (status.get(row.id)?.running ?? row.running) !== true) continue
+    const root = isSubagentSession(row) ? rootOf(list, row) : row.id
+    if (root !== undefined) out.add(root)
+  }
+  return out
+}
+export function waitingRoots(list: SessionListState, status: SessionStatusSnapshot): ReadonlySet<SessionId> {
+  const out = new Set<SessionId>()
+  for (const row of Object.values(list.byId)) {
+    if (row === undefined || status.get(row.id)?.pendingInteraction === undefined) continue
+    const root = isSubagentSession(row) ? rootOf(list, row) : row.id
+    if (root !== undefined) out.add(root)
+  }
+  return out
+}
+export function buildSessionTaskMap(tasks: readonly TaskRecord[]): Map<SessionId, string> {
+  const sorted = [...tasks].sort((a, b) => b.updatedAt - a.updatedAt)
+  const map = new Map<SessionId, string>()
+  for (const t of sorted) { if (t.execSessionId && !map.has(t.execSessionId)) map.set(t.execSessionId, t.title) }
+  for (const t of sorted) { if (t.projectSessionId && !map.has(t.projectSessionId)) map.set(t.projectSessionId, t.title) }
+  for (const t of sorted) { if (t.globalSessionId && !map.has(t.globalSessionId)) map.set(t.globalSessionId, t.title) }
+  return map
+}
+export function classifySidebarSessions(
+  list: SessionListState, status: SessionStatusSnapshot, finished: ReadonlySet<SessionId>,
+  taskTitles?: ReadonlyMap<SessionId, string>,
+): SidebarGroups {
+  const waiting: SidebarRow[] = []; const running: SidebarRow[] = []; const done: SidebarRow[] = []
+  const busy = runningRoots(list, status); const pending = waitingRoots(list, status)
+  for (const id of list.ids) {
+    const s = list.byId[id]
+    if (s === undefined || isSubagentSession(s)) continue
+    const facts = status.get(id)
+    const taskTitle = taskTitles?.get(id)
+    const row: SidebarRow = {
+      id, title: s.displayTitle,
+      ...(taskTitle ? { taskTitle } : {}),
+      ...((s.retainedBy.mainView ?? 0) > 0 ? { active: true } : {}),
     }
-    if (typeof record['code'] === 'string' && record['code'].trim() !== '') {
-      code = record['code']
+    if (pending.has(id)) waiting.push(row)
+    else if (busy.has(id)) running.push(row)
+    else if (finished.has(id)) done.push(facts?.completionFailed === true ? { ...row, failed: true } : row)
+  }
+  const sortRows = (rows: SidebarRow[], newest: boolean): SidebarRow[] =>
+    [...rows].sort((a, b) => { const d = (list.byId[a.id]?.updatedAt ?? 0) - (list.byId[b.id]?.updatedAt ?? 0); return newest ? -d : d })
+  return { waiting: sortRows(waiting, false), running: sortRows(running, false), done: sortRows(done, true) }
+}
+export function recordRunning(list: SessionListState, status: SessionStatusSnapshot, seenRunning: Set<SessionId>): void {
+  if (list.phase === 'ready') {
+    const listed = new Set(list.ids)
+    for (const id of [...seenRunning]) {
+      const s = list.byId[id]
+      if (!listed.has(id) || s === undefined || isSubagentSession(s)) seenRunning.delete(id)
     }
   }
-  return new ApiError(message, status, code)
+  for (const id of runningRoots(list, status)) seenRunning.add(id)
 }
-
-export function isAbortError(reason: unknown): boolean {
-  return reason instanceof Error && reason.name === 'AbortError'
-}
-
-/** Resolve active locale id from host LocaleSnapshot (`active`, fallback `id`, default `zh`). */
-export function resolveLocaleId(snapshot: LocaleSnapshot | undefined): string {
-  if (snapshot !== undefined && typeof snapshot.active === 'string' && snapshot.active.trim() !== '') {
-    return snapshot.active.trim()
+export function reduceDone(
+  state: SidebarDoneState, list: SessionListState, status: SessionStatusSnapshot,
+  seenRunning: Set<SessionId> = new Set(),
+): SidebarDoneState {
+  if (list.phase !== 'ready') return state
+  const shown = new Set(state.shown); const announced = new Set(state.unread)
+  const running = runningRoots(list, status); const waiting = waitingRoots(list, status)
+  const listed = new Set(list.ids)
+  for (const id of [...seenRunning]) { if (!listed.has(id) || list.byId[id] === undefined) seenRunning.delete(id) }
+  for (const id of list.ids) {
+    const s = list.byId[id]
+    if (s === undefined || isSubagentSession(s)) { shown.delete(id); announced.delete(id); seenRunning.delete(id); continue }
+    if (running.has(id)) { shown.delete(id); announced.delete(id); seenRunning.add(id); continue }
+    if (waiting.has(id)) continue
+    const facts = status.get(id)
+    if (announced.has(id)) { seenRunning.delete(id); continue }
+    // Check seenRunning before bailing on missing status: idle main-view sessions drop their status entry.
+    const wasRunning = seenRunning.has(id)
+    if (!wasRunning && facts === undefined) continue
+    if (wasRunning || facts?.completionUnread === true) { shown.add(id); announced.add(id); seenRunning.delete(id) }
   }
-  if (snapshot !== undefined && typeof snapshot.id === 'string' && snapshot.id.trim() !== '') {
-    return snapshot.id.trim()
-  }
-  return 'zh'
+  const next: SidebarDoneState = { shown: list.ids.filter((id) => shown.has(id)), unread: list.ids.filter((id) => announced.has(id)) }
+  return sameDone(state, next) ? state : next
 }
-
-export function lookupTranslation(localeId: string, key: string): string {
-  const normalized = localeId.toLowerCase()
-  const primary = normalized.split('-')[0] ?? normalized
-  const dict = normalized === 'zh' || primary === 'zh' ? DICTS.zh : DICTS.en
-  return dict[key] ?? DICTS.en[key] ?? key
+export function dismissDone(state: SidebarDoneState, id: SessionId): SidebarDoneState {
+  return state.shown.includes(id) ? { shown: state.shown.filter((x) => x !== id), unread: state.unread } : state
 }
-
-/** Safely read the active host session id without throwing when host services are absent. */
-export function readActiveSessionId(ctx: unknown): string | undefined {
-  try {
-    const get = (ctx as { get?: (name: string) => unknown } | undefined)?.get
-    if (typeof get !== 'function') return undefined
-    const uiSession = get.call(ctx, 'uiSession') as {
-      adapter?: { current?: { getSnapshot?: () => { key?: unknown } } }
-    } | undefined
-    const currentKey = uiSession?.adapter?.current?.getSnapshot?.()?.key
-    if (typeof currentKey === 'string' && currentKey.trim() !== '') return currentKey.trim()
-    const sessions = get.call(ctx, 'sessions') as {
-      list?: {
-        getSnapshot?: () => {
-          byId?: Record<string, { id?: unknown; retainedBy?: { mainView?: number } }>
-        }
-      }
-    } | undefined
-    const byId = sessions?.list?.getSnapshot?.()?.byId
-    if (byId !== undefined && typeof byId === 'object') {
-      for (const entry of Object.values(byId)) {
-        if ((entry?.retainedBy?.mainView ?? 0) > 0 && typeof entry?.id === 'string' && entry.id.trim() !== '') {
-          return entry.id.trim()
-        }
-      }
-    }
-  } catch {
-    // Missing or disposed host services must never break the panel.
-  }
-  return undefined
+export function dismissAllDone(state: SidebarDoneState): SidebarDoneState {
+  return state.shown.length === 0 ? state : { shown: [], unread: state.unread }
 }
-
-/** Build `/context` URL, omitting `?sessionId=` when no active session id exists. */
-export function buildContextUrl(sessionId?: string): string {
-  if (sessionId !== undefined && sessionId.trim() !== '') {
-    return `/plugins/dsh-task-manager/context?sessionId=${encodeURIComponent(sessionId.trim())}`
-  }
-  return '/plugins/dsh-task-manager/context'
+const sameIds = (a: readonly string[], b: readonly string[]): boolean => {
+  const sa = new Set(a); const sb = new Set(b)
+  return sa.size === sb.size && [...sa].every((x) => sb.has(x))
 }
-
-/** Derive a short title from task content: first meaningful line, prefixes stripped. */
-export function autoTitle(content: string): string {
-  const first = content.split(/\n+/).map((line) => line.trim()).find((line) => line !== '')
-  if (first === undefined) return ''
-  const cleaned = first.replace(/^[#>*\-\d.\s]+/, '').trim()
-  const text = cleaned === '' ? first : cleaned
-  return text.length > 40 ? `${text.slice(0, 40)}…` : text
+export function sameDone(a: SidebarDoneState, b: SidebarDoneState): boolean {
+  return sameIds(a.shown, b.shown) && sameIds(a.unread, b.unread)
 }
-
-/** Collapse home directories (`/home/<user>`, `/root`, `/Users/<user>`, `C:\Users\<user>`) to `~`. */
-export function shortPath(path: string): string {
-  const normalized = path.replace(/\\/g, '/')
-  const homeMatch = /^\/home\/[^/]+(?:\/(.*))?$/.exec(normalized)
-  if (homeMatch !== null) {
-    const rest = homeMatch[1] ?? ''
-    return rest === '' ? '~' : `~/${rest}`
-  }
-  const rootMatch = /^\/root(?:\/(.*))?$/.exec(normalized)
-  if (rootMatch !== null) {
-    const rest = rootMatch[1] ?? ''
-    return rest === '' ? '~' : `~/${rest}`
-  }
-  const usersMatch = /^(?:[A-Za-z]:)?\/Users\/[^/]+(?:\/(.*))?$/.exec(normalized)
-  if (usersMatch !== null) {
-    const rest = usersMatch[1] ?? ''
-    return rest === '' ? '~' : `~/${rest}`
-  }
-  return normalized
+export function parseDoneState(value: unknown): SidebarDoneState | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const rec = value as Record<string, unknown>
+  const okArr = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string')
+  return okArr(rec.shown) && okArr(rec.unread) ? { shown: rec.shown, unread: rec.unread } : undefined
 }
-
-/** Short display code for a session id (aligned with the host half). */
-export function shortSessionId(id: string): string {
-  return id.replace(/^session-/, '').slice(0, 8) || id.slice(0, 8)
+export async function loadSidebarDone(): Promise<SidebarDoneState> {
+  const res = await fetch(SIDEBAR_DONE_PATH, { credentials: 'same-origin' })
+  if (!res.ok) throw new Error(`sidebar-done read failed (${res.status})`)
+  const parsed = parseDoneState(await res.json() as unknown)
+  if (parsed === undefined) throw new Error('malformed sidebar-done payload')
+  return parsed
 }
-
-/** Format epoch seconds/ms as localized relative time; returns `—` for <= 0 or invalid values. */
-export function formatRelativeTime(value: number, locale = 'zh', now = Date.now()): string {
-  if (!Number.isFinite(value) || value <= 0) return '—'
-  const ms = value < 1e12 ? value * 1000 : value
-  const diffSec = Math.round((ms - now) / 1000)
-  let rtf: Intl.RelativeTimeFormat
-  try {
-    rtf = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' })
-  } catch {
-    rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' })
-  }
-  const absSec = Math.abs(diffSec)
-  if (absSec < 60) return rtf.format(0, 'second')
-  if (absSec < 3_600) return rtf.format(Math.trunc(diffSec / 60), 'minute')
-  if (absSec < 86_400) return rtf.format(Math.trunc(diffSec / 3_600), 'hour')
-  return rtf.format(Math.trunc(diffSec / 86_400), 'day')
-}
-
-export function formatTimestamp(value: number, locale: string): string {
-  if (!Number.isFinite(value) || value <= 0) return '—'
-  const ms = value < 1e12 ? value * 1000 : value
-  try {
-    return new Date(ms).toLocaleString(locale)
-  } catch {
-    return new Date(ms).toLocaleString()
-  }
-}
-
-export function hasOpenQuestions(task: Pick<Task, 'questions'>): boolean {
-  return (task.questions ?? []).some((item) => item.answer === undefined)
-}
-
-/** Suppress duplicate ReplyBox when AnswerBox already handles open questions. */
-export function shouldShowReplyBox(task: Pick<Task, 'status' | 'questions'>): boolean {
-  return task.status === 'waiting-reply' && !hasOpenQuestions(task)
-}
-
-/** Reset categoryFilter to '' when the selected category no longer exists in tasks. */
-export function resolveCategoryFilter(categoryFilter: string, tasks: readonly Task[]): string {
-  if (categoryFilter === '') return ''
-  if (categoryFilter === UNCATEGORIZED) {
-    return tasks.some((task) => task.category === undefined || task.category === '') ? UNCATEGORIZED : ''
-  }
-  return tasks.some((task) => task.category === categoryFilter) ? categoryFilter : ''
-}
-
-export interface TaskFilterOptions {
-  categoryFilter?: string
-  projectFilter?: string
-  filter?: TaskFilterTab
-}
-
-export interface TaskFilterResult {
-  filtered: Task[]
-  counts: Record<TaskFilterTab, number>
-  todoCount: number
-  hasAnyTasks: boolean
-  isFilteredEmpty: boolean
-}
-
-/** Pure task filtering and scoped facet counts used by TaskView. */
-export function filterTasks(tasks: readonly Task[], options: TaskFilterOptions = {}): TaskFilterResult {
-  const categoryFilter = options.categoryFilter ?? ''
-  const projectFilter = options.projectFilter ?? ''
-  const filter: TaskFilterTab = options.filter ?? 'all'
-
-  const byCategory = categoryFilter === ''
-    ? tasks
-    : categoryFilter === UNCATEGORIZED
-      ? tasks.filter((task) => task.category === undefined || task.category === '')
-      : tasks.filter((task) => task.category === categoryFilter)
-
-  const scoped = projectFilter === ''
-    ? [...byCategory]
-    : projectFilter === UNASSIGNED_PROJECT
-      ? byCategory.filter((task) => task.project === undefined || task.project === '')
-      : byCategory.filter((task) => task.project === projectFilter)
-
-  const isAssigned = (task: Task): boolean => task.project !== undefined && task.project !== ''
-  const hasNextSteps = (task: Task): boolean => (task.nextSteps ?? []).length > 0
-  const isRunning = (task: Task): boolean => task.status === 'in-progress'
-  const isPendingTodo = (task: Task): boolean => hasOpenQuestions(task) || task.status === 'waiting-reply'
-
-  const counts: Record<TaskFilterTab, number> = {
-    all: scoped.length,
-    assigned: scoped.filter(isAssigned).length,
-    questions: scoped.filter(hasOpenQuestions).length,
-    next: scoped.filter(hasNextSteps).length,
-    running: scoped.filter(isRunning).length,
-  }
-  const todoCount = scoped.filter(isPendingTodo).length
-
-  const filtered = scoped.filter((task) => {
-    if (filter === 'assigned') return isAssigned(task)
-    if (filter === 'questions') return hasOpenQuestions(task)
-    if (filter === 'next') return hasNextSteps(task)
-    if (filter === 'running') return isRunning(task)
-    return true
+export async function saveSidebarDone(state: SidebarDoneState): Promise<void> {
+  const res = await fetch(SIDEBAR_DONE_PATH, {
+    method: 'PUT', credentials: 'same-origin',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(state),
   })
-
-  const hasAnyTasks = tasks.length > 0
+  if (!res.ok) throw new Error(`sidebar-done write failed (${res.status})`)
+}
+export interface SaveQueue {
+  enqueue(state: SidebarDoneState, onSaved?: (s: SidebarDoneState) => void, onError?: (err: unknown) => void): void
+  cancel(): void
+}
+export function createSaveQueue(writer: (s: SidebarDoneState) => Promise<void> = saveSidebarDone): SaveQueue {
+  let inFlight = false; let cancelled = false
+  let pending: { state: SidebarDoneState; onSaved?: (s: SidebarDoneState) => void; onError?: (e: unknown) => void } | undefined
+  const drain = async (): Promise<void> => {
+    if (inFlight) return; inFlight = true
+    try {
+      while (!cancelled && pending !== undefined) {
+        const next = pending; pending = undefined
+        try { await writer(next.state); if (!cancelled) next.onSaved?.(next.state) }
+        catch (err) { if (!cancelled) next.onError?.(err) }
+      }
+    } finally { inFlight = false }
+  }
   return {
-    filtered,
-    counts,
-    todoCount,
-    hasAnyTasks,
-    isFilteredEmpty: hasAnyTasks && filtered.length === 0,
+    enqueue(state, onSaved, onError) { if (!cancelled) { pending = { state, onSaved, onError }; void drain() } },
+    cancel() { cancelled = true; pending = undefined },
   }
 }
 
-export interface ProjectGroup {
-  key: string
-  isUnassigned: boolean
-  tasks: Task[]
-  total: number
-  active: number
-  openQuestions: number
-  inProgress: number
-  waitingCheck: number
-  problem: number
-  done: number
-  latestUpdatedAt: number
-  newestTask?: Task
+// --- Shared Task-Title Store (links TaskPanel -> SidebarBar without polling duplication) ---
+let sharedTaskTitles: ReadonlyMap<SessionId, string> = new Map()
+const taskTitleListeners = new Set<() => void>()
+export function publishTasks(tasks: readonly TaskRecord[]): void {
+  sharedTaskTitles = buildSessionTaskMap(tasks)
+  for (const cb of taskTitleListeners) cb()
+}
+export function getSharedTaskTitles(): ReadonlyMap<SessionId, string> { return sharedTaskTitles }
+export function subscribeSharedTaskTitles(cb: () => void): () => void {
+  taskTitleListeners.add(cb); return () => { taskTitleListeners.delete(cb) }
+}
+const sidebarAckListeners = new Set<(sessionId: SessionId) => void>()
+export function notifySidebarAck(sessionId: SessionId): void {
+  for (const cb of sidebarAckListeners) cb(sessionId)
+}
+export function subscribeSidebarAck(cb: (sessionId: SessionId) => void): () => void {
+  sidebarAckListeners.add(cb); return () => { sidebarAckListeners.delete(cb) }
+}
+export function resetSharedTaskTitles(): void { sharedTaskTitles = new Map(); taskTitleListeners.clear(); sidebarAckListeners.clear() }
+
+// --- Task Filtering, PollGuard, and API Helpers ---
+export function openQuestions(task: Pick<TaskRecord, 'questions'>): TaskQuestion[] {
+  return (task.questions ?? []).filter((q) => q.answer === undefined)
+}
+export function isWaitingReply(task: Pick<TaskRecord, 'status' | 'questions'>): boolean {
+  return task.status === 'waiting' || openQuestions(task).length > 0
+}
+export function isUnreadDone(task: Pick<TaskRecord, 'status' | 'acknowledged'>): boolean {
+  return task.status === 'done' && !task.acknowledged
+}
+const EMPTY_READY_GOALS: ReadonlySet<string> = new Set()
+const GATE_STATE_ORDER: Record<GateGoalState, number> = { ready: 0, rejected: 1, pending: 2, accepted: 3 }
+
+function readyGoalKey(project: string, goalId: string): string {
+  return `${project}\0${goalId}`
 }
 
-/**
- * Group tasks for ProjectList: incorporates server-computed `projects` summaries
- * AND preserves GUI-created tasks without `task.project` under UNASSIGNED_PROJECT.
- */
-export function buildProjectGroups(
-  tasks: readonly Task[],
-  serverProjects: readonly ProjectSummary[] = [],
-): ProjectGroup[] {
-  const assignedMap = new Map<string, Task[]>()
-  const unassignedTasks: Task[] = []
-  const unassignedDirs = new Set<string>()
+function evaluateGateGoalState(
+  gate: AcceptanceGate, goalId: string, goalTasks: readonly TaskRecord[],
+): { state: GateGoalState; decisionNote?: string } {
+  const dec = gate.decisions[goalId]
+  const done = goalTasks.length > 0 && goalTasks.every((t) => t.status === 'done')
+  if (dec?.verdict === 'accepted' && done) return { state: 'accepted', ...(dec.note ? { decisionNote: dec.note } : {}) }
+  if (dec?.verdict === 'rejected') return { state: 'rejected', ...(dec.note ? { decisionNote: dec.note } : {}) }
+  if (done) return { state: 'ready' }
+  return { state: 'pending' }
+}
 
-  for (const task of tasks) {
-    const proj = task.project?.trim() ?? ''
-    if (proj === '') {
-      unassignedTasks.push(task)
-      if (task.directory.trim() !== '') unassignedDirs.add(task.directory.trim())
-    } else {
-      const list = assignedMap.get(proj)
-      if (list === undefined) assignedMap.set(proj, [task])
-      else list.push(task)
+export function collectPendingAcceptanceGates(
+  tasks: readonly TaskRecord[], graphs: readonly ProjectGraph[] = [], project = '',
+): PendingAcceptanceGate[] {
+  const out: PendingAcceptanceGate[] = []
+  for (const graph of graphs) {
+    if (project !== '' && graph.project !== project) continue
+    const projTasks = tasks.filter((t) => t.project === graph.project || t.directory === graph.project)
+    const goalMap = new Map(graph.goals.map((g) => [g.id, g]))
+    const sortedGates = [...graph.gates].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+    for (const gate of sortedGates) {
+      const readyGoalIds: string[] = []
+      const acceptedGoalIds: string[] = []
+      const rejectedGoalIds: string[] = []
+      const pendingGoalIds: string[] = []
+      const goals: AcceptanceGateGoalItem[] = []
+      for (const gid of gate.goalIds) {
+        const goalTasks = projTasks.filter((t) => t.goalId === gid).sort((a, b) => b.updatedAt - a.updatedAt)
+        const { state, decisionNote } = evaluateGateGoalState(gate, gid, goalTasks)
+        if (state === 'ready') readyGoalIds.push(gid)
+        else if (state === 'accepted') acceptedGoalIds.push(gid)
+        else if (state === 'rejected') rejectedGoalIds.push(gid)
+        else pendingGoalIds.push(gid)
+        const goalNode = goalMap.get(gid)
+        const primaryTask = goalTasks.find((x) => x.execSessionId) ?? goalTasks[0]
+        goals.push({
+          goalId: gid,
+          goalTitle: goalNode?.title ?? gid,
+          ...(goalNode?.batch ? { batch: goalNode.batch } : {}),
+          state,
+          ...(decisionNote ? { decisionNote } : {}),
+          tasks: goalTasks,
+          ...(primaryTask?.execSessionId ? { primaryExecSessionId: primaryTask.execSessionId } : {}),
+          ...(primaryTask?.model ? { primaryModel: primaryTask.model } : {}),
+        })
+      }
+      if (readyGoalIds.length === 0) continue
+      goals.sort((a, b) => GATE_STATE_ORDER[a.state] - GATE_STATE_ORDER[b.state])
+      out.push({
+        key: `${graph.project}::${gate.id}`,
+        project: graph.project,
+        gate,
+        goals,
+        readyGoalIds,
+        acceptedGoalIds,
+        rejectedGoalIds,
+        pendingGoalIds,
+      })
     }
   }
+  return out
+}
 
-  const serverByProject = new Map<string, ProjectSummary>()
-  for (const summary of serverProjects) {
-    const key = summary.project.trim()
-    if (key !== '') serverByProject.set(key, summary)
+export function readyGoalKeysFromGraphs(
+  tasks: readonly TaskRecord[], graphs: readonly ProjectGraph[] = [],
+): ReadonlySet<string> {
+  if (graphs.length === 0) return EMPTY_READY_GOALS
+  const keys = new Set<string>()
+  for (const item of collectPendingAcceptanceGates(tasks, graphs)) {
+    for (const gid of item.readyGoalIds) keys.add(readyGoalKey(item.project, gid))
   }
+  return keys
+}
 
-  const makeGroupFromTasks = (key: string, list: Task[], isUnassigned: boolean, summary?: ProjectSummary): ProjectGroup => {
-    let latestUpdatedAt = summary?.latestUpdatedAt ?? 0
-    let newestTask: Task | undefined
-    let inProgress = 0
-    let waitingCheck = 0
-    let problem = 0
-    let done = 0
-    let active = 0
-    let openQuestions = 0
-    for (const task of list) {
-      if (task.status !== 'done') active += 1
-      if (task.status === 'in-progress') inProgress += 1
-      else if (task.status === 'waiting-check') waitingCheck += 1
-      else if (task.status === 'problem') problem += 1
-      else if (task.status === 'done') done += 1
-      openQuestions += (task.questions ?? []).filter((q) => q.answer === undefined).length
-      if (newestTask === undefined || task.updatedAt > newestTask.updatedAt) newestTask = task
-      if (task.updatedAt > latestUpdatedAt) latestUpdatedAt = task.updatedAt
-    }
-    return {
-      key,
-      isUnassigned,
-      tasks: list,
-      total: list.length,
-      active,
-      openQuestions,
-      inProgress,
-      waitingCheck,
-      problem,
-      done,
-      latestUpdatedAt,
-      newestTask,
-    }
-  }
-
-  const rows: ProjectGroup[] = []
-  for (const [key, list] of assignedMap.entries()) {
-    rows.push(makeGroupFromTasks(key, list, false, serverByProject.get(key)))
-  }
-
-  for (const [key, summary] of serverByProject.entries()) {
-    if (assignedMap.has(key) || unassignedDirs.has(key)) continue
-    rows.push({
-      key,
-      isUnassigned: false,
-      tasks: [],
-      total: summary.total,
-      active: summary.active,
-      openQuestions: summary.openQuestions,
-      inProgress: 0,
-      waitingCheck: summary.waitingCheck,
-      problem: summary.problem,
-      done: summary.done,
-      latestUpdatedAt: summary.latestUpdatedAt,
+export function linkedGatesForTask(
+  task: TaskRecord, tasks: readonly TaskRecord[], graphs: readonly ProjectGraph[] = [],
+): TaskGateLink[] {
+  if (!task.goalId || graphs.length === 0) return []
+  const proj = task.project || task.directory
+  const graph = graphs.find((g) => g.project === proj || g.project === task.directory)
+  if (!graph) return []
+  const goalTasks = tasks.filter((t) => (t.project === graph.project || t.directory === graph.project) && t.goalId === task.goalId)
+  const goalTitle = graph.goals.find((g) => g.id === task.goalId)?.title ?? task.goalId
+  const out: TaskGateLink[] = []
+  for (const gate of [...graph.gates].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))) {
+    if (!gate.goalIds.includes(task.goalId)) continue
+    const { state, decisionNote } = evaluateGateGoalState(gate, task.goalId, goalTasks)
+    out.push({
+      key: `${graph.project}::${gate.id}`,
+      project: graph.project,
+      gate,
+      goalId: task.goalId,
+      goalTitle,
+      state,
+      ...(decisionNote ? { decisionNote } : {}),
     })
   }
+  return out.sort((a, b) => GATE_STATE_ORDER[a.state] - GATE_STATE_ORDER[b.state])
+}
 
-  if (unassignedTasks.length > 0) {
-    rows.push(makeGroupFromTasks(UNASSIGNED_PROJECT, unassignedTasks, true))
+export function isAwaitingAcceptance(
+  task: Pick<TaskRecord, 'status' | 'acknowledged'> & Partial<Pick<TaskRecord, 'project' | 'directory' | 'goalId'>>,
+  readyGoalKeys?: ReadonlySet<string>,
+): boolean {
+  if (task.status !== 'done') return false
+  if (!task.acknowledged) return true
+  if (!readyGoalKeys || readyGoalKeys.size === 0 || !task.goalId) return false
+  const proj = task.project || task.directory || ''
+  return readyGoalKeys.has(readyGoalKey(proj, task.goalId))
+}
+export function filterTasks(
+  tasks: readonly TaskRecord[], opts: { status?: FilterTab; project?: string; graphs?: readonly ProjectGraph[] } = {},
+): { filtered: TaskRecord[]; counts: Record<FilterTab, number>; readyGoalKeys: ReadonlySet<string> } {
+  const proj = opts.project ?? ''
+  const scoped = (proj === '' ? [...tasks] : tasks.filter((t) => t.project === proj || t.directory === proj))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+  const readyGoalKeys = opts.graphs && opts.graphs.length > 0 ? readyGoalKeysFromGraphs(tasks, opts.graphs) : EMPTY_READY_GOALS
+  const counts: Record<FilterTab, number> = {
+    all: scoped.length, queued: 0, running: 0, waiting: 0, awaitingAcceptance: 0, paused: 0, done: 0, failed: 0,
   }
-
-  rows.sort((a, b) => {
-    if (b.latestUpdatedAt !== a.latestUpdatedAt) return b.latestUpdatedAt - a.latestUpdatedAt
-    if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1
-    return a.key.localeCompare(b.key)
+  for (const t of scoped) {
+    if (t.status !== 'waiting') counts[t.status] += 1
+    if (isWaitingReply(t)) counts.waiting += 1
+    if (isAwaitingAcceptance(t, readyGoalKeys)) counts.awaitingAcceptance += 1
+  }
+  const tab = opts.status ?? 'all'
+  const filtered = tab === 'all'
+    ? scoped
+    : tab === 'waiting'
+      ? scoped.filter((t) => isWaitingReply(t))
+      : tab === 'awaitingAcceptance'
+        ? scoped.filter((t) => isAwaitingAcceptance(t, readyGoalKeys))
+        : scoped.filter((t) => t.status === tab)
+  return { filtered, counts, readyGoalKeys }
+}
+export function shortModelName(route: string): string {
+  const trimmed = route.trim()
+  const idx = trimmed.indexOf('/')
+  if (idx < 0) return trimmed
+  const rest = trimmed.slice(idx + 1)
+  const slash = rest.lastIndexOf('/')
+  return slash >= 0 ? rest.slice(slash + 1) : rest
+}
+export function nextEscalatedModel(task: Pick<TaskRecord, 'model' | 'escalationIndex'>, ladder: readonly string[]): string | undefined {
+  if (ladder.length === 0) return task.model
+  const curIdx = task.model ? ladder.indexOf(task.model) : -1
+  const baseIdx = curIdx >= 0 ? curIdx : (task.escalationIndex ?? 0)
+  return ladder[Math.min(baseIdx + 1, ladder.length - 1)]
+}
+export function shortPath(p: string): string {
+  const parts = p.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean)
+  return parts.length <= 2 ? (parts.join('/') || p) : parts.slice(-2).join('/')
+}
+export function formatRelativeTime(ts: number, locale: LocaleId, now = Date.now()): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '—'
+  const ms = ts < 1e12 ? ts * 1000 : ts
+  const diffSec = Math.round((ms - now) / 1000)
+  const abs = Math.abs(diffSec)
+  const rtf = new Intl.RelativeTimeFormat(locale === 'en' ? 'en' : 'zh-CN', { numeric: 'auto' })
+  if (abs < 60) return rtf.format(0, 'second')
+  if (abs < 3600) return rtf.format(Math.trunc(diffSec / 60), 'minute')
+  if (abs < 86400) return rtf.format(Math.trunc(diffSec / 3600), 'hour')
+  return rtf.format(Math.trunc(diffSec / 86400), 'day')
+}
+export class ApiError extends Error {
+  readonly status: number; readonly code?: string
+  constructor(status: number, message: string, code?: string) { super(message); this.status = status; this.code = code }
+}
+export function parseApiError(status: number, payload: unknown): ApiError {
+  if (typeof payload === 'object' && payload !== null) {
+    const r = payload as Record<string, unknown>
+    const code = typeof r.code === 'string' ? r.code : undefined
+    const msg = typeof r.error === 'string' ? r.error : typeof r.message === 'string' ? r.message : `HTTP ${status}`
+    return new ApiError(status, msg, code)
+  }
+  return new ApiError(status, typeof payload === 'string' && payload ? payload : `HTTP ${status}`)
+}
+export async function apiJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    credentials: 'same-origin',
+    ...init,
+    headers: init.body !== undefined ? { 'content-type': 'application/json', ...(init.headers ?? {}) } : init.headers,
   })
-  return rows
+  const text = await res.text()
+  let parsed: unknown = undefined
+  if (text) { try { parsed = JSON.parse(text) as unknown } catch { parsed = text } }
+  if (!res.ok) throw parseApiError(res.status, parsed)
+  return parsed as T
 }
-
-export interface NewTaskFormInput {
-  content: string
-  runMode: RunMode
-  directory: string
-  worktreeBranch: string
-  worktreePath: string
-}
-
-export type NewTaskValidationErrorKey =
-  | 'validationContentRequired'
-  | 'validationDirectoryRequired'
-  | 'validationDirectoryAbsolute'
-  | 'validationBranchRequired'
-  | 'validationBranchInvalid'
-  | 'validationWorktreeRequired'
-
-function isAbsolutePath(value: string): boolean {
-  return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
-}
-
-function isValidGitBranchName(value: string): boolean {
-  if (value === '' || /\s/.test(value) || value.startsWith('-')) return false
-  if (value.startsWith('/') || value.endsWith('/') || value.startsWith('.') || value.endsWith('.')) return false
-  if (value.includes('..') || value.includes('//') || value.includes('@{') || value.endsWith('.lock')) return false
-  if (/[\u0000-\u001f\u007f~^:?*[\\]/.test(value)) return false
-  return true
-}
-
-/** Validate NewTaskDialog inputs before submitting to `/create`. */
-export function validateNewTaskForm(input: NewTaskFormInput): NewTaskValidationErrorKey | null {
-  if (input.content.trim() === '') return 'validationContentRequired'
-  if (input.runMode === 'cwd') {
-    const dir = input.directory.trim()
-    if (dir === '') return 'validationDirectoryRequired'
-    if (!isAbsolutePath(dir)) return 'validationDirectoryAbsolute'
-  } else if (input.runMode === 'new-worktree') {
-    const dir = input.directory.trim()
-    if (dir === '') return 'validationDirectoryRequired'
-    if (!isAbsolutePath(dir)) return 'validationDirectoryAbsolute'
-    const branch = input.worktreeBranch.trim()
-    if (branch === '') return 'validationBranchRequired'
-    if (!isValidGitBranchName(branch)) return 'validationBranchInvalid'
-  } else if (input.runMode === 'existing-worktree') {
-    if (input.worktreePath.trim() === '') return 'validationWorktreeRequired'
-  }
-  return null
-}
-
-export interface BuildCreatePayloadInput extends NewTaskFormInput {
-  title: string
-  needsFinalReview: boolean
-  situation: '' | TaskSituation
-  sessionId?: string
-  context?: Pick<ContextInfo, 'repoRoot' | 'currentDir'>
-}
-
-/** Build `/create` payload; always supplies target repo `directory` for `new-worktree`. */
-export function buildCreatePayload(input: BuildCreatePayloadInput): Record<string, unknown> {
-  const payload: Record<string, unknown> = {
-    title: input.title.trim(),
-    content: input.content,
-    runMode: input.runMode,
-    needsFinalReview: input.needsFinalReview,
-    ...(input.sessionId !== undefined && input.sessionId !== '' ? { sessionId: input.sessionId } : {}),
-    ...(input.situation === '' ? {} : { situation: input.situation }),
-  }
-  if (input.runMode === 'cwd') {
-    payload.directory = input.directory.trim()
-  } else if (input.runMode === 'new-worktree') {
-    const explicit = input.directory.trim()
-    const fallback = (input.context?.repoRoot ?? input.context?.currentDir ?? '').trim()
-    payload.directory = explicit !== '' ? explicit : fallback
-    payload.worktreeBranch = input.worktreeBranch.trim()
-  } else {
-    payload.worktreePath = input.worktreePath.trim()
-  }
-  return payload
-}
-
-/** Wrap sanitized markdown HTML tables in a horizontal scroll container. */
-export function wrapMarkdownTables(html: string): string {
-  return html.replace(/<table\b[\s\S]*?<\/table>/gi, (table) => `<div class="dsh-taskm-table-wrap">${table}</div>`)
-}
-
 export interface PollGuard {
-  begin(): { seq: number; controller: AbortController }
-  invalidate(): number
-  isCurrent(seq: number, signal: AbortSignal): boolean
+  begin(): { seq: number; controller: AbortController }; invalidate(): number; isCurrent(seq: number, signal: AbortSignal): boolean
 }
-
-/** Monotonic sequence + AbortController guard so stale polls never overwrite mutations. */
 export function createPollGuard(): PollGuard {
-  let seq = 0
-  let active: AbortController | null = null
+  let seq = 0; let active: AbortController | null = null
   return {
-    begin() {
-      seq += 1
-      active?.abort()
-      const controller = new AbortController()
-      active = controller
-      return { seq, controller }
-    },
-    invalidate() {
-      seq += 1
-      active?.abort()
-      active = null
-      return seq
-    },
-    isCurrent(token: number, signal: AbortSignal) {
-      return token === seq && !signal.aborted
-    },
+    begin() { seq += 1; active?.abort(); active = new AbortController(); return { seq, controller: active } },
+    invalidate() { seq += 1; active?.abort(); active = null; return seq },
+    isCurrent(token, signal) { return token === seq && !signal.aborted },
   }
 }
 
-export function statusLabel(t: Translate, status: Status): string {
-  const key = `status${status.split('-').map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join('')}`
-  return t(key)
-}
+// --- Safe Markdown Block & Inline AST Parser (ZERO dangerouslySetInnerHTML) ---
+export type MdInline =
+  | { type: 'text'; text: string }
+  | { type: 'code'; text: string }
+  | { type: 'bold'; text: string }
+  | { type: 'link'; text: string; href: string }
+export type MdBlock =
+  | { type: 'heading'; level: 1 | 2 | 3 | 4; inlines: MdInline[] }
+  | { type: 'code'; lang?: string; code: string }
+  | { type: 'ul'; items: MdInline[][] }
+  | { type: 'ol'; items: MdInline[][] }
+  | { type: 'table'; headers: MdInline[][]; rows: MdInline[][][] }
+  | { type: 'paragraph'; inlines: MdInline[] }
 
-export function runModeLabel(t: Translate, mode: RunMode): string {
-  if (mode === 'cwd') return t('runCwd')
-  if (mode === 'new-worktree') return t('runNewWorktree')
-  return t('runExistingWorktree')
+export function isSafeHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (trimmed === '' || /[\u0000-\u001f\u007f]/.test(trimmed) || trimmed.startsWith('//')) return null
+  try {
+    const url = new URL(trimmed)
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null
+  } catch {
+    return null
+  }
+}
+export function parseInline(text: string): MdInline[] {
+  const out: MdInline[] = []
+  const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(([^)\s]+)\)/g
+  let last = 0; let m: RegExpExecArray | null
+  const pushText = (s: string): void => {
+    if (!s) return
+    const prev = out[out.length - 1]
+    if (prev?.type === 'text') prev.text += s
+    else out.push({ type: 'text', text: s })
+  }
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) pushText(text.slice(last, m.index))
+    if (m[1] !== undefined) out.push({ type: 'code', text: m[1] })
+    else if (m[2] !== undefined) out.push({ type: 'bold', text: m[2] })
+    else if (m[3] !== undefined && m[4] !== undefined) {
+      const href = isSafeHttpUrl(m[4])
+      if (href !== null) out.push({ type: 'link', text: m[3], href })
+      else pushText(m[3])
+    }
+    last = re.lastIndex
+  }
+  if (last < text.length) pushText(text.slice(last))
+  return out.length > 0 ? out : [{ type: 'text', text }]
+}
+function splitTableCells(line: string): string[] {
+  const trimmed = line.trim()
+  const inner = trimmed.replace(/^\|/, '').replace(/\|$/, '')
+  return inner.split('|').map((c) => c.trim())
+}
+function isTableSeparator(line: string): boolean {
+  if (!line.includes('-')) return false
+  const cells = splitTableCells(line)
+  return cells.length >= 2 && cells.every((c) => /^:?-{3,}:?$/.test(c))
+}
+function isTableStart(lines: readonly string[], idx: number): boolean {
+  const cur = lines[idx]
+  const next = lines[idx + 1]
+  if (cur === undefined || next === undefined) return false
+  return cur.includes('|') && isTableSeparator(next)
+}
+export function parseMarkdown(source: string): MdBlock[] {
+  const src = source.replace(/\r\n?/g, '\n').split('\n')
+  const blocks: MdBlock[] = []
+  let i = 0
+  while (i < src.length) {
+    const line = src[i]!
+    if (line.trim() === '') { i += 1; continue }
+    if (isTableStart(src, i)) {
+      const headers = splitTableCells(line).map((c) => parseInline(c))
+      const colCount = headers.length
+      i += 2
+      const rows: MdInline[][][] = []
+      while (i < src.length && src[i]!.trim() !== '' && src[i]!.includes('|')) {
+        const rawCells = splitTableCells(src[i]!)
+        const padded = Array.from({ length: colCount }, (_, ci) => parseInline(rawCells[ci] ?? ''))
+        rows.push(padded)
+        i += 1
+      }
+      blocks.push({ type: 'table', headers, rows })
+      continue
+    }
+    const fence = /^```([a-zA-Z0-9_-]*)/.exec(line.trim())
+    if (fence !== null) {
+      const lang = fence[1] || undefined; const code: string[] = []; i += 1
+      while (i < src.length && !src[i]!.trim().startsWith('```')) { code.push(src[i]!); i += 1 }
+      if (i < src.length) i += 1
+      blocks.push({ type: 'code', ...(lang ? { lang } : {}), code: code.join('\n') })
+      continue
+    }
+    const hd = /^(#{1,4})\s+(.+)$/.exec(line.trim())
+    if (hd !== null) {
+      blocks.push({ type: 'heading', level: hd[1]!.length as 1 | 2 | 3 | 4, inlines: parseInline(hd[2]!) })
+      i += 1; continue
+    }
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items: MdInline[][] = []
+      while (i < src.length && /^\s*[-*+]\s+/.test(src[i]!)) { items.push(parseInline(src[i]!.replace(/^\s*[-*+]\s+/, ''))); i += 1 }
+      blocks.push({ type: 'ul', items }); continue
+    }
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      const items: MdInline[][] = []
+      while (i < src.length && /^\s*\d+[.)]\s+/.test(src[i]!)) { items.push(parseInline(src[i]!.replace(/^\s*\d+[.)]\s+/, ''))); i += 1 }
+      blocks.push({ type: 'ol', items }); continue
+    }
+    const para: string[] = []
+    while (i < src.length && src[i]!.trim() !== '' && !isTableStart(src, i) && !/^```|^#{1,4}\s+|^\s*(?:[-*+]|\d+[.)])\s+/.test(src[i]!)) {
+      para.push(src[i]!); i += 1
+    }
+    blocks.push({ type: 'paragraph', inlines: parseInline(para.join(' ')) })
+  }
+  return blocks
 }

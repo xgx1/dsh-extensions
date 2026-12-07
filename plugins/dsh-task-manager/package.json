@@ -1,7 +1,7 @@
 {
   "name": "dsh-task-manager",
-  "version": "0.7.0",
-  "description": "DSH web GUI task manager, Rust-core edition: the whole scheduling policy (6-state cards, worktree allocation, identity-checked reports, final review, reconcile, two-layer manager routing, HTTP routes and the 14 task tools) runs in one Rust stdio process; TypeScript keeps only the DSH boundary (sessions, agents, workspaces, routes, tools).",
+  "version": "0.8.0",
+  "description": "DSH unified task manager, Rust-core edition: 5-state tasks, two-layer manager routing, 7 role-filtered tools, 10 HTTP routes, sidebar done-state persistence, and interrupted-session resume run in one Rust stdio process; TypeScript keeps only the thin DSH host boundary and React UI.",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/types/index.d.ts",
@@ -24,6 +24,9 @@
   "files": [
     "lib",
     "src",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "rust/src",
     "cordis.patch.yml",
     "README.md"
   ],
@@ -35,9 +38,13 @@
     "client": {
       "platform": "web",
       "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-ui-sidebar"
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-session-status",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
   },
@@ -46,7 +53,15 @@
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "link:../../../deepseek-harness-dev/vendor/cordis",
+    "@deepseek-ai/dsh-api-session-controller": "link:../../../deepseek-harness-dev/packages/api/session-controller",
+    "@deepseek-ai/dsh-client-locale": "link:../../../deepseek-harness-dev/packages/client/locale",
+    "@deepseek-ai/dsh-client-ui-conversation": "link:../../../deepseek-harness-dev/packages/client/ui-conversation",
+    "@deepseek-ai/dsh-client-ui-session": "link:../../../deepseek-harness-dev/packages/client/ui-session",
+    "@deepseek-ai/dsh-client-ui-session-status": "link:../../../deepseek-harness-dev/packages/client/ui-session-status",
+    "@deepseek-ai/dsh-client-ui-sidebar": "link:../../../deepseek-harness-dev/packages/client/ui-sidebar",
+    "@deepseek-ai/dsh-client-ui-workspace": "link:../../../deepseek-harness-dev/packages/client/ui-workspace",
     "@deepseek-ai/dsh-llm": "link:../../../deepseek-harness-dev/packages/llm/llm",
+    "@deepseek-ai/dsh-session": "link:../../../deepseek-harness-dev/packages/core/session",
     "@deepseek-ai/dsh-tools": "link:../../../deepseek-harness-dev/packages/core/tools",
     "@types/node": "^22.20.0",
     "@types/react": "~18.3.1",
@@ -58,7 +73,7 @@
     "vitest": "^4.1.8"
   },
   "scripts": {
-    "build": "tsdown",
+    "build": "tsdown && cargo build --release --manifest-path rust/Cargo.toml",
     "typecheck": "tsc --noEmit --pretty false",
     "test": "vitest run",
     "rust:build": "cargo build --manifest-path rust/Cargo.toml --release",

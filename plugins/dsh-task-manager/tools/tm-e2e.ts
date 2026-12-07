@@ -1,12 +1,6 @@
 /**
- * dsh-task-manager 端到端冒烟工具（2026-11-26）：对一个**运行中**的 DSH web 实例
- * 跑 create → list → set-status(done) → delete 全链路，任一步不符预期就非零退出。
- *
- * 用法（不需要编译，Node 直接跑 TS）：
- *   node --experimental-strip-types tools/tm-e2e.ts [baseUrl]
- *   DSH_WEB_TOKEN=<token> node ...            # 默认读 ~/.dsh-dev/.web-token
- *
- * 只碰自己建的那张卡：失败时尽力删掉，不留下垃圾，也不动别人的任务。
+ * dsh-task-manager v0.8.0 live HTTP smoke test against a running DSH web instance.
+ * Usage: node --experimental-strip-types tools/tm-e2e.ts [baseUrl]
  */
 import { readFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -15,91 +9,83 @@ import { join } from 'node:path'
 const BASE = process.argv[2] ?? process.env['DSH_E2E_BASE'] ?? 'http://127.0.0.1:3081'
 const TOKEN_FILE = process.env['DSH_E2E_TOKEN_FILE'] ?? join(homedir(), '.dsh-dev', '.web-token')
 
-/** 断言的失败详情：把实际拿到的响应当证据打出来。 */
 class Failed extends Error {}
+const step = (text: string): void => { console.log(`  ✓ ${text}`) }
 
-/** 打印一步结果（成功的路径也要留痕，人看日志就知道走到哪了）。 */
-function step(text: string): void {
-  console.log(`  ✓ ${text}`)
-}
-
-/** 取 token：环境变量优先，否则读实例的 token 文件。 */
 async function readToken(): Promise<string> {
   const env = process.env['DSH_WEB_TOKEN']
   if (env !== undefined && env !== '') return env
-  try {
-    return (await readFile(TOKEN_FILE, 'utf8')).trim()
-  } catch {
-    throw new Failed(`找不到 token：设 DSH_WEB_TOKEN，或把实例 token 放到 ${TOKEN_FILE}`)
+  try { return (await readFile(TOKEN_FILE, 'utf8')).trim() } catch {
+    throw new Failed(`找不到 token：设 DSH_WEB_TOKEN 或放到 ${TOKEN_FILE}`)
   }
 }
 
-/** 用 ?token= 换会话 cookie；返回可直接放进请求头的 `name=value`。 */
 async function login(token: string): Promise<string> {
   const res = await fetch(`${BASE}/?token=${encodeURIComponent(token)}`, { redirect: 'manual' })
-  const cookie = res.headers.get('set-cookie') ?? ''
-  const pair = cookie.split(';')[0]?.trim() ?? ''
-  if (pair === '') throw new Failed(`登录没拿到 cookie（${res.status}）；token 过期或实例不在 ${BASE}`)
+  const pair = (res.headers.get('set-cookie') ?? '').split(';')[0]?.trim() ?? ''
+  if (pair === '') throw new Failed(`登录失败（${res.status}）`)
   return pair
 }
 
-/** 带 cookie 调一个插件路由，返回解析后的 JSON。 */
-async function call(cookie: string, path: string, body?: unknown): Promise<{ status: number; body: unknown }> {
+async function call(cookie: string, method: string, path: string, body?: unknown, expectedStatus = 200): Promise<unknown> {
   const res = await fetch(`${BASE}/plugins/dsh-task-manager/${path}`, {
-    method: body === undefined ? 'GET' : 'POST',
+    method,
     headers: { cookie, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
   const text = await res.text()
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    parsed = text
-  }
-  if (res.status !== 200) throw new Failed(`${path} → ${res.status} ${text.slice(0, 300)}`)
-  return { status: res.status, body: parsed }
-}
-
-/** 列表里的任务 id。 */
-async function listIds(cookie: string): Promise<string[]> {
-  const { body } = await call(cookie, 'state')
-  const tasks = (body as { tasks?: Array<{ id?: unknown }> }).tasks ?? []
-  return tasks.map((task) => (typeof task.id === 'string' ? task.id : '')).filter((id) => id !== '')
+  let parsed: unknown = text
+  try { parsed = JSON.parse(text) } catch {}
+  if (res.status !== expectedStatus) throw new Failed(`${method} /${path} -> ${res.status} (want ${expectedStatus}): ${text.slice(0, 300)}`)
+  return parsed
 }
 
 async function main(): Promise<void> {
   const cookie = await login(await readToken())
   step(`登录 ${BASE}`)
 
-  const title = `e2e-${new Date().toISOString()}`
-  const created = (await call(cookie, 'create', {
-    title, content: '端到端冒烟：建一张卡走完整个链路，跑完自己删掉。', runMode: 'cwd', directory: tmpdir(),
-  })).body as { id?: unknown; title?: unknown }
-  const id = typeof created.id === 'string' ? created.id : ''
-  if (id === '') throw new Failed(`create 没回任务 id：${JSON.stringify(created)}`)
-  step(`create → ${id}`)
+  const ctx = await call(cookie, 'GET', 'context') as { defaultDirectory?: string }
+  if (!ctx.defaultDirectory) throw new Failed('context 缺少 defaultDirectory')
+  step(`GET /context -> ${ctx.defaultDirectory}`)
+
+  const created = await call(cookie, 'POST', 'tasks', {
+    title: `e2e-${Date.now()}`,
+    content: 'v0.8 端到端冒烟任务（自动清理）',
+    project: tmpdir(),
+    runMode: 'cwd',
+  }, 201) as { id?: string; status?: string }
+  const id = created.id ?? ''
+  if (!id || created.status !== 'queued') throw new Failed(`POST /tasks 异常: ${JSON.stringify(created)}`)
+  step(`POST /tasks -> ${id}`)
 
   let deleted = false
   try {
-    if (!(await listIds(cookie)).includes(id)) throw new Failed(`list 里没有刚建的 ${id}`)
-    step('list 能看到它')
+    const state = await call(cookie, 'GET', 'state') as { tasks?: Array<{ id: string }> }
+    if (!(state.tasks ?? []).some((t) => t.id === id)) throw new Failed('GET /state 未找到新建任务')
+    step('GET /state 命中任务')
 
-    const done = (await call(cookie, 'set-status', { id, status: 'done' })).body as { status?: unknown }
-    if (done.status !== 'done') throw new Failed(`set-status 没生效：${JSON.stringify(done)}`)
-    step('set-status(done) 已生效')
+    const done = await call(cookie, 'POST', 'status', { taskId: id, action: 'done' }) as { ok?: boolean; task?: { status?: string; acknowledged?: boolean } }
+    if (!done.ok || done.task?.status !== 'done' || !done.task?.acknowledged) throw new Failed(`POST /status(done) 异常: ${JSON.stringify(done)}`)
+    step('POST /status(done) 生效')
 
-    const removed = (await call(cookie, 'delete', { id })).body as { taskId?: unknown }
+    const sdBefore = await call(cookie, 'GET', 'sidebar-done') as { shown: string[]; unread: string[] }
+    await call(cookie, 'PUT', 'sidebar-done', { shown: [...sdBefore.shown, 'e2e-smoke-sid'], unread: [...sdBefore.unread, 'e2e-smoke-sid'] })
+    const sdAfter = await call(cookie, 'GET', 'sidebar-done') as { shown: string[]; unread: string[] }
+    if (!sdAfter.shown.includes('e2e-smoke-sid')) throw new Failed('PUT /sidebar-done 未持久化')
+    await call(cookie, 'PUT', 'sidebar-done', sdBefore)
+    step('GET/PUT /sidebar-done 持久化并恢复')
+
+    await call(cookie, 'POST', 'reconcile', {})
+    step('POST /reconcile 通过')
+
+    const removed = await call(cookie, 'POST', 'status', { taskId: id, action: 'delete' }) as { ok?: boolean; deletedId?: string }
     deleted = true
-    if (removed.taskId !== id) throw new Failed(`delete 回了别的东西：${JSON.stringify(removed)}`)
-    if ((await listIds(cookie)).includes(id)) throw new Failed(`delete 之后 list 里还有 ${id}`)
-    step('delete 之后列表里没有了')
+    if (!removed.ok || removed.deletedId !== id) throw new Failed(`delete 异常: ${JSON.stringify(removed)}`)
+    step('POST /status(delete) 清理完毕')
   } finally {
-    // 中途失败也要收拾干净；这一步自己失败不再掩盖真正的失败原因。
-    if (!deleted) await call(cookie, 'delete', { id }).catch(() => undefined)
+    if (!deleted) await call(cookie, 'POST', 'status', { taskId: id, action: 'delete' }).catch(() => undefined)
   }
-
-  console.log('PASS 端到端链路通了')
+  console.log('PASS v0.8.0 端到端路由冒烟全部通过')
 }
 
 main().catch((error: unknown) => {

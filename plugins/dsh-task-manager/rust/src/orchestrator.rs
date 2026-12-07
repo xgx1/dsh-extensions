@@ -1,43 +1,61 @@
-//! Task-manager orchestration engine, Part A: contract types, engine struct, keyed locks,
-//! CRUD / status / console / Q&A / report / settings / managed view.
-//! Part B lives in orch_exec.rs (start_execution, assign, nudge, reply, reconcile).
+//! Unified orchestration engine for dsh-task-manager v0.8.
+//!
+//! Owns two-layer manager routing (global -> project -> exec), task CRUD,
+//! non-blocking Q&A, reports, safe worktree lifecycle with
+//! rollback, sidebar-done persistence, inbox scanning, single-flight
+//! reconcile watchdog, and resume-policy state.
 
 use crate::bridge::{
-    CreateSessionRequest, DeliverMessageRequest, DeliveryTransport, EnsureWorkspaceSeatRequest,
-    HostBridge, MessageSourceKind, SubagentFollowupRequest,
+    CreateSessionRequest, CreateSessionResponse, DeliverMessageRequest, DeliveryTransport,
+    EnsureWorkspaceSeatRequest, HostBridge, MessageSourceKind,
 };
+use crate::briefs;
 use crate::git;
-use crate::managed::{self, ManagedView};
-use crate::models::*;
-pub(crate) use crate::orch_types::*;
-use crate::render;
+use crate::graph;
+use crate::models::{
+    AcceptanceGate, ContextInfo, EXEC_PRESET, ErrorCode, GLOBAL_MANAGER_PRESET, GateDecision,
+    GateVerdict, GoalNode, MAX_AUTO_RETRIES, MAX_CONCURRENT_PER_PROJECT, ManagerEntry,
+    ModelAttempt, ModelCatalogEntry, ModelRoutingConfig, OrchestratorError,
+    PROJECT_MANAGER_PRESET, ProjectGraph, QuestionAnswer, Result, RunMode, SidebarDoneState,
+    StateSnapshot, Status, TaskQuestion, TaskRecord, TaskReport, auto_title,
+    normalize_routing_config, now_ms, split_model_route, strip_done_title_suffix,
+    summarize_projects, validate_session_ids,
+};
+use crate::resume::{self, EventDecision, LiveAgent, ResumeSelection, StoredHeader};
 use crate::store::Store;
+use crate::workspaces;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-/// Per-key async mutex map; entries are Weak so idle keys never leak (fixes I6).
+const DEFAULT_RECONCILE_IDLE_MS: i64 = 180_000;
+const DEFAULT_RECONCILE_LIMIT: usize = 50;
+const EMPTY_GOAL_NUDGE_COOLDOWN_MS: i64 = 600_000;
+const MAX_EMPTY_GOAL_NUDGES_PER_SNAPSHOT: u32 = 2;
+
+/// Per-key async mutex map using Weak entries so idle keys never leak.
 #[derive(Default)]
-pub(crate) struct KeyedLocks {
+struct KeyedLocks {
     map: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl KeyedLocks {
-    pub(crate) async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let m = {
+    async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
             let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, w| w.strong_count() > 0);
+            map.retain(|_, weak| weak.strong_count() > 0);
             match map.get(key).and_then(Weak::upgrade) {
-                Some(m) => m,
+                Some(existing) => existing,
                 None => {
-                    let m = Arc::new(tokio::sync::Mutex::new(()));
-                    map.insert(key.to_string(), Arc::downgrade(&m));
-                    m
+                    let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                    map.insert(key.to_string(), Arc::downgrade(&fresh));
+                    fresh
                 }
             }
         };
-        m.lock_owned().await
+        mutex.lock_owned().await
     }
 }
 
@@ -47,20 +65,272 @@ pub struct EngineConfig {
     pub home_dir: Option<PathBuf>,
 }
 
+
+#[derive(Debug, Clone)]
+pub struct DispatchProjectInput {
+    pub project: String,
+    pub text: String,
+    pub title: Option<String>,
+    pub source: Option<String>,
+    pub run_mode: Option<RunMode>,
+    pub needs_review: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateTaskInput {
+    pub title: Option<String>,
+    pub content: String,
+    pub project: String,
+    pub run_mode: Option<RunMode>,
+    pub needs_review: Option<bool>,
+    pub goal_id: Option<String>,
+    pub batch: Option<String>,
+    pub depends_on: Vec<String>,
+    pub model: Option<String>,
+    pub start_now: bool,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalUpsertInput {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub batch: Option<String>,
+    #[serde(default)]
+    pub depends_on: Option<Vec<String>>,
+    #[serde(default)]
+    pub finalized: Option<bool>,
+    #[serde(default)]
+    pub paused: Option<bool>,
+    #[serde(default)]
+    pub pause_reason: Option<String>,
+    #[serde(default)]
+    pub order: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateUpsertInput {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub goal_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub blocking: Option<bool>,
+    #[serde(default)]
+    pub order: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskUpsertInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    #[serde(default)]
+    pub batch: Option<String>,
+    #[serde(default)]
+    pub depends_on: Option<Vec<String>>,
+    #[serde(default)]
+    pub run_mode: Option<RunMode>,
+    #[serde(default)]
+    pub needs_review: Option<bool>,
+    #[serde(default)]
+    pub paused: Option<bool>,
+    #[serde(default)]
+    pub pause_reason: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskMergeInput {
+    pub target_task_id: String,
+    pub merge_from_task_ids: Vec<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefactorPlanInput {
+    pub project: String,
+    #[serde(default)]
+    pub upsert_goals: Vec<GoalUpsertInput>,
+    #[serde(default)]
+    pub remove_goal_ids: Vec<String>,
+    #[serde(default)]
+    pub upsert_gates: Vec<GateUpsertInput>,
+    #[serde(default)]
+    pub remove_gate_ids: Vec<String>,
+    #[serde(default)]
+    pub upsert_tasks: Vec<TaskUpsertInput>,
+    #[serde(default)]
+    pub merge_tasks: Vec<TaskMergeInput>,
+    #[serde(default)]
+    pub remove_task_ids: Vec<String>,
+    #[serde(default)]
+    pub auto_start: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefactorPlanResult {
+    pub graph: ProjectGraph,
+    pub tasks: Vec<TaskRecord>,
+    pub merged_count: usize,
+    pub removed_task_ids: Vec<String>,
+    pub auto_started: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_empty_goal_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub empty_goal_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphActionInput {
+    pub project: String,
+    pub action: String,
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    #[serde(default)]
+    pub gate_id: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub next_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphActionResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<ProjectGraph>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_started: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reworked_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingView {
+    pub routing: ModelRoutingConfig,
+    pub available_models: Vec<ModelCatalogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleDispatchResult {
+    pub manager_session_id: String,
+    pub delivered: DeliveryTransport,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDispatchResult {
+    pub task: TaskRecord,
+    pub manager_session_id: String,
+    pub delivered: DeliveryTransport,
+    pub reused: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartResult {
+    pub task: TaskRecord,
+    pub session_id: String,
+    pub delivered: DeliveryTransport,
+    pub reused: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerResult {
+    pub task: TaskRecord,
+    /// `"live" | "resumed" | "none"`
+    pub delivered: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportResult {
+    pub task: TaskRecord,
+    pub notified_project_manager: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_started: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusActionResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileResult {
+    pub scanned: usize,
+    pub retried: usize,
+    pub failed: usize,
+    pub inbox_processed: usize,
+    pub inbox_failed: usize,
+    #[serde(default)]
+    pub empty_goal_nudged: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxJsonPayload {
+    text: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+/// In-memory cooldown for stalled empty-goal nudges (intentionally resets on daemon restart).
+struct EmptyGoalNudgeState {
+    graph_updated_at: i64,
+    goal_sig: String,
+    last_notified_ms: i64,
+    count: u32,
+}
+
 pub struct TaskManagerEngine {
-    pub(crate) store: Arc<Store>,
-    pub(crate) bridge: Arc<dyn HostBridge>,
-    pub(crate) cfg: EngineConfig,
-    /// keys: "global" or canonical project path.
-    pub(crate) console_locks: KeyedLocks,
-    /// keys: task id.
-    pub(crate) task_locks: KeyedLocks,
-    /// keys: captain category.
-    pub(crate) category_locks: KeyedLocks,
-    /// serialises worktree allocation/reuse (fixes C3).
-    pub(crate) worktree_lock: tokio::sync::Mutex<()>,
-    /// single-flight reconcile (fixes C7/I13).
-    pub(crate) reconcile_lock: tokio::sync::Mutex<()>,
+    store: Arc<Store>,
+    bridge: Arc<dyn HostBridge>,
+    cfg: EngineConfig,
+    console_locks: KeyedLocks,
+    graph_locks: KeyedLocks,
+    task_locks: KeyedLocks,
+    worktree_lock: tokio::sync::Mutex<()>,
+    reconcile_lock: tokio::sync::Mutex<()>,
+    empty_goal_nudges: std::sync::Mutex<HashMap<String, EmptyGoalNudgeState>>,
 }
 
 impl TaskManagerEngine {
@@ -70,1064 +340,4033 @@ impl TaskManagerEngine {
             bridge,
             cfg,
             console_locks: KeyedLocks::default(),
+            graph_locks: KeyedLocks::default(),
             task_locks: KeyedLocks::default(),
-            category_locks: KeyedLocks::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
             reconcile_lock: tokio::sync::Mutex::new(()),
+            empty_goal_nudges: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    /// Canonical state directory (the store's db lives here).
     pub fn state_dir(&self) -> &Path {
         self.store.state_dir()
     }
 
-    pub(crate) fn console_dir(&self) -> PathBuf {
+    fn console_dir(&self) -> PathBuf {
         self.store.state_dir().join("console")
     }
 
-    pub(crate) fn resolve_path(&self, raw: &str) -> PathBuf {
-        let p = Path::new(raw);
-        if p.is_absolute() {
-            git::normalize_lexical(p)
+    fn inbox_dir(&self) -> PathBuf {
+        self.store.state_dir().join("inbox")
+    }
+
+    fn resolve_path(&self, raw: &str) -> Result<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "project path is required"));
+        }
+        let expanded = if trimmed == "~" {
+            self.cfg
+                .home_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(trimmed))
+        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+            match &self.cfg.home_dir {
+                Some(home) => home.join(rest),
+                None => PathBuf::from(trimmed),
+            }
         } else {
-            git::normalize_lexical(&self.cfg.process_cwd.join(p))
+            PathBuf::from(trimmed)
+        };
+        if expanded.is_absolute() {
+            Ok(git::normalize_lexical(&expanded))
+        } else {
+            Ok(git::normalize_lexical(&self.cfg.process_cwd.join(expanded)))
         }
     }
 
-    fn new_id() -> String {
-        uuid::Uuid::new_v4().to_string()
-    }
-
-    pub(crate) fn load_task(&self, task_id: &str) -> Result<TaskRecord> {
-        self.store
-            .load_tasks()?
-            .into_iter()
-            .find(|t| t.id == task_id)
-            .ok_or_else(|| {
-                OrchestratorError::new(ErrorCode::TaskNotFound, format!("task {task_id} not found"))
-            })
-    }
-
-    pub(crate) fn mutate_task<R, F>(&self, task_id: &str, f: F) -> Result<(TaskRecord, R)>
-    where
-        F: FnOnce(&mut TaskRecord) -> Result<R>,
-    {
-        let id = task_id.to_string();
-        self.store.mutate_tasks(|tasks| {
-            let target = tasks.iter_mut().find(|t| t.id == id).ok_or_else(|| {
-                OrchestratorError::new(ErrorCode::TaskNotFound, format!("task {id} not found"))
-            })?;
-            let out = f(target)?;
-            target.updated_at = now_ms();
-            Ok((target.clone(), out))
+    fn load_task(&self, task_id: &str) -> Result<TaskRecord> {
+        let trimmed = task_id.trim();
+        if trimmed.is_empty() {
+            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "taskId is required"));
+        }
+        self.store.get_task(trimmed)?.ok_or_else(|| {
+            OrchestratorError::new(ErrorCode::TaskNotFound, format!("task {trimmed} not found"))
         })
     }
 
-    pub(crate) async fn deliver_to_session(
-        &self,
-        session_id: &str,
-        text: &str,
-        manager_session_id: Option<&str>,
-    ) -> Result<DeliveryTransport> {
-        let first = self
-            .bridge
-            .deliver_message(DeliverMessageRequest {
-                session_id: session_id.to_string(),
-                text: text.to_string(),
-                source: MessageSourceKind::TaskManager,
-            })
-            .await;
-        match first {
-            Ok(resp) => Ok(resp.transport),
-            Err(primary) => {
-                let Some(manager) = manager_session_id.filter(|m| !m.is_empty()) else {
-                    return Err(primary);
-                };
-                self.bridge
-                    .subagent_followup(SubagentFollowupRequest {
-                        manager_session_id: manager.to_string(),
-                        session_id: session_id.to_string(),
-                        text: text.to_string(),
-                    })
-                    .await
-                    .map(|()| DeliveryTransport::Resumed)
-                    .map_err(|_| primary)
+    // --- Read Views ---
+
+    pub async fn state_snapshot(&self) -> Result<StateSnapshot> {
+        let mut tasks = self.store.list_tasks()?;
+        if let Ok(active_turns) = self.store.list_active_turns()
+            && !active_turns.is_empty()
+        {
+            let active_set: HashSet<&str> = active_turns.iter().map(String::as_str).collect();
+            let mut healed_sids: Vec<String> = Vec::new();
+            for t in &tasks {
+                if let Some(sid) = t.exec_session_id.as_deref()
+                    && active_set.contains(sid)
+                    && Self::should_reopen_on_active_turn(t)
+                {
+                    healed_sids.push(sid.to_string());
+                }
+            }
+            if !healed_sids.is_empty() {
+                for sid in healed_sids {
+                    self.reopen_tasks_for_active_session(&sid);
+                }
+                tasks = self.store.list_tasks()?;
             }
         }
+        let mut graphs = self.store.list_graphs()?;
+        let mut to_sync: Vec<String> = Vec::new();
+        {
+            let graph_by_proj: HashMap<&str, &ProjectGraph> =
+                graphs.iter().map(|g| (g.project.as_str(), g)).collect();
+            let mut seen_proj = HashSet::new();
+            for t in &tasks {
+                if !seen_proj.insert(t.project.clone()) {
+                    continue;
+                }
+                let proj = t.project.as_str();
+                let needs = match graph_by_proj.get(proj) {
+                    None => true,
+                    Some(g) => {
+                        let gids: HashSet<&str> = g.goals.iter().map(|x| x.id.as_str()).collect();
+                        let draft_auto: HashSet<&str> = g
+                            .goals
+                            .iter()
+                            .filter(|x| x.id.starts_with(graph::AUTO_GOAL_PREFIX) && !x.finalized)
+                            .map(|x| x.id.as_str())
+                            .collect();
+                        tasks.iter().filter(|x| x.project == proj).any(|x| {
+                            match x.goal_id.as_deref() {
+                                None => true,
+                                Some(gid) => {
+                                    !gids.contains(gid)
+                                        || (x.status != Status::Queued && draft_auto.contains(gid))
+                                }
+                            }
+                        })
+                    }
+                };
+                if needs {
+                    to_sync.push(t.project.clone());
+                }
+            }
+        }
+        if !to_sync.is_empty() {
+            for proj in to_sync {
+                self.sync_project_graph(&proj).await;
+            }
+            tasks = self.store.list_tasks()?;
+            graphs = self.store.list_graphs()?;
+        }
+        let projects = summarize_projects(&tasks);
+        let console = self.store.load_console()?;
+        let mut seen = HashSet::new();
+        let exec_sids: Vec<String> = tasks
+            .iter()
+            .filter(|t| matches!(t.status, Status::Running | Status::Waiting | Status::Paused | Status::Done))
+            .filter_map(|t| t.exec_session_id.as_deref())
+            .filter(|sid| seen.insert((*sid).to_string()))
+            .take(64)
+            .map(ToString::to_string)
+            .collect();
+        let timeline = if exec_sids.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.bridge.read_timeline_progress(exec_sids).await.unwrap_or_default()
+        };
+        let routing = self.store.load_routing().unwrap_or_default();
+        let available_models = self.bridge.list_model_catalog().await.unwrap_or_default();
+        Ok(StateSnapshot {
+            tasks,
+            projects,
+            console,
+            graphs,
+            timeline,
+            routing,
+            available_models,
+        })
     }
-    pub(crate) async fn ensure_manager_session(
+
+    pub async fn get_routing_view(&self) -> Result<RoutingView> {
+        let routing = self.store.load_routing()?;
+        let available_models = self.bridge.list_model_catalog().await.unwrap_or_default();
+        Ok(RoutingView {
+            routing,
+            available_models,
+        })
+    }
+
+    pub fn save_routing(&self, raw: ModelRoutingConfig) -> Result<ModelRoutingConfig> {
+        let normalized = normalize_routing_config(raw)?;
+        self.store.save_routing(&normalized)?;
+        Ok(normalized)
+    }
+
+    async fn apply_session_model(&self, session_id: &str, route: &str) -> bool {
+        let Some((provider, model)) = split_model_route(route) else {
+            return false;
+        };
+        self.bridge
+            .select_model(session_id.to_string(), provider.to_string(), model.to_string())
+            .await
+            .is_ok()
+    }
+
+    fn resolve_initial_model(&self, task: &TaskRecord) -> (Option<String>, u32) {
+        let routing = self.store.load_routing().unwrap_or_default();
+        if let Some(explicit) = task.model.as_deref().and_then(|m| split_model_route(m).map(|(p, id)| format!("{p}/{id}"))) {
+            let idx = routing
+                .escalation_ladder
+                .iter()
+                .position(|r| r == &explicit)
+                .map(|i| i as u32)
+                .unwrap_or(task.escalation_index);
+            return (Some(explicit), idx);
+        }
+        if !routing.escalation_ladder.is_empty() {
+            let idx = (task.escalation_index as usize).min(routing.escalation_ladder.len() - 1);
+            return (Some(routing.escalation_ladder[idx].clone()), idx as u32);
+        }
+        (None, task.escalation_index)
+    }
+
+    fn resolve_next_escalated_model(&self, task: &TaskRecord, explicit_next: Option<&str>) -> Option<(String, u32)> {
+        let routing = self.store.load_routing().unwrap_or_default();
+        if let Some(raw) = explicit_next.map(str::trim).filter(|s| !s.is_empty())
+            && let Some((p, m)) = split_model_route(raw)
+        {
+            let canonical = format!("{p}/{m}");
+            let idx = routing
+                .escalation_ladder
+                .iter()
+                .position(|r| r == &canonical)
+                .map(|i| i as u32)
+                .unwrap_or_else(|| task.escalation_index.saturating_add(1));
+            return Some((canonical, idx));
+        }
+        if routing.escalation_ladder.is_empty() {
+            return task.model.clone().map(|m| (m, task.escalation_index));
+        }
+        let cur_idx = task
+            .model
+            .as_deref()
+            .and_then(|m| routing.escalation_ladder.iter().position(|r| r == m))
+            .unwrap_or(task.escalation_index as usize);
+        let next_idx = (cur_idx + 1).min(routing.escalation_ladder.len() - 1);
+        Some((routing.escalation_ladder[next_idx].clone(), next_idx as u32))
+    }
+
+    pub fn list_graphs(&self, project: Option<&str>) -> Result<Vec<ProjectGraph>> {
+        let filter = match project.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(self.resolve_path(raw)?.to_string_lossy().to_string()),
+            None => None,
+        };
+        let graphs = self.store.list_graphs()?;
+        Ok(graphs
+            .into_iter()
+            .filter(|g| filter.as_deref().is_none_or(|p| g.project == p))
+            .collect())
+    }
+
+    pub async fn context_info(&self) -> Result<ContextInfo> {
+        let raw = self.bridge.list_workspaces().await.unwrap_or_default();
+        Ok(workspaces::build_context_info(
+            &raw,
+            self.store.state_dir(),
+            &self.cfg.process_cwd,
+        ))
+    }
+
+    pub fn list_tasks(
         &self,
         project: Option<&str>,
-        preset: &str,
-    ) -> Result<ConsoleManagerRecord> {
-        let console_cwd = self.console_dir();
-        let _ = tokio::fs::create_dir_all(&console_cwd).await;
-        let state = self.store.load_console()?;
-        let existing = match project {
-            None => state.global.clone(),
-            Some(pr) => state.projects.as_ref().and_then(|m| m.get(pr)).cloned(),
+        status: Option<Status>,
+        task_id: Option<&str>,
+    ) -> Result<Vec<TaskRecord>> {
+        let project_filter = match project.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(self.resolve_path(raw)?.to_string_lossy().to_string()),
+            None => None,
         };
-        let cwd = existing
-            .as_ref()
-            .and_then(|r| r.cwd.clone())
-            .unwrap_or_else(|| console_cwd.to_string_lossy().to_string());
-        let mut session_id: Option<String> = None;
-        if let Some(prev) = existing.as_ref().map(|r| r.session_id.clone())
-            && let Ok(resp) = self
-                .bridge
-                .create_session(CreateSessionRequest {
-                    session_id: Some(prev),
-                    cwd: cwd.clone(),
-                    agent_preset: preset.to_string(),
+        let id_filter = task_id.map(str::trim).filter(|s| !s.is_empty());
+        let tasks = self.store.list_tasks()?;
+        Ok(tasks
+            .into_iter()
+            .filter(|t| id_filter.is_none_or(|id| t.id == id))
+            .filter(|t| {
+                status.is_none_or(|s| match s {
+                    Status::Waiting => t.is_waiting_reply(),
+                    other => t.status == other,
                 })
-                .await
-        {
-            session_id = Some(resp.session_id);
-        }
-        let consultext = console_cwd.to_string_lossy().to_string();
-        let session_id = match session_id {
-            Some(id) => id,
-            None => {
-                let resp = self
-                    .bridge
-                    .create_session(CreateSessionRequest {
-                        session_id: None,
-                        cwd: consultext.clone(),
-                        agent_preset: preset.to_string(),
-                    })
-                    .await
-                    .map_err(|_| {
-                        OrchestratorError::new(
-                            ErrorCode::DeliveryUnavailable,
-                            "sessionController cannot create sessions; cannot start a manager conversation",
-                        )
-                    })?;
-                let stamp = now_ms();
-                let record = ConsoleManagerRecord {
-                    session_id: resp.session_id.clone(),
-                    created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(stamp),
-                    last_used_at: Some(stamp),
-                    sources: existing.as_ref().and_then(|r| r.sources.clone()),
-                    cwd: Some(consultext.clone()),
-                    preset: Some(preset.to_string()),
-                    updated_at: Some(stamp),
-                };
-                self.persist_manager(project, record.clone())?;
-                let _ = self
-                    .bridge
-                    .ensure_workspace_seat(EnsureWorkspaceSeatRequest {
-                        path: consultext.clone(),
-                        title: "任务台·管理器".to_string(),
-                        session_ids: vec![resp.session_id],
-                    })
-                    .await;
-                return Ok(record);
+            })
+            .filter(|t| {
+                project_filter
+                    .as_deref()
+                    .is_none_or(|p| t.project == p || t.directory == p)
+            })
+            .collect())
+    }
+
+    // --- Two-Layer Manager Routing ---
+
+    async fn ensure_manager_session(
+        &self,
+        scope: &str,
+        cwd: &Path,
+        preset: &str,
+        seat_title: Option<String>,
+    ) -> Result<ManagerEntry> {
+        let _guard = self.console_locks.lock(scope).await;
+        let console = self.store.load_console()?;
+        let existing = if scope == "global" {
+            console.global
+        } else {
+            console.projects.get(scope).cloned()
+        };
+        let manager_model = self
+            .store
+            .load_routing()
+            .ok()
+            .and_then(|r| r.manager_model);
+        if let Some(entry) = existing {
+            if let Some(route) = manager_model.as_deref() {
+                let _ = self.apply_session_model(&entry.session_id, route).await;
             }
-        };
+            return Ok(entry);
+        }
+        let cwd_str = git::ensure_project_dir(cwd).await?;
+        let created = self
+            .bridge
+            .create_session(CreateSessionRequest {
+                cwd: cwd_str.clone(),
+                agent_preset: preset.to_string(),
+            })
+            .await?;
+        if let Some(route) = manager_model.as_deref() {
+            let _ = self.apply_session_model(&created.session_id, route).await;
+        }
         let stamp = now_ms();
-        let record = ConsoleManagerRecord {
-            session_id,
-            created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(stamp),
-            last_used_at: Some(stamp),
-            sources: existing.as_ref().and_then(|r| r.sources.clone()),
-            cwd: Some(cwd.clone()),
-            preset: Some(preset.to_string()),
-            updated_at: Some(stamp),
+        let entry = ManagerEntry {
+            session_id: created.session_id.clone(),
+            cwd: cwd_str.clone(),
+            preset: preset.to_string(),
+            created_at: stamp,
+            updated_at: stamp,
         };
-        self.persist_manager(project, record.clone())?;
+        self.store.save_manager(scope, &entry)?;
         let _ = self
             .bridge
             .ensure_workspace_seat(EnsureWorkspaceSeatRequest {
-                path: cwd,
-                title: "任务台·管理器".to_string(),
-                session_ids: vec![record.session_id.clone()],
+                path: cwd_str,
+                title: seat_title,
+                session_ids: vec![created.session_id],
             })
             .await;
-        Ok(record)
+        Ok(entry)
     }
 
-    fn persist_manager(&self, project: Option<&str>, record: ConsoleManagerRecord) -> Result<()> {
-        let key = project.map(ToString::to_string);
-        self.store.mutate_console(|state| {
-            match key.as_deref() {
-                None => state.global = Some(record.clone()),
-                Some(pr) => {
-                    let map = state.projects.get_or_insert_with(Default::default);
-                    map.insert(pr.to_string(), record.clone());
-                }
-            }
-            Ok(())
+    pub async fn assign_to_console(
+        &self,
+        text: &str,
+        project_hint: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<ConsoleDispatchResult> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "dispatch text is required"));
+        }
+        let hint = project_hint.map(str::trim).filter(|s| !s.is_empty());
+        let src = source.map(str::trim).filter(|s| !s.is_empty());
+        let console_dir = self.console_dir();
+        let manager = self
+            .ensure_manager_session("global", &console_dir, GLOBAL_MANAGER_PRESET, Some("任务台·大管理器".into()))
+            .await?;
+        let ctx = self.context_info().await?;
+        let brief = briefs::global_manager_brief(trimmed, hint, src, &ctx.workspaces);
+        let delivered = self
+            .bridge
+            .deliver_message(DeliverMessageRequest {
+                session_id: manager.session_id.clone(),
+                text: brief,
+                source: MessageSourceKind::User,
+            })
+            .await?;
+        Ok(ConsoleDispatchResult {
+            manager_session_id: manager.session_id,
+            delivered: delivered.transport,
         })
     }
 
-    pub(crate) fn list(&self) -> Result<Vec<TaskRecord>> {
-        let mut tasks = self.store.load_tasks()?;
-        tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        Ok(tasks)
-    }
-
-    pub(crate) async fn state_snapshot(&self) -> Result<StateSnapshot> {
-        let mut tasks = self.store.load_tasks()?;
-        let sessions = self.bridge.list_sessions().await.unwrap_or_default();
-        for task in tasks.iter_mut() {
-            task.conversations = Some(crate::workspaces::conversations_for(&task.directory, &sessions));
-            render::attach_test_doc_html(task);
+    pub async fn dispatch_to_project(
+        &self,
+        input: DispatchProjectInput,
+        caller_session_id: Option<&str>,
+    ) -> Result<ProjectDispatchResult> {
+        let content = input.text.trim();
+        if content.is_empty() {
+            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "task text is required"));
         }
-        tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        let projects = summarize_projects(&tasks);
-        Ok(StateSnapshot { tasks, projects })
-    }
+        let resolved = self.resolve_path(&input.project)?;
+        let dir = git::ensure_project_dir(&resolved).await?;
+        let project_root = git::git_root_of(Path::new(&dir)).await;
+        let manager = self
+            .ensure_manager_session(
+                &project_root,
+                Path::new(&project_root),
+                PROJECT_MANAGER_PRESET,
+                basename_of(&project_root),
+            )
+            .await?;
 
-    pub(crate) async fn context_info(&self, session_id: Option<&str>) -> Result<ContextInfo> {
-        let session_cwd = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(sid) => self.bridge.get_session_cwd(sid.to_string()).await?,
-            None => None,
+        let _dispatch_guard = self
+            .console_locks
+            .lock(&format!("dispatch:{project_root}"))
+            .await;
+        let global_sid = caller_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                self.store
+                    .load_console()
+                    .ok()
+                    .and_then(|c| c.global.map(|g| g.session_id))
+            });
+
+        let existing = self
+            .store
+            .list_tasks()?
+            .into_iter()
+            .find(|t| {
+                matches!(t.status, Status::Queued | Status::Running | Status::Waiting)
+                    && t.project == project_root
+                    && t.content.trim() == content
+            });
+
+        let (task, reused) = if let Some(found) = existing {
+            let updated = self.store.mutate_task(&found.id, |t| {
+                if t.project_session_id.is_none() {
+                    t.project_session_id = Some(manager.session_id.clone());
+                }
+                if t.global_session_id.is_none() {
+                    t.global_session_id = global_sid.clone();
+                }
+                Ok(())
+            })?;
+            (updated, true)
+        } else {
+            let stamp = now_ms();
+            let title = input
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| auto_title(content));
+            let fresh = TaskRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                title,
+                content: content.to_string(),
+                status: Status::Queued,
+                project: project_root.clone(),
+                directory: dir,
+                run_mode: input.run_mode.unwrap_or_default(),
+                worktree_branch: None,
+                worktree_path: None,
+                global_session_id: global_sid,
+                project_session_id: Some(manager.session_id.clone()),
+                exec_session_id: None,
+                source: input
+                    .source
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                goal_id: None,
+                batch: None,
+                depends_on: Vec::new(),
+                pause_reason: None,
+                model: None,
+                escalation_index: 0,
+                model_history: Vec::new(),
+                needs_review: input.needs_review.unwrap_or(false),
+                acknowledged: false,
+                auto_retries: 0,
+                questions: Vec::new(),
+                report: None,
+                reports: Vec::new(),
+                created_at: stamp,
+                updated_at: stamp,
+            };
+            self.store.upsert_task(&fresh)?;
+            self.sync_project_graph(&fresh.project).await;
+            let synced = self.store.get_task(&fresh.id)?.unwrap_or(fresh);
+            (synced, false)
         };
-        let raw = self.bridge.list_workspaces().await?;
-        Ok(crate::workspaces::build_context(session_cwd.as_deref(), &raw, &self.cfg.process_cwd).await)
-    }
-    // Nine field values describe one card; grouping them would just move the noise.
-    #[allow(clippy::too_many_arguments)]
-    fn build_record(
-        id: String,
-        title: String,
-        content: String,
-        run_mode: RunMode,
-        directory: String,
-        situation: Option<TaskSituation>,
-        worktree_branch: Option<String>,
-        needs_final_review: bool,
-        stamp: i64,
-    ) -> TaskRecord {
-        TaskRecord {
-            id,
-            title,
-            content,
-            status: Status::NotStarted,
-            run_mode,
-            directory,
-            situation,
-            worktree_branch,
-            merge_commit: None,
-            merge_error: None,
-            auto_retries: None,
-            conversations: None,
-            category: None,
-            captain_session_id: None,
-            dispatch_round: 0,
-            report: None,
-            test_doc: None,
-            test_started_at: None,
-            execution_started_at: None,
-            needs_final_review,
-            last_nudge_at: None,
-            last_reply: None,
-            console_session_id: None,
-            project: None,
-            sources: None,
-            questions: None,
-            next_steps: None,
-            created_at: stamp,
-            updated_at: stamp,
-            extra: Default::default(),
-        }
+
+        let _ = self
+            .bridge
+            .ensure_workspace_seat(EnsureWorkspaceSeatRequest {
+                path: project_root,
+                title: basename_of(&task.project),
+                session_ids: vec![manager.session_id.clone()],
+            })
+            .await;
+
+        let brief = briefs::project_manager_brief(&task, reused);
+        let delivered = self
+            .bridge
+            .deliver_message(DeliverMessageRequest {
+                session_id: manager.session_id.clone(),
+                text: brief,
+                source: MessageSourceKind::TaskManager,
+            })
+            .await?;
+
+        Ok(ProjectDispatchResult {
+            task,
+            manager_session_id: manager.session_id,
+            delivered: delivered.transport,
+            reused,
+        })
     }
 
-    fn parse_situation(raw: Option<&str>) -> Result<Option<TaskSituation>> {
-        match raw.map(str::trim) {
-            None | Some("") => Ok(None),
-            Some(v) => TaskSituation::parse(v)
-                .map(Some)
-                .ok_or_else(|| {
-                    OrchestratorError::new(
-                        ErrorCode::InvalidInput,
-                        "situation must be simple, complex, or long-running",
-                    )
-                }),
-        }
-    }
+    // --- Direct Task Creation & Execution ---
 
-    pub(crate) async fn create_task(&self, input: CreateTaskInput) -> Result<TaskRecord> {
+    pub async fn create_task(
+        &self,
+        input: CreateTaskInput,
+        caller_session_id: Option<&str>,
+    ) -> Result<TaskRecord> {
         let content = input.content.trim();
         if content.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "task content is required"));
         }
-        let situation = Self::parse_situation(input.situation.as_deref())?;
-        let run_mode = input.run_mode.unwrap_or(RunMode::Cwd);
-        let stamp = now_ms();
-        let title = match input.title.as_deref().map(str::trim) {
-            Some(t) if !t.is_empty() => t.to_string(),
-            _ => auto_title(content),
-        };
-        let directory;
-        let mut worktree_branch = None;
-        let mut rollback: Option<(PathBuf, String)> = None;
-        let raw_dir = input
-            .directory
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                OrchestratorError::new(ErrorCode::InvalidInput, "an absolute directory is required")
-            })?;
-        let target = self.resolve_path(raw_dir);
-        match run_mode {
-            RunMode::Cwd => {
-                if target == Path::new("/") {
-                    return Err(OrchestratorError::new(
-                        ErrorCode::InvalidInput,
-                        "refusing to run a task directly in the filesystem root",
-                    ));
-                }
-                directory = target.to_string_lossy().to_string();
-            }
-            RunMode::ExistingWorktree => {
-                if !target.exists() {
-                    return Err(OrchestratorError::new(
-                        ErrorCode::InvalidInput,
-                        format!("worktree directory does not exist: {}", target.display()),
-                    ));
-                }
-                directory = target.to_string_lossy().to_string();
-            }
-            RunMode::NewWorktree => {
-                let branch = input
-                    .worktree_branch
-                    .as_deref()
+        let resolved = self.resolve_path(&input.project)?;
+        let dir = git::ensure_project_dir(&resolved).await?;
+        let project_root = git::git_root_of(Path::new(&dir)).await;
+        let console = self.store.load_console().unwrap_or_default();
+        let project_sid = console
+            .projects
+            .get(&project_root)
+            .map(|m| m.session_id.clone())
+            .or_else(|| {
+                caller_session_id
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        OrchestratorError::new(
-                            ErrorCode::InvalidInput,
-                            "new-worktree mode requires worktreeBranch",
-                        )
-                    })?;
-                let branch = git::validate_branch_name(branch).await?;
-                let repo_root = git::find_repo_root(&target)
-                    .await
-                    .map(PathBuf::from)
-                    .ok_or_else(|| {
-                        OrchestratorError::new(
-                            ErrorCode::InvalidInput,
-                            format!("not a git repository: {}", target.display()),
-                        )
-                    })?;
-                let repo_name = repo_root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "repo".to_string());
-                let new_dir = repo_root
-                    .parent()
-                    .unwrap_or(Path::new("/"))
-                    .join(format!("{repo_name}-{}", git::branch_dir_name(&branch)));
-                git::add_worktree(&repo_root, &new_dir, &branch).await?;
-                rollback = Some((repo_root, branch.clone()));
-                worktree_branch = Some(branch);
-                directory = new_dir.to_string_lossy().to_string();
-            }
-        }
-        let record = Self::build_record(
-            Self::new_id(),
-            title,
-            content.to_string(),
-            run_mode,
-            directory.clone(),
-            situation,
-            worktree_branch,
-            input.needs_final_review.unwrap_or(false),
-            stamp,
-        );
-        let stored = self.store.mutate_tasks(|tasks| {
-            tasks.push(record.clone());
-            Ok(record.clone())
-        });
-        match stored {
-            Ok(task) => Ok(task),
-            Err(e) => {
-                if let Some((repo, branch)) = rollback {
-                    git::remove_worktree_best_effort(&repo, Path::new(&directory), Some(&branch)).await;
-                }
-                Err(e)
-            }
-        }
-    }
-
-    pub(crate) async fn delete_task(&self, task_id: &str) -> Result<String> {
-        let _guard = self.task_locks.lock(task_id).await;
-        let id = task_id.to_string();
-        self.store.mutate_tasks(|tasks| {
-            let idx = tasks.iter().position(|t| t.id == id).ok_or_else(|| {
-                OrchestratorError::new(ErrorCode::TaskNotFound, format!("task {id} not found"))
-            })?;
-            if tasks[idx].status == Status::InProgress {
-                return Err(OrchestratorError::new(
-                    ErrorCode::TaskInProgress,
-                    format!("task {id} is in progress; change its status before deleting"),
-                ));
-            }
-            tasks.remove(idx);
-            Ok(id.clone())
-        })
-    }
-    /// Merge a worktree task branch into its main worktree under `worktree_lock` when closing as `done`.
-    async fn merge_if_done(&self, task: &TaskRecord, target_status: Status) -> git::MergeOutcome {
-        if target_status != Status::Done {
-            return git::MergeOutcome::default();
-        }
-        let Some(branch) = task
-            .worktree_branch
-            .as_deref()
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-        else {
-            return git::MergeOutcome::default();
-        };
-        let _serial = self.worktree_lock.lock().await;
-        let project = task.project.clone().map(PathBuf::from);
-        git::merge_task_branch(project.as_deref(), Path::new(&task.directory), branch).await
-    }
-
-    pub(crate) async fn set_status(
-        &self,
-        task_id: &str,
-        status: Status,
-        caller_session_id: Option<&str>,
-    ) -> Result<TaskRecord> {
-        let _guard = self.task_locks.lock(task_id).await;
-        let before = self.load_task(task_id)?;
-        // C9: an execution session may not close a needsFinalReview task by itself.
-        if let Some(sid) = caller_session_id.map(str::trim).filter(|s| !s.is_empty())
-            && before.captain_session_id.as_deref() == Some(sid)
-            && before.needs_final_review
-            && status == Status::Done
-        {
-            return Err(OrchestratorError::new(
-                ErrorCode::NotCaptain,
-                "this task needs a final human review: report done via task_report instead of setting status directly",
-            ));
-        }
-        let merge = self.merge_if_done(&before, status).await;
-        let stamp = now_ms();
-        let merged_commit = merge.merge_commit.clone();
-        let merged_error = merge.merge_error.clone();
-        let (task, prior) = self.mutate_task(task_id, |t| {
-            let prior = t.status;
-            t.status = status;
-            if status == Status::InProgress {
-                t.execution_started_at = Some(stamp);
-            }
-            if status == Status::Done {
-                if let Some(c) = &merged_commit {
-                    t.merge_commit = Some(c.clone());
-                }
-                t.merge_error = merged_error.clone();
-            }
-            Ok(prior)
-        })?;
-        let task = if task.status == Status::WaitingCheck && prior != Status::WaitingCheck {
-            self.open_test_round(task_id, true).await?
-        } else {
-            task
-        };
-        Ok(task)
-    }
-
-    pub(crate) async fn set_test_doc(&self, caller_session_id: &str, task_id: &str, text: &str) -> Result<TaskRecord> {
-        let caller = caller_session_id.trim();
-        if caller.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::NotCaptain, "test doc requires a sessionId"));
-        }
-        let body = text.trim();
-        if body.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "test doc text is required"));
-        }
-        let _guard = self.task_locks.lock(task_id).await;
-        let caller = caller.to_string();
-        let body = body.to_string();
-        let stamp = now_ms();
-        // Identity check happens inside the same transaction (fixes I5 TOC-TOU).
-        let (task, ()) = self.mutate_task(task_id, |t| {
-            if t.captain_session_id.as_deref() != Some(caller.as_str()) {
-                return Err(OrchestratorError::new(
-                    ErrorCode::NotCaptain,
-                    format!("session {caller} is not the captain of task {task_id}"),
-                ));
-            }
-            t.test_doc = Some(TaskTestDoc {
-                text: body.clone(),
-                at: stamp,
-                origin: TestDocOrigin::Session,
-                html: None,
+                    .map(ToString::to_string)
             });
-            Ok(())
-        })?;
-        Ok(task)
-    }
-
-    pub(crate) async fn open_test_round(&self, task_id: &str, force_new_round: bool) -> Result<TaskRecord> {
+        let global_sid = console.global.map(|g| g.session_id);
         let stamp = now_ms();
-        let (task, brief) = self.mutate_task(task_id, |t| {
-            let regenerated = render::apply_test_doc_for_round(t, stamp, force_new_round);
-            Ok(if regenerated { Some(render::build_test_brief(t)) } else { None })
-        })?;
-        let Some(brief) = brief else { return Ok(task) };
-        let already_briefed = task
-            .test_started_at
-            .is_some_and(|at| at >= task.report.as_ref().map(|r| r.at).unwrap_or(0));
-        let session = task.captain_session_id.clone().unwrap_or_default();
-        if already_briefed || session.is_empty() {
-            return Ok(task);
-        }
-        if self
-            .deliver_to_session(&session, &brief, task.console_session_id.as_deref())
-            .await
-            .is_err()
-        {
-            // The execution session is gone: the doc stays on the card for its next owner.
-            return Ok(task);
-        }
-        let (updated, ()) = self.mutate_task(task_id, |t| {
-            t.test_started_at = Some(now_ms());
-            Ok(())
-        })?;
-        Ok(updated)
-    }
-
-    pub(crate) fn console_state(&self) -> Result<ConsoleState> {
-        self.store.load_console()
-    }
-    pub(crate) async fn assign_to_console(
-        &self,
-        text: &str,
-        cwd: Option<&str>,
-        sources: Option<Vec<String>>,
-    ) -> Result<ConsoleDispatchResult> {
-        let body = text.trim();
-        if body.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "a task description is required"));
-        }
-        let _guard = self.console_locks.lock("global").await;
-        let manager = self.ensure_manager_session(None, GLOBAL_MANAGER_PRESET).await?;
-        let hint = cwd.map(str::trim).filter(|s| !s.is_empty());
-        let clean_sources: Vec<String> = sources
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let briefs = crate::workspaces::collect_workspace_briefs(
-            &self.bridge.list_workspaces().await.unwrap_or_default(),
-            self.store.state_dir(),
-            self.cfg.home_dir.as_deref(),
-        )
-        .await;
-        let body = render::build_console_assignment(
-            body,
-            hint,
-            if clean_sources.is_empty() { None } else { Some(&clean_sources) },
-            &briefs,
-        );
-        let delivered = self.deliver_to_session(&manager.session_id, &body, None).await?;
-        Ok(ConsoleDispatchResult {
-            manager_session_id: manager.session_id,
-            delivered,
-        })
-    }
-
-    pub(crate) async fn dispatch_to_project(&self, input: DispatchProjectInput) -> Result<ProjectDispatchResult> {
-        let body = input.text.trim();
-        if body.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "a task description is required"));
-        }
-        let situation = Self::parse_situation(input.situation.as_deref())?;
-        // C8: only infer a directory from free text when no explicit project was given,
-        // and never let a URL or an existing regular file hijack the project path.
-        let picked = input
-            .project
+        let title = input
+            .title
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .or_else(|| extract_abs_path(body));
-        let Some(picked) = picked else {
-            return Err(OrchestratorError::new(
-                ErrorCode::InvalidInput,
-                "a project (git root or working directory) is required",
-            ));
+            .unwrap_or_else(|| auto_title(content));
+        let task = TaskRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            content: content.to_string(),
+            status: Status::Queued,
+            project: project_root,
+            directory: dir,
+            run_mode: input.run_mode.unwrap_or_default(),
+            worktree_branch: None,
+            worktree_path: None,
+            global_session_id: global_sid,
+            project_session_id: project_sid,
+            exec_session_id: None,
+            source: input
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            goal_id: input.goal_id.and_then(trim_opt),
+            batch: input.batch.and_then(trim_opt),
+            depends_on: input
+                .depends_on
+                .into_iter()
+                .filter_map(trim_opt)
+                .collect(),
+            pause_reason: None,
+            model: {
+                let routing = self.store.load_routing().unwrap_or_default();
+                if routing.ai_auto_select {
+                    input.model.and_then(|m| split_model_route(&m).map(|(p, id)| format!("{p}/{id}")))
+                } else {
+                    None
+                }
+            },
+            escalation_index: 0,
+            model_history: Vec::new(),
+            needs_review: input.needs_review.unwrap_or(false),
+            acknowledged: false,
+            auto_retries: 0,
+            questions: Vec::new(),
+            report: None,
+            reports: Vec::new(),
+            created_at: stamp,
+            updated_at: stamp,
         };
-        let absolute = self.resolve_path(&picked);
-        let ensured = git::ensure_project_repo(&absolute).await?;
-        let project = git::git_root_of(Path::new(&ensured)).await;
-        let _guard = self.console_locks.lock(&project).await;
-        let clean_sources: Vec<String> = input
-            .sources
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let existing = self.store.load_tasks()?.into_iter().find(|t| {
-            t.project.as_deref() == Some(project.as_str())
-                && t.status != Status::Done
-                && t.content.trim() == body
-        });
-        if let Some(task) = existing {
-            let manager = self.ensure_manager_session(Some(&project), PROJECT_MANAGER_PRESET).await?;
-            let brief = render::build_project_brief(&task, true);
-            let delivered = self.deliver_to_session(&manager.session_id, &brief, None).await?;
-            return Ok(ProjectDispatchResult {
-                task_id: task.id,
-                project,
-                manager_session_id: manager.session_id,
-                delivered,
+        self.store.upsert_task(&task)?;
+        if input.start_now {
+            match self.start_execution(&task.id, Some(task.run_mode)).await {
+                Ok(started) => return Ok(started.task),
+                Err(err) => {
+                    let _ = self.store.delete_task(&task.id);
+                    return Err(err);
+                }
+            }
+        }
+        self.sync_project_graph(&task.project).await;
+        Ok(self.store.get_task(&task.id)?.unwrap_or(task))
+    }
+
+    pub async fn start_execution(
+        &self,
+        task_id: &str,
+        run_mode_override: Option<RunMode>,
+    ) -> Result<StartResult> {
+        let mut res = {
+            let _task_guard = self.task_locks.lock(task_id).await;
+            self.start_execution_locked(task_id, run_mode_override).await?
+        };
+        self.sync_project_graph(&res.task.project).await;
+        if let Ok(Some(fresh)) = self.store.get_task(&res.task.id) {
+            res.task = fresh;
+        }
+        Ok(res)
+    }
+
+    async fn start_execution_locked(
+        &self,
+        task_id: &str,
+        run_mode_override: Option<RunMode>,
+    ) -> Result<StartResult> {
+        let task = self.load_task(task_id)?;
+        if let Some(existing_sid) = task.exec_session_id.clone() {
+            let brief = briefs::execution_brief(&task, true);
+            let delivered = self
+                .bridge
+                .deliver_message(DeliverMessageRequest {
+                    session_id: existing_sid.clone(),
+                    text: brief,
+                    source: MessageSourceKind::TaskManager,
+                })
+                .await?;
+            let updated = self.store.mutate_task(&task.id, |t| {
+                t.status = Status::Running;
+                t.pause_reason = None;
+                t.acknowledged = false;
+                t.title = strip_done_title_suffix(&t.title);
+                Ok(())
+            })?;
+            self.clear_sidebar_shown(Some(&existing_sid));
+            return Ok(StartResult {
+                task: updated,
+                session_id: existing_sid,
+                delivered: delivered.transport,
                 reused: true,
             });
         }
-        let manager = self.ensure_manager_session(Some(&project), PROJECT_MANAGER_PRESET).await?;
-        let stamp = now_ms();
-        let sources = if clean_sources.is_empty() { None } else { Some(clean_sources) };
-        let title = match input.title.as_deref().map(str::trim) {
-            Some(t) if !t.is_empty() => t.to_string(),
-            _ => auto_title(body),
+
+        let run_mode = run_mode_override.unwrap_or(task.run_mode);
+        let mut created_worktree: Option<(PathBuf, PathBuf, String)> = None;
+        let (exec_dir, wt_branch, wt_path) = match run_mode {
+            RunMode::Cwd => {
+                let dir = git::ensure_project_dir(Path::new(&task.directory)).await?;
+                (dir, task.worktree_branch.clone(), task.worktree_path.clone())
+            }
+            RunMode::Worktree => {
+                if let Some(existing_wt) = task.worktree_path.as_deref()
+                    && Path::new(existing_wt).is_dir()
+                {
+                    (
+                        existing_wt.to_string(),
+                        task.worktree_branch.clone(),
+                        task.worktree_path.clone(),
+                    )
+                } else {
+                    let _wt_guard = self.worktree_lock.lock().await;
+                    let short = short_task_id(&task.id);
+                    let branch = format!("task/{short}");
+                    let wt_dir = self.store.state_dir().join("worktrees").join(&short);
+                    let repo_root = PathBuf::from(&task.project);
+                    git::create_worktree(&repo_root, &wt_dir, &branch).await?;
+                    let wt_str = wt_dir.to_string_lossy().to_string();
+                    created_worktree = Some((repo_root, wt_dir, branch.clone()));
+                    (wt_str.clone(), Some(branch), Some(wt_str))
+                }
+            }
         };
-        let mut record = Self::build_record(
-            Self::new_id(),
-            title,
-            body.to_string(),
-            RunMode::Cwd,
-            project.clone(),
-            situation,
-            None,
-            false,
-            stamp,
-        );
-        record.console_session_id = Some(manager.session_id.clone());
-        record.project = Some(project.clone());
-        record.sources = sources;
-        let task = self.store.mutate_tasks(|tasks| {
-            tasks.push(record.clone());
-            Ok(record.clone())
+
+        let created = match self.create_exec_session(&exec_dir).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.rollback_worktree(created_worktree).await;
+                return Err(err);
+            }
+        };
+
+        let (chosen_model, chosen_idx) = self.resolve_initial_model(&task);
+        if let Some(route) = chosen_model.as_deref() {
+            let _ = self.apply_session_model(&created.session_id, route).await;
+        }
+
+        let mut prospective = task.clone();
+        prospective.run_mode = run_mode;
+        prospective.directory = exec_dir.clone();
+        prospective.worktree_branch = wt_branch.clone();
+        prospective.worktree_path = wt_path.clone();
+        prospective.exec_session_id = Some(created.session_id.clone());
+        prospective.model = chosen_model.clone();
+        let brief = briefs::execution_brief(&prospective, task.status == Status::Failed);
+
+        let delivered = match self
+            .bridge
+            .deliver_message(DeliverMessageRequest {
+                session_id: created.session_id.clone(),
+                text: brief,
+                source: MessageSourceKind::TaskManager,
+            })
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.rollback_worktree(created_worktree).await;
+                return Err(err);
+            }
+        };
+
+        let session_id = created.session_id;
+        let updated = self.store.mutate_task(&task.id, |t| {
+            t.status = Status::Running;
+            t.run_mode = run_mode;
+            t.directory = exec_dir;
+            t.worktree_branch = wt_branch;
+            t.worktree_path = wt_path;
+            t.exec_session_id = Some(session_id.clone());
+            t.escalation_index = chosen_idx;
+            if let Some(ref m) = chosen_model {
+                t.model = Some(m.clone());
+                if t.model_history.is_empty() {
+                    t.model_history.push(ModelAttempt {
+                        model: m.clone(),
+                        reason: "首次执行".into(),
+                        at: now_ms(),
+                    });
+                }
+            }
+            t.acknowledged = false;
+            Ok(())
         })?;
-        let brief = render::build_project_brief(&task, false);
-        let delivered = self.deliver_to_session(&manager.session_id, &brief, None).await?;
-        Ok(ProjectDispatchResult {
-            task_id: task.id,
-            project,
-            manager_session_id: manager.session_id,
-            delivered,
+
+        let _ = self
+            .bridge
+            .ensure_workspace_seat(EnsureWorkspaceSeatRequest {
+                path: updated.project.clone(),
+                title: basename_of(&updated.project),
+                session_ids: vec![session_id.clone()],
+            })
+            .await;
+
+        Ok(StartResult {
+            task: updated,
+            session_id,
+            delivered: delivered.transport,
             reused: false,
         })
     }
 
-    pub(crate) fn set_project_sources(&self, project: &str, sources: Vec<String>) -> Result<ProjectSourcesResult> {
-        let key = project.trim();
-        if key.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "a project is required"));
+    async fn create_exec_session(&self, exec_dir: &str) -> Result<CreateSessionResponse> {
+        match self
+            .bridge
+            .create_session(CreateSessionRequest {
+                cwd: exec_dir.to_string(),
+                agent_preset: EXEC_PRESET.to_string(),
+            })
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) if should_fallback_exec_preset(&err) => {
+                self.bridge
+                    .create_session(CreateSessionRequest {
+                        cwd: exec_dir.to_string(),
+                        agent_preset: "all".to_string(),
+                    })
+                    .await
+            }
+            Err(err) => Err(err),
         }
-        let mut seen = std::collections::BTreeSet::new();
-        let wanted: Vec<String> = sources
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && seen.insert(s.clone()))
-            .collect();
-        let k = key.to_string();
-        let stamp = now_ms();
-        let stored = wanted.clone();
-        self.store.mutate_console(|state| {
-            let rec = state
-                .projects
-                .as_mut()
-                .and_then(|m| m.get_mut(&k))
-                .ok_or_else(|| {
-                    OrchestratorError::new(
-                        ErrorCode::TaskNotFound,
-                        format!("project {k} has no project manager yet"),
-                    )
-                })?;
-            rec.sources = if stored.is_empty() { None } else { Some(stored.clone()) };
-            rec.last_used_at = Some(stamp);
-            rec.updated_at = Some(stamp);
-            Ok(())
-        })?;
-        Ok(ProjectSourcesResult {
-            project: k,
-            sources: wanted,
-        })
     }
-    pub(crate) async fn add_question(&self, task_id: &str, text: &str, recommendation: Option<&str>) -> Result<TaskQuestion> {
-        let body = text.trim();
-        if body.is_empty() {
+
+    async fn rollback_worktree(&self, created: Option<(PathBuf, PathBuf, String)>) {
+        if let Some((repo_root, wt_dir, branch)) = created {
+            let _wt_guard = self.worktree_lock.lock().await;
+            git::remove_worktree(&repo_root, &wt_dir, Some(&branch)).await;
+        }
+    }
+
+    // --- Questions, Reports, Status ---
+
+    pub async fn add_question(
+        &self,
+        task_id: &str,
+        text: &str,
+        recommendation: Option<&str>,
+        blocking: bool,
+    ) -> Result<(TaskRecord, TaskQuestion)> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "question text is required"));
         }
-        let _guard = self.task_locks.lock(task_id).await;
+        let rec = recommendation
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let _task_guard = self.task_locks.lock(task_id).await;
         let question = TaskQuestion {
-            id: Self::new_id(),
-            text: body.to_string(),
-            recommendation: recommendation
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
+            id: format!("q-{}", short_task_id(&uuid::Uuid::new_v4().to_string())),
+            text: trimmed.to_string(),
+            recommendation: rec,
+            blocking,
             at: now_ms(),
             answer: None,
         };
-        let q = question.clone();
-        let (_, ()) = self.mutate_task(task_id, |t| {
-            if t.status == Status::Done {
-                return Err(OrchestratorError::new(
-                    ErrorCode::InvalidStatus,
-                    format!("task {task_id} is already done"),
-                ));
+        let q_clone = question.clone();
+        let reason = if blocking { Some(trimmed.to_string()) } else { None };
+        let updated = self.store.mutate_task(task_id.trim(), |t| {
+            t.questions.push(q_clone);
+            t.status = Status::Waiting;
+            if reason.is_some() {
+                t.pause_reason = reason;
             }
-            t.questions.get_or_insert_with(Vec::new).push(q.clone());
-            t.status = Status::WaitingReply;
             Ok(())
         })?;
-        Ok(question)
+        Ok((updated, question))
     }
 
-    pub(crate) fn add_next_step(&self, task_id: &str, text: &str, decided_by: DecidedBy) -> Result<TaskNextStep> {
-        let body = text.trim();
-        if body.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "next step text is required"));
-        }
-        let step = TaskNextStep {
-            id: Self::new_id(),
-            text: body.to_string(),
-            decided_by,
-            at: now_ms(),
-        };
-        let s = step.clone();
-        let (_, ()) = self.mutate_task(task_id, |t| {
-            t.next_steps.get_or_insert_with(Vec::new).push(s.clone());
-            Ok(())
-        })?;
-        Ok(step)
-    }
-
-    pub(crate) async fn answer_question(
+    pub async fn answer_question(
         &self,
         task_id: &str,
-        question_id: Option<&str>,
+        question_id: &str,
         text: &str,
-        manager_session_id: Option<&str>,
     ) -> Result<AnswerResult> {
-        let body = text.trim();
-        if body.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "an answer is required"));
+        let qid = question_id.trim();
+        let answer_text = text.trim();
+        if qid.is_empty() || answer_text.is_empty() {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "questionId and answer text are required",
+            ));
         }
-        let _guard = self.task_locks.lock(task_id).await;
-        // C4: blank/absent question id means "the first open question".
-        let qid = question_id.map(str::trim).filter(|s| !s.is_empty());
+        let (updated, delivered, reopened_from_done) = {
+            let _task_guard = self.task_locks.lock(task_id).await;
+            let mut answered_question: Option<TaskQuestion> = None;
+            let mut reopened_from_done = false;
+            let updated = self.store.mutate_task(task_id.trim(), |t| {
+                let q = t
+                    .questions
+                    .iter_mut()
+                    .find(|q| q.id == qid)
+                    .ok_or_else(|| {
+                        OrchestratorError::new(
+                            ErrorCode::QuestionNotFound,
+                            format!("question {qid} not found"),
+                        )
+                    })?;
+                if q.answer.is_some() {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::AlreadyAnswered,
+                        format!("question {qid} is already answered"),
+                    ));
+                }
+                q.answer = Some(QuestionAnswer {
+                    text: answer_text.to_string(),
+                    at: now_ms(),
+                });
+                answered_question = Some(q.clone());
+                let was_done = t.status == Status::Done;
+                if !t.has_open_questions() {
+                    if t.exec_session_id.is_some() {
+                        if matches!(
+                            t.status,
+                            Status::Waiting | Status::Done | Status::Failed | Status::Paused | Status::Queued
+                        ) {
+                            t.status = Status::Running;
+                            t.pause_reason = None;
+                            t.acknowledged = false;
+                            t.title = strip_done_title_suffix(&t.title);
+                            reopened_from_done = was_done;
+                        }
+                    } else if t.status == Status::Waiting {
+                        t.pause_reason = None;
+                        t.status = Status::Queued;
+                        t.title = strip_done_title_suffix(&t.title);
+                    }
+                } else if was_done {
+                    t.status = Status::Waiting;
+                    t.acknowledged = false;
+                    t.title = strip_done_title_suffix(&t.title);
+                    reopened_from_done = true;
+                }
+                Ok(())
+            })?;
+
+            if updated.status == Status::Running || reopened_from_done {
+                self.clear_sidebar_shown(updated.exec_session_id.as_deref());
+            }
+
+            let Some(answered) = answered_question.as_ref() else {
+                return Err(OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    "answered question missing after mutation",
+                ));
+            };
+            let brief = briefs::question_answer_brief(&updated, answered, answer_text);
+            let mut delivered = "none".to_string();
+            let targets = [
+                updated.exec_session_id.as_deref(),
+                updated.project_session_id.as_deref(),
+                updated.global_session_id.as_deref(),
+            ];
+            for target in targets.into_iter().flatten() {
+                if let Ok(resp) = self
+                    .bridge
+                    .deliver_message(DeliverMessageRequest {
+                        session_id: target.to_string(),
+                        text: brief.clone(),
+                        source: MessageSourceKind::User,
+                    })
+                    .await
+                {
+                    delivered = resp.transport.as_str().to_string();
+                    break;
+                }
+            }
+            (updated, delivered, reopened_from_done)
+        };
+
+        if reopened_from_done
+            && let Some(gid) = updated.goal_id.as_deref()
+        {
+            self.clear_goal_acceptance(&updated.project, gid).await;
+        }
+
+        Ok(AnswerResult {
+            task: updated,
+            delivered,
+        })
+    }
+
+    pub async fn submit_report(
+        &self,
+        task_id: &str,
+        status: Status,
+        text: &str,
+        evidence: Option<Vec<String>>,
+        caller_session_id: Option<&str>,
+    ) -> Result<ReportResult> {
+        if !matches!(status, Status::Done | Status::Failed) {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "report status must be done or failed",
+            ));
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "report text is required"));
+        }
+        let cleaned_evidence = evidence.and_then(|items| {
+            let kept: Vec<String> = items
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if kept.is_empty() { None } else { Some(kept) }
+        });
+        let (updated, report) = {
+            let _task_guard = self.task_locks.lock(task_id).await;
+            let report = TaskReport {
+                text: trimmed.to_string(),
+                at: now_ms(),
+                evidence: cleaned_evidence,
+                status: Some(status.as_str().to_string()),
+            };
+            let report_clone = report.clone();
+            let updated = self.store.mutate_task(task_id.trim(), |t| {
+                t.push_report(report_clone);
+                t.status = status;
+                t.acknowledged = false;
+                t.title = strip_done_title_suffix(&t.title);
+                if status == Status::Done {
+                    t.pause_reason = None;
+                }
+                Ok(())
+            })?;
+            (updated, report)
+        };
+
+        // Clear prior rejection on gates so a reworked goal re-enters ready-for-acceptance state.
+        if status == Status::Done
+            && let Some(gid) = updated.goal_id.as_deref()
+        {
+            self.clear_goal_rejection(&updated.project, gid).await;
+        }
+
+        let mut notified_project_manager = false;
+        if let Some(proj_sid) = updated.project_session_id.as_deref() {
+            let caller = caller_session_id.map(str::trim).filter(|s| !s.is_empty());
+            if caller != Some(proj_sid) {
+                let note = briefs::report_notification_brief(&updated, &report);
+                if self
+                    .bridge
+                    .deliver_message(DeliverMessageRequest {
+                        session_id: proj_sid.to_string(),
+                        text: note,
+                        source: MessageSourceKind::TaskManager,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    notified_project_manager = true;
+                }
+            }
+        }
+
+        let auto_started = if status == Status::Done {
+            self.schedule_ready_tasks(&updated.project).await
+        } else {
+            Vec::new()
+        };
+
+        Ok(ReportResult {
+            task: updated,
+            notified_project_manager,
+            auto_started,
+        })
+    }
+
+    pub async fn update_status(
+        &self,
+        task_id: &str,
+        action: &str,
+        reason: Option<&str>,
+    ) -> Result<StatusActionResult> {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "taskId is required"));
+        }
+        let _task_guard = self.task_locks.lock(tid).await;
+        match action.trim() {
+            "acknowledge" => {
+                let updated = self.store.mutate_task(tid, |t| {
+                    t.acknowledged = true;
+                    Ok(())
+                })?;
+                self.clear_sidebar_shown(updated.exec_session_id.as_deref());
+                Ok(StatusActionResult {
+                    ok: true,
+                    task: Some(updated),
+                    deleted_id: None,
+                })
+            }
+            "done" => {
+                let updated = self.store.mutate_task(tid, |t| {
+                    t.status = Status::Done;
+                    t.acknowledged = true;
+                    t.pause_reason = None;
+                    Ok(())
+                })?;
+                self.clear_sidebar_shown(updated.exec_session_id.as_deref());
+                drop(_task_guard);
+                if let Some(gid) = updated.goal_id.as_deref() {
+                    self.clear_goal_rejection(&updated.project, gid).await;
+                }
+                let _ = self.schedule_ready_tasks(&updated.project).await;
+                Ok(StatusActionResult {
+                    ok: true,
+                    task: Some(updated),
+                    deleted_id: None,
+                })
+            }
+            "pause" => {
+                let reason_text = reason.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+                let updated = self.store.mutate_task(tid, |t| {
+                    t.status = Status::Paused;
+                    t.pause_reason = reason_text.or_else(|| Some("用户手动暂停".into()));
+                    Ok(())
+                })?;
+                Ok(StatusActionResult {
+                    ok: true,
+                    task: Some(updated),
+                    deleted_id: None,
+                })
+            }
+            "resume" => {
+                let updated = self.store.mutate_task(tid, |t| {
+                    t.pause_reason = None;
+                    if t.status == Status::Paused {
+                        t.status = if t.exec_session_id.is_some() {
+                            Status::Running
+                        } else {
+                            Status::Queued
+                        };
+                    }
+                    Ok(())
+                })?;
+                drop(_task_guard);
+                if updated.status == Status::Queued {
+                    let _ = self.schedule_ready_tasks(&updated.project).await;
+                }
+                Ok(StatusActionResult {
+                    ok: true,
+                    task: Some(updated),
+                    deleted_id: None,
+                })
+            }
+            "fail" => {
+                let reason_text = reason.map(str::trim).filter(|s| !s.is_empty());
+                let updated = self.store.mutate_task(tid, |t| {
+                    t.status = Status::Failed;
+                    if let Some(msg) = reason_text {
+                        t.push_report(TaskReport {
+                            text: msg.to_string(),
+                            at: now_ms(),
+                            evidence: None,
+                            status: Some("failed".to_string()),
+                        });
+                    }
+                    Ok(())
+                })?;
+                Ok(StatusActionResult {
+                    ok: true,
+                    task: Some(updated),
+                    deleted_id: None,
+                })
+            }
+            "retry" => {
+                self.store.mutate_task(tid, |t| {
+                    t.auto_retries = 0;
+                    Ok(())
+                })?;
+                let started = self.start_execution_locked(tid, None).await?;
+                Ok(StatusActionResult {
+                    ok: true,
+                    task: Some(started.task),
+                    deleted_id: None,
+                })
+            }
+            "rework" => {
+                let feedback = reason
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("人工检查未通过，升级模型交接返工。");
+                let task = self.load_task(tid)?;
+                let next = self.resolve_next_escalated_model(&task, None);
+                let escalated_route = next.as_ref().map(|(m, _)| m.clone());
+                let next_idx = next.as_ref().map(|(_, i)| *i).unwrap_or(task.escalation_index);
+                if let Some(exec_sid) = task.exec_session_id.as_deref() {
+                    if let Some(route) = escalated_route.as_deref() {
+                        let _ = self.apply_session_model(exec_sid, route).await;
+                    }
+                    let brief = briefs::rejection_rework_brief(
+                        &task,
+                        "人工检查",
+                        &task.title,
+                        feedback,
+                        escalated_route.as_deref(),
+                    );
+                    self.bridge
+                        .deliver_message(DeliverMessageRequest {
+                            session_id: exec_sid.to_string(),
+                            text: brief,
+                            source: MessageSourceKind::User,
+                        })
+                        .await?;
+                    let updated = self.store.mutate_task(tid, |t| {
+                        t.status = Status::Running;
+                        t.acknowledged = false;
+                        t.pause_reason = None;
+                        t.escalation_index = next_idx;
+                        if let Some(ref m) = escalated_route {
+                            t.model = Some(m.clone());
+                            t.model_history.push(ModelAttempt {
+                                model: m.clone(),
+                                reason: format!("检查打回升级返工：{feedback}"),
+                                at: now_ms(),
+                            });
+                        }
+                        Ok(())
+                    })?;
+                    Ok(StatusActionResult {
+                        ok: true,
+                        task: Some(updated),
+                        deleted_id: None,
+                    })
+                } else {
+                    self.store.mutate_task(tid, |t| {
+                        t.status = Status::Queued;
+                        t.acknowledged = false;
+                        t.escalation_index = next_idx;
+                        if let Some(ref m) = escalated_route {
+                            t.model = Some(m.clone());
+                            t.model_history.push(ModelAttempt {
+                                model: m.clone(),
+                                reason: format!("检查打回升级返工：{feedback}"),
+                                at: now_ms(),
+                            });
+                        }
+                        t.content.push_str("\n\n## 验收返工意见\n");
+                        t.content.push_str(feedback);
+                        Ok(())
+                    })?;
+                    let started = self.start_execution_locked(tid, None).await?;
+                    Ok(StatusActionResult {
+                        ok: true,
+                        task: Some(started.task),
+                        deleted_id: None,
+                    })
+                }
+            }
+            "delete" => {
+                let task = self.load_task(tid)?;
+                if task.status == Status::Running {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::TaskRunning,
+                        "cannot delete a running task; stop or fail it first",
+                    ));
+                }
+                if let Some(wt_path) = task.worktree_path.as_deref() {
+                    let _wt_guard = self.worktree_lock.lock().await;
+                    git::remove_worktree(
+                        Path::new(&task.project),
+                        Path::new(wt_path),
+                        task.worktree_branch.as_deref(),
+                    )
+                    .await;
+                }
+                let project_root = task.project.clone();
+                self.store.delete_task(tid)?;
+                drop(_task_guard);
+                self.sync_project_graph(&project_root).await;
+                Ok(StatusActionResult {
+                    ok: true,
+                    task: None,
+                    deleted_id: Some(tid.to_string()),
+                })
+            }
+            other => Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("unsupported status action: {other}"),
+            )),
+        }
+    }
+
+    // --- Project Graph Refactoring, Auto-Scheduling & Acceptance Gates ---
+
+    /// Automatically materialize, update, or prune a project's DAG directly from its tasks.
+    /// Must NOT be called while holding `task_locks` (preserves lock order: graph_locks -> task_locks).
+    async fn sync_project_graph(&self, project: &str) {
+        let _graph_guard = self.graph_locks.lock(project).await;
+        let existing = match self.store.get_graph(project) {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let all_tasks = match self.store.list_tasks() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let proj_tasks: Vec<TaskRecord> = all_tasks
+            .into_iter()
+            .filter(|t| t.project == project)
+            .collect();
+        if proj_tasks.is_empty() {
+            if let Some(ref g) = existing
+                && graph::is_auto_only_graph(g)
+            {
+                let _ = self.store.delete_graph(project);
+            }
+            return;
+        }
+        if let Some((next_graph, updates)) =
+            graph::sync_graph_with_tasks(project, existing, &proj_tasks, now_ms())
+        {
+            for (tid, gid) in updates {
+                let _ = self.store.mutate_task(&tid, |t| {
+                    t.goal_id = Some(gid.clone());
+                    Ok(())
+                });
+            }
+            let _ = self.store.upsert_graph(&next_graph);
+        }
+    }
+
+    async fn clear_goal_rejection(&self, project: &str, goal_id: &str) {
+        let _graph_guard = self.graph_locks.lock(project).await;
+        let Ok(Some(mut graph)) = self.store.get_graph(project) else {
+            return;
+        };
+        let mut changed = false;
+        for gate in &mut graph.gates {
+            if matches!(gate.decisions.get(goal_id).map(|d| d.verdict), Some(GateVerdict::Rejected)) {
+                gate.decisions.remove(goal_id);
+                gate.updated_at = now_ms();
+                changed = true;
+            }
+        }
+        if changed {
+            graph.updated_at = now_ms();
+            let _ = self.store.upsert_graph(&graph);
+        }
+    }
+
+    async fn clear_goal_acceptance(&self, project: &str, goal_id: &str) {
+        let _graph_guard = self.graph_locks.lock(project).await;
+        let Ok(Some(mut graph)) = self.store.get_graph(project) else {
+            return;
+        };
+        let mut changed = false;
+        for gate in &mut graph.gates {
+            if matches!(gate.decisions.get(goal_id).map(|d| d.verdict), Some(GateVerdict::Accepted)) {
+                gate.decisions.remove(goal_id);
+                gate.updated_at = now_ms();
+                changed = true;
+            }
+        }
+        if changed {
+            graph.updated_at = now_ms();
+            let _ = self.store.upsert_graph(&graph);
+        }
+    }
+
+    /// Automatically launch ready downstream tasks for `project` up to bounded concurrency.
+    /// Concurrent runs in a git repository automatically isolate into separate worktrees.
+    pub async fn schedule_ready_tasks(&self, project: &str) -> Vec<String> {
+        let project_root = project.trim();
+        if project_root.is_empty() {
+            return Vec::new();
+        }
+        let is_git = git::is_git_repo(Path::new(project_root)).await;
+        let effective_max = if is_git { MAX_CONCURRENT_PER_PROJECT } else { 1 };
+        let (ready_ids, already_running, mode_by_id) = {
+            let _graph_guard = self.graph_locks.lock(project_root).await;
+            let graph = self.store.get_graph(project_root).ok().flatten();
+            let all_tasks = match self.store.list_tasks() {
+                Ok(t) => t,
+                Err(_) => return Vec::new(),
+            };
+            let proj_tasks: Vec<TaskRecord> = all_tasks
+                .into_iter()
+                .filter(|t| t.project == project_root)
+                .collect();
+            let running = proj_tasks
+                .iter()
+                .filter(|t| t.status == Status::Running)
+                .count();
+            let modes: HashMap<String, RunMode> = proj_tasks
+                .iter()
+                .map(|t| (t.id.clone(), t.run_mode))
+                .collect();
+            let ready = graph::select_ready_tasks(graph.as_ref(), &proj_tasks, effective_max);
+            (ready, running, modes)
+        };
+
+        let mut started = Vec::new();
+        let wave_len = ready_ids.len();
+        for tid in ready_ids {
+            let need_isolation = is_git && (already_running + started.len() >= 1 || wave_len > 1);
+            let mode_override = if need_isolation && mode_by_id.get(&tid) == Some(&RunMode::Cwd) {
+                Some(RunMode::Worktree)
+            } else {
+                None
+            };
+            if self.start_execution(&tid, mode_override).await.is_ok() {
+                started.push(tid);
+            }
+        }
+        started
+    }
+
+    pub async fn refactor_project_plan(
+        &self,
+        input: RefactorPlanInput,
+        caller_session_id: Option<&str>,
+    ) -> Result<RefactorPlanResult> {
+        let resolved = self.resolve_path(&input.project)?;
+        let dir = git::ensure_project_dir(&resolved).await?;
+        let project_root = git::git_root_of(Path::new(&dir)).await;
         let stamp = now_ms();
-        let (task, question) = self.mutate_task(task_id, |t| apply_answer_to_task(t, qid, body, stamp))?;
-        let answer_text = render::build_answer_text(&task, &question, body);
-        let manager = manager_session_id
+
+        let (saved_graph, saved_tasks, merged_count, removed_task_ids, pruned_empty_goal_ids, empty_goal_ids) = {
+            let _graph_guard = self.graph_locks.lock(&project_root).await;
+            let mut graph = self
+                .store
+                .get_graph(&project_root)?
+                .unwrap_or_else(|| ProjectGraph {
+                    project: project_root.clone(),
+                    goals: Vec::new(),
+                    gates: Vec::new(),
+                    updated_at: stamp,
+                });
+            let all_tasks = self.store.list_tasks()?;
+            let other_ids: HashSet<String> = all_tasks
+                .iter()
+                .filter(|t| t.project != project_root)
+                .map(|t| t.id.clone())
+                .collect();
+            let mut proj_tasks: BTreeMap<String, TaskRecord> = all_tasks
+                .into_iter()
+                .filter(|t| t.project == project_root)
+                .map(|t| (t.id.clone(), t))
+                .collect();
+            let goals_with_tasks_before: HashSet<String> = proj_tasks
+                .values()
+                .filter_map(|t| t.goal_id.clone())
+                .collect();
+            let explicitly_upserted_goals: HashSet<String> = input
+                .upsert_goals
+                .iter()
+                .map(|g| g.id.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let console = self.store.load_console().unwrap_or_default();
+            let default_project_sid = console
+                .projects
+                .get(&project_root)
+                .map(|m| m.session_id.clone())
+                .or_else(|| {
+                    caller_session_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
+            let default_global_sid = console.global.map(|g| g.session_id);
+
+            // 1. Remove gates
+            let rm_gates: HashSet<String> = input
+                .remove_gate_ids
+                .into_iter()
+                .filter_map(trim_opt)
+                .collect();
+            if !rm_gates.is_empty() {
+                graph.gates.retain(|g| !rm_gates.contains(&g.id));
+                for goal in &mut graph.goals {
+                    goal.depends_on.retain(|d| !rm_gates.contains(d));
+                }
+            }
+
+            // 2. Remove goals
+            let rm_goals: HashSet<String> = input
+                .remove_goal_ids
+                .into_iter()
+                .filter_map(trim_opt)
+                .collect();
+            if !rm_goals.is_empty() {
+                graph.goals.retain(|g| !rm_goals.contains(&g.id));
+                for goal in &mut graph.goals {
+                    goal.depends_on.retain(|d| !rm_goals.contains(d));
+                }
+                for gate in &mut graph.gates {
+                    gate.goal_ids.retain(|gid| !rm_goals.contains(gid));
+                    for gid in &rm_goals {
+                        gate.decisions.remove(gid);
+                    }
+                }
+                for t in proj_tasks.values_mut() {
+                    if t.goal_id.as_deref().is_some_and(|g| rm_goals.contains(g)) {
+                        t.goal_id = None;
+                    }
+                }
+            }
+
+            // 3. Upsert goals
+            for g_in in input.upsert_goals {
+                let gid = g_in.id.trim().to_string();
+                let title = g_in.title.trim().to_string();
+                if gid.is_empty() || title.is_empty() {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        "goal id and title are required",
+                    ));
+                }
+                if let Some(existing) = graph.goals.iter_mut().find(|g| g.id == gid) {
+                    existing.title = title;
+                    if g_in.description.is_some() {
+                        existing.description = g_in.description.and_then(trim_opt);
+                    }
+                    if g_in.batch.is_some() {
+                        existing.batch = g_in.batch.and_then(trim_opt);
+                    }
+                    if let Some(deps) = g_in.depends_on {
+                        existing.depends_on = deps.into_iter().filter_map(trim_opt).collect();
+                    }
+                    if let Some(fin) = g_in.finalized {
+                        existing.finalized = fin;
+                    }
+                    if let Some(p) = g_in.paused {
+                        existing.paused = p;
+                        if !p {
+                            existing.pause_reason = None;
+                        }
+                    }
+                    if g_in.pause_reason.is_some() {
+                        existing.pause_reason = g_in.pause_reason.and_then(trim_opt);
+                    }
+                    if let Some(ord) = g_in.order {
+                        existing.order = ord;
+                    }
+                    existing.updated_at = stamp;
+                } else {
+                    let next_order = g_in.order.unwrap_or_else(|| graph.goals.len() as i32 + 1);
+                    graph.goals.push(GoalNode {
+                        id: gid,
+                        title,
+                        description: g_in.description.and_then(trim_opt),
+                        batch: g_in.batch.and_then(trim_opt),
+                        depends_on: g_in
+                            .depends_on
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(trim_opt)
+                            .collect(),
+                        finalized: g_in.finalized.unwrap_or(true),
+                        paused: g_in.paused.unwrap_or(false),
+                        pause_reason: g_in.pause_reason.and_then(trim_opt),
+                        order: next_order,
+                        created_at: stamp,
+                        updated_at: stamp,
+                    });
+                }
+            }
+
+            // 4. Upsert acceptance gates
+            let input_has_custom_gate = input
+                .upsert_gates
+                .iter()
+                .any(|g| !g.id.trim().is_empty() && g.id.trim() != graph::AUTO_GATE_ID);
+            let input_upserted_auto_gate = input
+                .upsert_gates
+                .iter()
+                .any(|g| g.id.trim() == graph::AUTO_GATE_ID);
+            for gate_in in input.upsert_gates {
+                let id = gate_in.id.trim().to_string();
+                let title = gate_in.title.trim().to_string();
+                if id.is_empty() || title.is_empty() {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        "gate id and title are required",
+                    ));
+                }
+                if let Some(existing) = graph.gates.iter_mut().find(|g| g.id == id) {
+                    existing.title = title;
+                    if let Some(gids) = gate_in.goal_ids {
+                        let cleaned: Vec<String> = gids.into_iter().filter_map(trim_opt).collect();
+                        let keep: HashSet<&str> = cleaned.iter().map(String::as_str).collect();
+                        existing.decisions.retain(|k, _| keep.contains(k.as_str()));
+                        existing.goal_ids = cleaned;
+                    }
+                    if let Some(blocking) = gate_in.blocking {
+                        existing.blocking = blocking;
+                    }
+                    if let Some(ord) = gate_in.order {
+                        existing.order = ord;
+                    }
+                    existing.updated_at = stamp;
+                } else {
+                    let next_order = gate_in.order.unwrap_or_else(|| graph.gates.len() as i32 + 1);
+                    graph.gates.push(AcceptanceGate {
+                        id,
+                        title,
+                        goal_ids: gate_in
+                            .goal_ids
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(trim_opt)
+                            .collect(),
+                        blocking: gate_in.blocking.unwrap_or(false),
+                        decisions: BTreeMap::new(),
+                        order: next_order,
+                        created_at: stamp,
+                        updated_at: stamp,
+                    });
+                }
+            }
+
+            // 5. Merge duplicate / overlapping tasks
+            let mut deleted_ids: Vec<String> = Vec::new();
+            let mut merged_count = 0usize;
+            for merge in input.merge_tasks {
+                let target_id = merge.target_task_id.trim().to_string();
+                if !proj_tasks.contains_key(&target_id) {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::TaskNotFound,
+                        format!("merge target task {target_id} not found in project"),
+                    ));
+                }
+                let mut appended = Vec::new();
+                for raw_from in merge.merge_from_task_ids {
+                    let from_id = raw_from.trim().to_string();
+                    if from_id.is_empty() || from_id == target_id {
+                        continue;
+                    }
+                    let Some(from_task) = proj_tasks.get(&from_id) else {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::TaskNotFound,
+                            format!("merge source task {from_id} not found in project"),
+                        ));
+                    };
+                    if from_task.status == Status::Running {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::TaskRunning,
+                            format!("cannot merge running task {from_id}; pause it first"),
+                        ));
+                    }
+                    appended.push(format!("[合并自 {}] {}", from_task.title, from_task.content));
+                    proj_tasks.remove(&from_id);
+                    deleted_ids.push(from_id.clone());
+                    merged_count += 1;
+                    // Rewrite any depends_on pointing to from_id -> target_id
+                    for t in proj_tasks.values_mut() {
+                        for dep in &mut t.depends_on {
+                            if dep == &from_id {
+                                *dep = target_id.clone();
+                            }
+                        }
+                        t.depends_on.retain(|d| d != &t.id);
+                    }
+                }
+                if let Some(target) = proj_tasks.get_mut(&target_id) {
+                    if let Some(t_title) = merge.title.and_then(trim_opt) {
+                        target.title = strip_done_title_suffix(&t_title);
+                    }
+                    if let Some(t_content) = merge.content.and_then(trim_opt) {
+                        target.content = t_content;
+                    } else if !appended.is_empty() {
+                        target.content.push_str("\n\n");
+                        target.content.push_str(&appended.join("\n"));
+                    }
+                    target.updated_at = stamp;
+                }
+            }
+
+            // 6. Remove obsolete tasks
+            for raw_id in input.remove_task_ids {
+                let rm_id = raw_id.trim().to_string();
+                if rm_id.is_empty() {
+                    continue;
+                }
+                if let Some(existing) = proj_tasks.get(&rm_id) {
+                    if existing.status == Status::Running {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::TaskRunning,
+                            format!("cannot remove running task {rm_id}; pause it first"),
+                        ));
+                    }
+                    proj_tasks.remove(&rm_id);
+                    deleted_ids.push(rm_id.clone());
+                    for t in proj_tasks.values_mut() {
+                        t.depends_on.retain(|d| d != &rm_id);
+                    }
+                }
+            }
+
+            // 7. Upsert tasks
+            for t_in in input.upsert_tasks {
+                let req_id = t_in.id.and_then(trim_opt);
+                if let Some(ref existing_id) = req_id
+                    && let Some(existing) = proj_tasks.get_mut(existing_id)
+                {
+                    if let Some(title) = t_in.title.and_then(trim_opt) {
+                        existing.title = strip_done_title_suffix(&title);
+                    }
+                    if let Some(content) = t_in.content.and_then(trim_opt) {
+                        existing.content = content;
+                    }
+                    if let Some(gid) = t_in.goal_id {
+                        existing.goal_id = trim_opt(gid);
+                    }
+                    if let Some(b) = t_in.batch {
+                        existing.batch = trim_opt(b);
+                    }
+                    if let Some(deps) = t_in.depends_on {
+                        existing.depends_on = deps.into_iter().filter_map(trim_opt).collect();
+                    }
+                    if let Some(rm) = t_in.run_mode {
+                        existing.run_mode = rm;
+                    }
+                    if let Some(nr) = t_in.needs_review {
+                        existing.needs_review = nr;
+                    }
+                    if let Some(ref raw_model) = t_in.model {
+                        let routing = self.store.load_routing().unwrap_or_default();
+                        if routing.ai_auto_select
+                            && let Some((p, m)) = split_model_route(raw_model)
+                        {
+                            existing.model = Some(format!("{p}/{m}"));
+                        }
+                    }
+                    if let Some(paused) = t_in.paused {
+                        if paused && matches!(existing.status, Status::Queued | Status::Running | Status::Waiting) {
+                            existing.status = Status::Paused;
+                            existing.pause_reason = t_in
+                                .pause_reason
+                                .and_then(trim_opt)
+                                .or_else(|| Some("项目管理器重构暂缓".into()));
+                        } else if !paused && existing.status == Status::Paused {
+                            existing.pause_reason = None;
+                            existing.status = if existing.exec_session_id.is_some() {
+                                Status::Running
+                            } else {
+                                Status::Queued
+                            };
+                        }
+                    }
+                    existing.updated_at = stamp;
+                } else {
+                    let content = t_in.content.and_then(trim_opt).ok_or_else(|| {
+                        OrchestratorError::new(
+                            ErrorCode::InvalidInput,
+                            "new task in upsertTasks requires content",
+                        )
+                    })?;
+                    let title = t_in
+                        .title
+                        .and_then(trim_opt)
+                        .unwrap_or_else(|| auto_title(&content));
+                    let tid = match req_id {
+                        Some(custom) if !other_ids.contains(&custom) => custom,
+                        Some(colliding) => {
+                            return Err(OrchestratorError::new(
+                                ErrorCode::InvalidInput,
+                                format!("task id {colliding} already belongs to another project"),
+                            ));
+                        }
+                        None => uuid::Uuid::new_v4().to_string(),
+                    };
+                    let is_paused = t_in.paused.unwrap_or(false);
+                    proj_tasks.insert(
+                        tid.clone(),
+                        TaskRecord {
+                            id: tid,
+                            title,
+                            content,
+                            status: if is_paused { Status::Paused } else { Status::Queued },
+                            project: project_root.clone(),
+                            directory: dir.clone(),
+                            run_mode: t_in.run_mode.unwrap_or_default(),
+                            worktree_branch: None,
+                            worktree_path: None,
+                            global_session_id: default_global_sid.clone(),
+                            project_session_id: default_project_sid.clone(),
+                            exec_session_id: None,
+                            source: None,
+                            goal_id: t_in.goal_id.and_then(trim_opt),
+                            batch: t_in.batch.and_then(trim_opt),
+                            depends_on: t_in
+                                .depends_on
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter_map(trim_opt)
+                                .collect(),
+                            pause_reason: if is_paused {
+                                t_in.pause_reason
+                                    .and_then(trim_opt)
+                                    .or_else(|| Some("项目管理器暂缓".into()))
+                            } else {
+                                None
+                            },
+                            model: {
+                                let routing = self.store.load_routing().unwrap_or_default();
+                                if routing.ai_auto_select {
+                                    t_in.model.and_then(|m| split_model_route(&m).map(|(p, id)| format!("{p}/{id}")))
+                                } else {
+                                    None
+                                }
+                            },
+                            escalation_index: 0,
+                            model_history: Vec::new(),
+                            needs_review: t_in.needs_review.unwrap_or(false),
+                            acknowledged: false,
+                            auto_retries: 0,
+                            questions: Vec::new(),
+                            report: None,
+                            reports: Vec::new(),
+                            created_at: stamp,
+                            updated_at: stamp,
+                        },
+                    );
+                }
+            }
+
+            // 7b. Auto-prune empty auto-goals and goals whose tasks were all removed/reassigned in this refactor.
+            let referenced_goals: HashSet<String> = proj_tasks
+                .values()
+                .filter_map(|t| t.goal_id.clone())
+                .collect();
+            let mut pruned_empty_goal_ids: Vec<String> = Vec::new();
+            let prune_goals: HashSet<String> = graph
+                .goals
+                .iter()
+                .filter(|g| {
+                    if referenced_goals.contains(&g.id) {
+                        return false;
+                    }
+                    if g.id.starts_with(graph::AUTO_GOAL_PREFIX) {
+                        return true;
+                    }
+                    let emptied_here = goals_with_tasks_before.contains(&g.id)
+                        && !explicitly_upserted_goals.contains(&g.id);
+                    if emptied_here {
+                        pruned_empty_goal_ids.push(g.id.clone());
+                    }
+                    emptied_here
+                })
+                .map(|g| g.id.clone())
+                .collect();
+            if !prune_goals.is_empty() {
+                graph.goals.retain(|g| !prune_goals.contains(&g.id));
+                for g in &mut graph.goals {
+                    g.depends_on.retain(|d| !prune_goals.contains(d));
+                }
+                for gate in &mut graph.gates {
+                    gate.goal_ids.retain(|gid| !prune_goals.contains(gid));
+                    for gid in &prune_goals {
+                        gate.decisions.remove(gid);
+                    }
+                }
+            }
+            let mut empty_goal_ids: Vec<String> = graph
+                .goals
+                .iter()
+                .filter(|g| !referenced_goals.contains(&g.id))
+                .map(|g| g.id.clone())
+                .collect();
+            empty_goal_ids.sort();
+            if input_has_custom_gate && !input_upserted_auto_gate {
+                graph.gates.retain(|g| g.id != graph::AUTO_GATE_ID);
+                for g in &mut graph.goals {
+                    g.depends_on.retain(|d| d != graph::AUTO_GATE_ID);
+                }
+            }
+
+            // 8. Validate combined DAG & task-to-goal references BEFORE any disk write.
+            graph::validate_graph(&graph)?;
+            let valid_goals: HashSet<&str> = graph.goals.iter().map(|g| g.id.as_str()).collect();
+            let tasks_vec: Vec<TaskRecord> = proj_tasks.values().cloned().collect();
+            for t in &tasks_vec {
+                if let Some(gid) = t.goal_id.as_deref()
+                    && !valid_goals.contains(gid)
+                {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        format!("task {} references unknown goal {gid}", t.id),
+                    ));
+                }
+            }
+            graph::validate_task_dependencies(&tasks_vec)?;
+
+            // 9. Persist validated graph & task mutations.
+            graph.updated_at = stamp;
+            self.store.upsert_graph(&graph)?;
+            for t in &tasks_vec {
+                self.store.upsert_task(t)?;
+            }
+            for rm in &deleted_ids {
+                let _ = self.store.delete_task(rm);
+            }
+            (graph, tasks_vec, merged_count, deleted_ids, pruned_empty_goal_ids, empty_goal_ids)
+        };
+
+        let auto_started = if input.auto_start.unwrap_or(true) {
+            self.schedule_ready_tasks(&project_root).await
+        } else {
+            Vec::new()
+        };
+
+        // Reload updated tasks if any auto-started.
+        let final_tasks = if auto_started.is_empty() {
+            saved_tasks
+        } else {
+            self.list_tasks(Some(&project_root), None, None)?
+        };
+
+        Ok(RefactorPlanResult {
+            graph: saved_graph,
+            tasks: final_tasks,
+            merged_count,
+            removed_task_ids,
+            auto_started,
+            pruned_empty_goal_ids,
+            empty_goal_ids,
+        })
+    }
+
+    pub async fn handle_graph_action(&self, input: GraphActionInput) -> Result<GraphActionResult> {
+        let resolved = self.resolve_path(&input.project)?;
+        let dir = git::ensure_project_dir(&resolved).await?;
+        let project_root = git::git_root_of(Path::new(&dir)).await;
+        let action = input.action.trim();
+
+        match action {
+            "request-refactor" => {
+                let req_text = input.text.as_deref().map(str::trim).unwrap_or("");
+                if req_text.is_empty() {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        "refactor request text is required",
+                    ));
+                }
+                let manager = self
+                    .ensure_manager_session(&project_root, Path::new(&project_root), PROJECT_MANAGER_PRESET, basename_of(&project_root))
+                    .await?;
+                let brief = briefs::refactor_request_brief(&project_root, req_text);
+                self.bridge
+                    .deliver_message(DeliverMessageRequest {
+                        session_id: manager.session_id.clone(),
+                        text: brief,
+                        source: MessageSourceKind::User,
+                    })
+                    .await?;
+                Ok(GraphActionResult {
+                    ok: true,
+                    graph: self.store.get_graph(&project_root)?,
+                    auto_started: Vec::new(),
+                    manager_session_id: Some(manager.session_id),
+                    reworked_task_id: None,
+                    escalated_model: None,
+                })
+            }
+            "finalize" | "unfinalize" | "pause" | "resume" | "start-goal" => {
+                let gid = input.goal_id.as_deref().map(str::trim).unwrap_or("");
+                if gid.is_empty() {
+                    return Err(OrchestratorError::new(ErrorCode::InvalidInput, "goalId is required"));
+                }
+                let updated_graph = {
+                    let _graph_guard = self.graph_locks.lock(&project_root).await;
+                    let mut graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
+                        OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found")
+                    })?;
+                    let goal = graph
+                        .goals
+                        .iter_mut()
+                        .find(|g| g.id == gid)
+                        .ok_or_else(|| {
+                            OrchestratorError::new(
+                                ErrorCode::TaskNotFound,
+                                format!("goal {gid} not found"),
+                            )
+                        })?;
+                    let stamp = now_ms();
+                    match action {
+                        "finalize" => {
+                            goal.finalized = true;
+                        }
+                        "unfinalize" => {
+                            goal.finalized = false;
+                        }
+                        "pause" => {
+                            goal.paused = true;
+                            goal.pause_reason = input
+                                .note
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .or_else(|| Some("用户暂停该目标及后续依赖".into()));
+                        }
+                        "resume" => {
+                            goal.paused = false;
+                            goal.pause_reason = None;
+                        }
+                        "start-goal" => {
+                            goal.finalized = true;
+                            goal.paused = false;
+                            goal.pause_reason = None;
+                        }
+                        _ => {}
+                    }
+                    goal.updated_at = stamp;
+                    graph.updated_at = stamp;
+                    self.store.upsert_graph(&graph)?;
+
+                    // Propagate pause/resume to queued/paused tasks in this goal.
+                    let tasks = self.store.list_tasks()?;
+                    for t in tasks.into_iter().filter(|t| t.project == project_root && t.goal_id.as_deref() == Some(gid)) {
+                        if action == "pause" && t.status == Status::Queued {
+                            let reason = input
+                                .note
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .or_else(|| Some("目标已暂停".into()));
+                            let _ = self.store.mutate_task(&t.id, |rec| {
+                                rec.status = Status::Paused;
+                                rec.pause_reason = reason;
+                                Ok(())
+                            });
+                        } else if matches!(action, "resume" | "start-goal") && t.status == Status::Paused {
+                            let _ = self.store.mutate_task(&t.id, |rec| {
+                                rec.pause_reason = None;
+                                rec.status = if rec.exec_session_id.is_some() {
+                                    Status::Running
+                                } else {
+                                    Status::Queued
+                                };
+                                Ok(())
+                            });
+                        }
+                    }
+                    graph
+                };
+                let auto_started = if matches!(action, "finalize" | "resume" | "start-goal") {
+                    self.schedule_ready_tasks(&project_root).await
+                } else {
+                    Vec::new()
+                };
+                let mut manager_session_id = None;
+                if action == "start-goal" && auto_started.is_empty() {
+                    let proj_tasks: Vec<TaskRecord> = self
+                        .store
+                        .list_tasks()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| t.project == project_root)
+                        .collect();
+                    if let Some(goal) = updated_graph.goals.iter().find(|g| g.id == gid)
+                        && graph::goal_tasks(gid, &proj_tasks).is_empty()
+                        && graph::upstream_blocking_reason(gid, &updated_graph, &proj_tasks).is_none()
+                    {
+                        let manager = self
+                            .ensure_manager_session(
+                                &project_root,
+                                Path::new(&project_root),
+                                PROJECT_MANAGER_PRESET,
+                                basename_of(&project_root),
+                            )
+                            .await?;
+                        let brief = briefs::empty_goal_attention_brief(&project_root, &[goal], true);
+                        self.bridge
+                            .deliver_message(DeliverMessageRequest {
+                                session_id: manager.session_id.clone(),
+                                text: brief,
+                                source: MessageSourceKind::User,
+                            })
+                            .await?;
+                        manager_session_id = Some(manager.session_id);
+                    }
+                }
+                Ok(GraphActionResult {
+                    ok: true,
+                    graph: Some(updated_graph),
+                    auto_started,
+                    manager_session_id,
+                    reworked_task_id: None,
+                    escalated_model: None,
+                })
+            }
+            "accept" => {
+                let gate_id = input.gate_id.as_deref().map(str::trim).unwrap_or("");
+                if gate_id.is_empty() {
+                    return Err(OrchestratorError::new(ErrorCode::InvalidInput, "gateId is required"));
+                }
+                let target_goal = input.goal_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let note = input.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+                let (updated_graph, ack_exec_sids) = {
+                    let _graph_guard = self.graph_locks.lock(&project_root).await;
+                    let mut graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
+                        OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found")
+                    })?;
+                    let proj_tasks: Vec<TaskRecord> = self
+                        .store
+                        .list_tasks()?
+                        .into_iter()
+                        .filter(|t| t.project == project_root)
+                        .collect();
+                    let gate = graph
+                        .gates
+                        .iter_mut()
+                        .find(|g| g.id == gate_id)
+                        .ok_or_else(|| {
+                            OrchestratorError::new(
+                                ErrorCode::TaskNotFound,
+                                format!("acceptance gate {gate_id} not found"),
+                            )
+                        })?;
+                    let accept_ids: Vec<String> = match target_goal {
+                        Some(gid) => {
+                            if !gate.goal_ids.iter().any(|g| g == gid) {
+                                return Err(OrchestratorError::new(
+                                    ErrorCode::InvalidInput,
+                                    format!("goal {gid} is not linked to gate {gate_id}"),
+                                ));
+                            }
+                            if !graph::is_goal_done(gid, &proj_tasks) {
+                                return Err(OrchestratorError::new(
+                                    ErrorCode::InvalidInput,
+                                    format!("goal {gid} is not finished yet"),
+                                ));
+                            }
+                            vec![gid.to_string()]
+                        }
+                        None => gate
+                            .goal_ids
+                            .iter()
+                            .filter(|gid| graph::is_goal_ready_for_gate(gate, gid, &proj_tasks))
+                            .cloned()
+                            .collect(),
+                    };
+                    if accept_ids.is_empty() {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidInput,
+                            "no completed goals ready to accept in this gate",
+                        ));
+                    }
+                    let stamp = now_ms();
+                    for gid in &accept_ids {
+                        gate.decisions.insert(
+                            gid.clone(),
+                            GateDecision {
+                                verdict: GateVerdict::Accepted,
+                                note: note.clone(),
+                                at: stamp,
+                            },
+                        );
+                    }
+                    gate.updated_at = stamp;
+                    graph.updated_at = stamp;
+                    self.store.upsert_graph(&graph)?;
+                    let mut ack_sids: Vec<String> = Vec::new();
+                    let accepted_set: HashSet<&str> = accept_ids.iter().map(String::as_str).collect();
+                    for t in proj_tasks {
+                        if t.goal_id.as_deref().is_some_and(|g| accepted_set.contains(g)) {
+                            let _ = self.store.mutate_task(&t.id, |rec| {
+                                rec.acknowledged = true;
+                                Ok(())
+                            });
+                            if let Some(sid) = t.exec_session_id {
+                                ack_sids.push(sid);
+                            }
+                        }
+                    }
+                    (graph, ack_sids)
+                };
+                for sid in ack_exec_sids {
+                    self.clear_sidebar_shown(Some(&sid));
+                }
+                let auto_started = self.schedule_ready_tasks(&project_root).await;
+                Ok(GraphActionResult {
+                    ok: true,
+                    graph: Some(updated_graph),
+                    auto_started,
+                    manager_session_id: None,
+                    reworked_task_id: None,
+                    escalated_model: None,
+                })
+            }
+            "reject" => {
+                let gate_id = input.gate_id.as_deref().map(str::trim).unwrap_or("");
+                let gid = input.goal_id.as_deref().map(str::trim).unwrap_or("");
+                let note = input.note.as_deref().map(str::trim).unwrap_or("");
+                if gate_id.is_empty() || gid.is_empty() || note.is_empty() {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        "gateId, goalId, and rework note are required for reject",
+                    ));
+                }
+                let (updated_graph, gate_title, goal_title, rework_task) = {
+                    let _graph_guard = self.graph_locks.lock(&project_root).await;
+                    let mut graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
+                        OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found")
+                    })?;
+                    let goal_title = graph
+                        .goals
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .map(|g| g.title.clone())
+                        .ok_or_else(|| {
+                            OrchestratorError::new(ErrorCode::TaskNotFound, format!("goal {gid} not found"))
+                        })?;
+                    let gate = graph
+                        .gates
+                        .iter_mut()
+                        .find(|g| g.id == gate_id)
+                        .ok_or_else(|| {
+                            OrchestratorError::new(
+                                ErrorCode::TaskNotFound,
+                                format!("acceptance gate {gate_id} not found"),
+                            )
+                        })?;
+                    if !gate.goal_ids.iter().any(|g| g == gid) {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidInput,
+                            format!("goal {gid} is not linked to gate {gate_id}"),
+                        ));
+                    }
+                    let stamp = now_ms();
+                    gate.decisions.insert(
+                        gid.to_string(),
+                        GateDecision {
+                            verdict: GateVerdict::Rejected,
+                            note: Some(note.to_string()),
+                            at: stamp,
+                        },
+                    );
+                    gate.updated_at = stamp;
+                    let gate_title = gate.title.clone();
+                    graph.updated_at = stamp;
+                    self.store.upsert_graph(&graph)?;
+
+                    let proj_tasks: Vec<TaskRecord> = self
+                        .store
+                        .list_tasks()?
+                        .into_iter()
+                        .filter(|t| t.project == project_root && t.goal_id.as_deref() == Some(gid))
+                        .collect();
+                    let chosen = proj_tasks
+                        .iter()
+                        .find(|t| t.exec_session_id.is_some())
+                        .or_else(|| proj_tasks.first())
+                        .cloned();
+                    (graph, gate_title, goal_title, chosen)
+                };
+
+                let mut reworked_task_id = None;
+                let mut escalated_model = None;
+                if let Some(task) = rework_task {
+                    reworked_task_id = Some(task.id.clone());
+                    let next = self.resolve_next_escalated_model(&task, input.next_model.as_deref());
+                    escalated_model = next.as_ref().map(|(m, _)| m.clone());
+                    let next_idx = next.as_ref().map(|(_, i)| *i).unwrap_or(task.escalation_index);
+                    if let Some(exec_sid) = task.exec_session_id.as_deref() {
+                        if let Some(route) = escalated_model.as_deref() {
+                            let _ = self.apply_session_model(exec_sid, route).await;
+                        }
+                        let brief = briefs::rejection_rework_brief(
+                            &task,
+                            &gate_title,
+                            &goal_title,
+                            note,
+                            escalated_model.as_deref(),
+                        );
+                        self.bridge
+                            .deliver_message(DeliverMessageRequest {
+                                session_id: exec_sid.to_string(),
+                                text: brief,
+                                source: MessageSourceKind::User,
+                            })
+                            .await?;
+                        let _task_guard = self.task_locks.lock(&task.id).await;
+                        let _ = self.store.mutate_task(&task.id, |t| {
+                            t.status = Status::Running;
+                            t.acknowledged = false;
+                            t.pause_reason = None;
+                            t.escalation_index = next_idx;
+                            if let Some(ref m) = escalated_model {
+                                t.model = Some(m.clone());
+                                t.model_history.push(ModelAttempt {
+                                    model: m.clone(),
+                                    reason: format!("验收圈「{gate_title}」打回升级：{note}"),
+                                    at: now_ms(),
+                                });
+                            }
+                            Ok(())
+                        });
+                    } else {
+                        let _ = self.store.mutate_task(&task.id, |t| {
+                            t.content.push_str("\n\n## 验收打回意见\n");
+                            t.content.push_str(note);
+                            t.status = Status::Queued;
+                            t.acknowledged = false;
+                            t.escalation_index = next_idx;
+                            if let Some(ref m) = escalated_model {
+                                t.model = Some(m.clone());
+                                t.model_history.push(ModelAttempt {
+                                    model: m.clone(),
+                                    reason: format!("验收圈「{gate_title}」打回升级：{note}"),
+                                    at: now_ms(),
+                                });
+                            }
+                            Ok(())
+                        });
+                        let _ = self.start_execution(&task.id, None).await;
+                    }
+                }
+                Ok(GraphActionResult {
+                    ok: true,
+                    graph: Some(updated_graph),
+                    auto_started: Vec::new(),
+                    manager_session_id: None,
+                    reworked_task_id,
+                    escalated_model,
+                })
+            }
+            other => Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("unsupported graph action: {other}"),
+            )),
+        }
+    }
+
+    // --- Sidebar Done ---
+
+    pub fn get_sidebar_done(&self) -> Result<SidebarDoneState> {
+        self.store.load_sidebar_done()
+    }
+
+    pub fn put_sidebar_done(&self, state: SidebarDoneState) -> Result<()> {
+        let shown = validate_session_ids("shown", &state.shown)?;
+        let unread = validate_session_ids("unread", &state.unread)?;
+        self.store
+            .save_sidebar_done(&SidebarDoneState { shown, unread })
+    }
+
+    fn clear_sidebar_shown(&self, session_id: Option<&str>) {
+        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Ok(mut state) = self.store.load_sidebar_done() {
+            let before = state.shown.len();
+            state.shown.retain(|id| id != sid);
+            if state.shown.len() != before {
+                let _ = self.store.save_sidebar_done(&state);
+            }
+        }
+    }
+
+    // --- External Trigger & Local Inbox ---
+
+    pub async fn ingest_trigger(
+        &self,
+        text: &str,
+        project: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<ConsoleDispatchResult> {
+        let src = source
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| task.console_session_id.clone());
-        if let Some(m) = manager.as_deref() {
-            let note = format!("{answer_text}\n\n答复将直接送达执行会话；你无需转发，跟进卡片进度即可。");
-            let _ = self.deliver_to_session(m, &note, None).await;
-        }
-        let Some(captain) = task
-            .captain_session_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-        else {
-            return Ok(AnswerResult {
-                task,
-                question,
-                delivered: "none".to_string(),
-            });
-        };
-        let delivered = match self.deliver_to_session(&captain, &answer_text, manager.as_deref()).await {
-            Ok(DeliveryTransport::Live) => "live",
-            Ok(DeliveryTransport::Resumed) => "resumed",
-            Err(_) => "none",
-        };
-        Ok(AnswerResult {
-            task,
-            question,
-            delivered: delivered.to_string(),
-        })
+            .unwrap_or("trigger");
+        self.assign_to_console(text, project, Some(src)).await
     }
 
-    pub(crate) async fn report(
-        &self,
-        caller_session_id: &str,
-        task_id: &str,
-        status: Status,
-        text: &str,
-        evidence: Option<Vec<String>>,
-    ) -> Result<TaskRecord> {
-        let caller = caller_session_id.trim();
-        if caller.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::NotCaptain, "report requires a sessionId"));
-        }
-        let body = text.trim();
-        if body.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "report text is required"));
-        }
-        let _guard = self.task_locks.lock(task_id).await;
-        let before = self.load_task(task_id)?;
-        if before.captain_session_id.as_deref() != Some(caller) {
-            return Err(OrchestratorError::new(
-                ErrorCode::NotCaptain,
-                format!(
-                    "session {caller} is not the captain of task {task_id} (dispatched to {})",
-                    before.captain_session_id.as_deref().unwrap_or("nobody")
-                ),
-            ));
-        }
-        let effective_status = if before.needs_final_review && status == Status::Done {
-            Status::WaitingCheck
-        } else {
-            status
-        };
-        let merge = self.merge_if_done(&before, effective_status).await;
-        let caller = caller.to_string();
-        let body = body.to_string();
-        let stamp = now_ms();
-        let merged_commit = merge.merge_commit.clone();
-        let merged_error = merge.merge_error.clone();
-        let (task, prior) = self.mutate_task(task_id, |t| {
-            if t.captain_session_id.as_deref() != Some(caller.as_str()) {
+    pub async fn scan_inbox(&self) -> Result<(usize, usize)> {
+        let inbox = self.inbox_dir();
+        let mut entries = match tokio::fs::read_dir(&inbox).await {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(err) => {
                 return Err(OrchestratorError::new(
-                    ErrorCode::NotCaptain,
-                    format!(
-                        "session {caller} is not the captain of task {task_id} (dispatched to {})",
-                        t.captain_session_id.as_deref().unwrap_or("nobody")
-                    ),
+                    ErrorCode::InternalError,
+                    format!("failed to read inbox {}: {err}", inbox.display()),
                 ));
             }
-            let prior = t.status;
-            let (effective, _) = apply_report_to_task(t, status, body.clone(), evidence.clone(), stamp);
-            if effective == Status::Done {
-                if let Some(c) = &merged_commit {
-                    t.merge_commit = Some(c.clone());
-                }
-                t.merge_error = merged_error.clone();
-            }
-            Ok(prior)
-        })?;
-        let task = if task.status == Status::WaitingCheck && prior != Status::WaitingCheck {
-            self.open_test_round(task_id, true).await?
-        } else {
-            task
         };
-        Ok(task)
-    }
 
-    pub(crate) async fn apply_report_human(
-        &self,
-        task_id: &str,
-        status: Status,
-        text: &str,
-        evidence: Option<Vec<String>>,
-    ) -> Result<TaskRecord> {
-        let body = text.trim();
-        if body.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "report text is required"));
-        }
-        let _guard = self.task_locks.lock(task_id).await;
-        let before = self.load_task(task_id)?;
-        let merge = self.merge_if_done(&before, status).await;
-        let body = body.to_string();
-        let stamp = now_ms();
-        let merged_commit = merge.merge_commit.clone();
-        let merged_error = merge.merge_error.clone();
-        let (task, prior) = self.mutate_task(task_id, |t| {
-            let prior = t.status;
-            // Human approval is authoritative: never clamp human-submitted done reports.
-            let (effective, _) = apply_report_to_task_with_clamp(
-                t,
-                status,
-                body.clone(),
-                evidence.clone(),
-                stamp,
-                false,
-            );
-            if effective == Status::Done {
-                if let Some(c) = &merged_commit {
-                    t.merge_commit = Some(c.clone());
-                }
-                t.merge_error = merged_error.clone();
-            }
-            Ok(prior)
-        })?;
-        let task = if task.status == Status::WaitingCheck && prior != Status::WaitingCheck {
-            self.open_test_round(task_id, true).await?
-        } else {
-            task
-        };
-        Ok(task)
-    }
-
-    pub(crate) fn list_mine(&self, caller_session_id: &str) -> Result<Vec<TaskRecord>> {
-        let mut tasks: Vec<TaskRecord> = self
-            .store
-            .load_tasks()?
-            .into_iter()
-            .filter(|t| t.captain_session_id.as_deref() == Some(caller_session_id))
-            .collect();
-        tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        Ok(tasks)
-    }
-
-    pub(crate) fn captains(&self) -> Result<Vec<CaptainSummary>> {
-        let registry = self.store.load_captains()?;
-        let tasks = self.store.load_tasks()?;
-        Ok(crate::store::summarize_captains(&registry, &tasks))
-    }
-
-    pub(crate) fn set_charter(&self, category: &str, charter: &str) -> Result<CaptainRecord> {
-        let key = category.trim();
-        if key.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "category must be a non-empty string"));
-        }
-        let stamp = now_ms();
-        let k = key.to_string();
-        let c = charter.to_string();
-        self.store.mutate_captains(|reg| {
-            let record = match reg.get(&k) {
-                Some(existing) => CaptainRecord {
-                    charter: c.clone(),
-                    ..existing.clone()
-                },
-                None => CaptainRecord {
-                    charter: c.clone(),
-                    session_id: None,
-                    created_at: stamp,
-                    last_dispatch_at: None,
-                },
+        let mut files: Vec<PathBuf> = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata().await else {
+                continue;
             };
-            reg.insert(k.clone(), record.clone());
-            Ok(record)
-        })
-    }
-
-    pub(crate) fn save_settings(&self, raw: &Value) -> Result<TaskSettings> {
-        let settings = normalize_settings(raw);
-        self.store.save_settings(&settings)
-    }
-
-    pub(crate) async fn settings_with_catalog(&self) -> Result<SettingsResponse> {
-        let settings = self.store.load_settings()?;
-        let models = self.bridge.list_model_catalog().await.unwrap_or_default();
-        Ok(SettingsResponse { settings, models })
-    }
-    pub(crate) async fn managed_view(&self) -> Result<ManagedView> {
-        let snapshot = self.bridge.read_managed_snapshot().await?;
-        let mut view = managed::read_managed_view(snapshot.as_ref());
-        let mut managers: Vec<String> = view.cards.iter().map(|c| c.manager_id.clone()).collect();
-        managers.sort();
-        managers.dedup();
-        let mut events_by_manager: HashMap<String, Vec<Value>> = HashMap::new();
-        for manager_id in managers {
-            if let Ok(events) = self.bridge.read_session_events(manager_id.clone()).await {
-                events_by_manager.insert(manager_id, events);
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            if matches!(ext.as_deref(), Some("json" | "md" | "txt")) {
+                files.push(path);
             }
         }
-        managed::apply_latest_reports(&mut view.cards, &events_by_manager);
-        Ok(view)
+        files.sort();
+
+        let processed_dir = inbox.join("processed");
+        let failed_dir = inbox.join("failed");
+        let mut processed = 0usize;
+        let mut failed = 0usize;
+
+        for path in files {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("trigger")
+                .to_string();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+
+            let raw = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => text,
+                Err(_) => {
+                    move_inbox_file(&path, &failed_dir, &file_name).await;
+                    failed += 1;
+                    continue;
+                }
+            };
+
+            let parsed = if ext == "json" {
+                match serde_json::from_str::<InboxJsonPayload>(&raw) {
+                    Ok(p) if !p.text.trim().is_empty() => Ok((
+                        p.text.trim().to_string(),
+                        p.project.and_then(trim_opt),
+                        p.source
+                            .and_then(trim_opt)
+                            .unwrap_or_else(|| format!("inbox:{file_name}")),
+                    )),
+                    _ => Err(()),
+                }
+            } else {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Err(())
+                } else {
+                    Ok((trimmed.to_string(), None, format!("inbox:{file_name}")))
+                }
+            };
+
+            let Ok((text, project, source)) = parsed else {
+                move_inbox_file(&path, &failed_dir, &file_name).await;
+                failed += 1;
+                continue;
+            };
+
+            let fingerprint = format!("inbox:{file_name}:{:016x}", fnv1a64(raw.as_bytes()));
+            match self.store.mark_trigger_seen(&fingerprint) {
+                Ok(false) => {
+                    move_inbox_file(&path, &processed_dir, &file_name).await;
+                    continue;
+                }
+                Err(_) => {
+                    move_inbox_file(&path, &failed_dir, &file_name).await;
+                    failed += 1;
+                    continue;
+                }
+                Ok(true) => {}
+            }
+
+            match self
+                .assign_to_console(&text, project.as_deref(), Some(&source))
+                .await
+            {
+                Ok(_) => {
+                    move_inbox_file(&path, &processed_dir, &file_name).await;
+                    processed += 1;
+                }
+                Err(_) => {
+                    move_inbox_file(&path, &failed_dir, &file_name).await;
+                    failed += 1;
+                }
+            }
+        }
+
+        Ok((processed, failed))
     }
 
-    pub(crate) async fn managed_reply(&self, manager_session_id: &str, text: &str) -> Result<ManagedReplyResult> {
-        let body = text.trim();
-        if body.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "a reply is required"));
-        }
-        if manager_session_id.trim().is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "a manager session id is required"));
-        }
-        let transport = self.deliver_to_session(manager_session_id, body, None).await?;
-        Ok(ManagedReplyResult {
-            manager_session_id: manager_session_id.to_string(),
-            transport,
-        })
-    }
+    // --- Single-Flight Reconcile Watchdog ---
 
-    pub(crate) async fn managed_report(
+    pub async fn reconcile(
         &self,
-        manager_session_id: &str,
-        worker_session_id: &str,
-        wants_html: bool,
-    ) -> Result<(String, String)> {
-        let snapshot = self.bridge.read_managed_snapshot().await?;
-        let view = managed::read_managed_view(snapshot.as_ref());
-        let mut cards: Vec<_> = view
-            .cards
+        idle_ms: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<ReconcileResult> {
+        let Ok(_single) = self.reconcile_lock.try_lock() else {
+            return Ok(ReconcileResult::default());
+        };
+        let (inbox_processed, inbox_failed) = self.scan_inbox().await.unwrap_or((0, 0));
+        let idle_threshold = idle_ms.unwrap_or(DEFAULT_RECONCILE_IDLE_MS).max(0);
+        let max_scan = limit.unwrap_or(DEFAULT_RECONCILE_LIMIT);
+        let now = now_ms();
+
+        let running: Vec<TaskRecord> = self
+            .store
+            .list_tasks()?
             .into_iter()
-            .filter(|c| c.manager_id == manager_session_id && c.worker_id == worker_session_id)
-            .take(1)
+            .filter(|t| t.status == Status::Running)
+            .take(max_scan)
             .collect();
-        if cards.is_empty() {
-            return Err(OrchestratorError::new(
-                ErrorCode::TaskNotFound,
-                format!("managed worker {worker_session_id} not found under manager {manager_session_id}"),
-            ));
-        }
-        let events = self
-            .bridge
-            .read_session_events(manager_session_id.to_string())
-            .await
-            .unwrap_or_default();
-        let mut events_by_manager: HashMap<String, Vec<Value>> = HashMap::new();
-        events_by_manager.insert(manager_session_id.to_string(), events);
-        managed::apply_latest_reports(&mut cards, &events_by_manager);
-        let card = &cards[0];
-        let events = events_by_manager.get(manager_session_id).map(Vec::as_slice).unwrap_or(&[]);
-        if wants_html {
-            Ok((
-                "text/html; charset=utf-8".to_string(),
-                managed::build_managed_report_html(card, events),
-            ))
-        } else {
-            Ok((
-                "text/markdown; charset=utf-8".to_string(),
-                managed::build_managed_report_markdown(card, events),
-            ))
-        }
-    }
-}
 
-fn is_path_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'~' | b'+')
-}
+        let mut scanned = 0usize;
+        let mut retried = 0usize;
+        let mut failed = 0usize;
 
-/// First absolute directory-looking token in free text; skips URL schemes and existing files (fixes C8).
-pub(crate) fn extract_abs_path(body: &str) -> Option<String> {
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'/' {
-            i += 1;
-            continue;
-        }
-        // A path segment inside a URL is not a directory: skip the whole URL word.
-        let word_start = body[..i].rfind(char::is_whitespace).map(|w| w + 1).unwrap_or(0);
-        let word_end = body[i..].find(char::is_whitespace).map(|w| i + w).unwrap_or(bytes.len());
-        if body[word_start..i].contains("://") || bytes.get(i + 1) == Some(&b'/') {
-            i = word_end;
-            continue;
-        }
-        let start = i;
-        let mut end = i;
-        while end < word_end && is_path_char(bytes[end]) {
-            end += 1;
-        }
-        let token = &body[start..end];
-        let trimmed = token.trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '`', '"', '\\']);
-        if trimmed.len() > 1 {
-            let is_file = std::fs::metadata(trimmed).map(|m| m.is_file()).unwrap_or(false);
-            if !is_file {
-                return Some(trimmed.to_string());
+        for task in running {
+            scanned += 1;
+            let last_activity = if let Some(exec_sid) = task.exec_session_id.as_deref() {
+                let probe = match self.bridge.probe_session(exec_sid.to_string()).await {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                if probe.live && probe.status.as_deref() != Some("idle") {
+                    continue;
+                }
+                if let Ok(phase) = self.bridge.get_goal_phase(exec_sid.to_string()).await
+                    && resume::goal_blocks_resume(phase.as_deref())
+                {
+                    continue;
+                }
+                probe.last_activity_ms.unwrap_or(task.updated_at)
+            } else {
+                task.updated_at
+            };
+
+            let elapsed = now.saturating_sub(last_activity);
+            if idle_threshold > 0 && elapsed <= idle_threshold {
+                continue;
+            }
+
+            let _task_guard = self.task_locks.lock(&task.id).await;
+            let Ok(Some(fresh)) = self.store.get_task(&task.id) else {
+                continue;
+            };
+            if fresh.status != Status::Running {
+                continue;
+            }
+
+            if fresh.auto_retries < MAX_AUTO_RETRIES {
+                if self
+                    .store
+                    .mutate_task(&fresh.id, |t| {
+                        t.auto_retries += 1;
+                        Ok(())
+                    })
+                    .is_ok()
+                    && self.start_execution_locked(&fresh.id, None).await.is_ok()
+                {
+                    retried += 1;
+                }
+            } else {
+                let reason = format!(
+                    "执行会话长时间无活动且已达自动重试上限（{} 次），已标记失败，请人工检查后重试。",
+                    MAX_AUTO_RETRIES
+                );
+                if self
+                    .store
+                    .mutate_task(&fresh.id, |t| {
+                        t.status = Status::Failed;
+                        t.acknowledged = false;
+                        t.push_report(TaskReport {
+                            text: reason,
+                            at: now_ms(),
+                            evidence: None,
+                            status: Some("failed".to_string()),
+                        });
+                        Ok(())
+                    })
+                    .is_ok()
+                {
+                    failed += 1;
+                }
             }
         }
-        i = end.max(i + 1);
+
+        let mut empty_goal_nudged = 0;
+        if let Ok(graphs) = self.store.list_graphs() {
+            for g in graphs {
+                let started = self.schedule_ready_tasks(&g.project).await;
+                if started.is_empty() && self.nudge_stalled_empty_goals(&g.project).await {
+                    empty_goal_nudged += 1;
+                }
+            }
+        }
+
+        Ok(ReconcileResult {
+            scanned,
+            retried,
+            failed,
+            inbox_processed,
+            inbox_failed,
+            empty_goal_nudged,
+        })
     }
-    None
+
+    async fn nudge_stalled_empty_goals(&self, project: &str) -> bool {
+        let project_root = project.trim();
+        if project_root.is_empty() {
+            return false;
+        }
+        let console = match self.store.load_console() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let Some(manager) = console.projects.get(project_root) else {
+            return false;
+        };
+        let Some(graph) = self.store.get_graph(project_root).ok().flatten() else {
+            return false;
+        };
+        let proj_tasks: Vec<TaskRecord> = match self.store.list_tasks() {
+            Ok(all) => all.into_iter().filter(|t| t.project == project_root).collect(),
+            Err(_) => return false,
+        };
+        let empty_goals = graph::select_ready_empty_goals(&graph, &proj_tasks);
+        if empty_goals.is_empty() {
+            if let Ok(mut map) = self.empty_goal_nudges.lock() {
+                map.remove(project_root);
+            }
+            return false;
+        }
+        if proj_tasks.iter().any(|t| matches!(t.status, Status::Running | Status::Waiting))
+            || !graph::select_ready_tasks(Some(&graph), &proj_tasks, MAX_CONCURRENT_PER_PROJECT).is_empty()
+        {
+            return false;
+        }
+        let goal_sig: String = empty_goals.iter().map(|g| g.id.as_str()).collect::<Vec<_>>().join(",");
+        let now = now_ms();
+        if let Ok(map) = self.empty_goal_nudges.lock()
+            && let Some(prev) = map.get(project_root)
+            && prev.graph_updated_at == graph.updated_at
+            && prev.goal_sig == goal_sig
+            && (prev.count >= MAX_EMPTY_GOAL_NUDGES_PER_SNAPSHOT
+                || now.saturating_sub(prev.last_notified_ms) < EMPTY_GOAL_NUDGE_COOLDOWN_MS)
+        {
+            return false;
+        }
+        if let Ok(probe) = self.bridge.probe_session(manager.session_id.clone()).await
+            && probe.live && probe.status.as_deref() != Some("idle")
+        {
+            return false;
+        }
+        if let Ok(phase) = self.bridge.get_goal_phase(manager.session_id.clone()).await
+            && resume::goal_blocks_resume(phase.as_deref())
+        {
+            return false;
+        }
+        let brief = briefs::empty_goal_attention_brief(project_root, &empty_goals, false);
+        if self
+            .bridge
+            .deliver_message(DeliverMessageRequest {
+                session_id: manager.session_id.clone(),
+                text: brief,
+                source: MessageSourceKind::TaskManager,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        if let Ok(mut map) = self.empty_goal_nudges.lock() {
+            let next_count = match map.get(project_root) {
+                Some(prev) if prev.graph_updated_at == graph.updated_at && prev.goal_sig == goal_sig => prev.count + 1,
+                _ => 1,
+            };
+            map.insert(
+                project_root.to_string(),
+                EmptyGoalNudgeState {
+                    graph_updated_at: graph.updated_at,
+                    goal_sig,
+                    last_notified_ms: now,
+                    count: next_count,
+                },
+            );
+        }
+        true
+    }
+
+    // --- Resume Policy Facade ---
+
+    pub fn record_session_event(
+        &self,
+        session_id: &str,
+        origin: Option<&str>,
+        event_type: &str,
+        reason: Option<&Value>,
+        reply_text: Option<&str>,
+    ) -> Result<EventDecision> {
+        let ids = validate_session_ids("sessionId", &[session_id.to_string()])?;
+        let sid = &ids[0];
+        let decision = resume::decide_session_event(origin, event_type, reason);
+        match decision {
+            EventDecision::Kept => {
+                self.store.track_turn(sid)?;
+                self.reopen_tasks_for_active_session(sid);
+            }
+            EventDecision::Dropped => {
+                let started_at = self.store.get_turn_started_at(sid).ok().flatten().unwrap_or(0);
+                self.store.drop_turn(sid)?;
+                if event_type == "turn/end"
+                    && Self::is_completed_turn_reason(reason)
+                    && let Some(raw) = reply_text.map(str::trim).filter(|s| !s.is_empty())
+                {
+                    self.capture_turn_end_reply(sid, started_at, raw);
+                }
+            }
+            EventDecision::Ignored => {}
+        }
+        Ok(decision)
+    }
+
+    fn is_completed_turn_reason(reason: Option<&Value>) -> bool {
+        match reason {
+            None => true,
+            Some(Value::String(s)) => s == "completed" || s == "complete",
+            Some(Value::Object(map)) => matches!(
+                map.get("kind").and_then(Value::as_str),
+                None | Some("completed" | "complete")
+            ),
+            _ => false,
+        }
+    }
+
+    fn should_reopen_on_active_turn(task: &TaskRecord) -> bool {
+        matches!(task.status, Status::Done | Status::Failed | Status::Paused | Status::Queued)
+            || (task.status == Status::Waiting && !task.has_open_questions())
+    }
+
+    fn reopen_tasks_for_active_session(&self, session_id: &str) {
+        let Ok(tasks) = self.store.list_tasks() else {
+            return;
+        };
+        let mut reopened_any = false;
+        for t in tasks {
+            if t.exec_session_id.as_deref() == Some(session_id)
+                && Self::should_reopen_on_active_turn(&t)
+                && self
+                    .store
+                    .mutate_task(&t.id, |rec| {
+                        rec.status = Status::Running;
+                        rec.pause_reason = None;
+                        rec.acknowledged = false;
+                        rec.title = strip_done_title_suffix(&rec.title);
+                        Ok(())
+                    })
+                    .is_ok()
+            {
+                reopened_any = true;
+            }
+        }
+        if reopened_any {
+            self.clear_sidebar_shown(Some(session_id));
+        }
+    }
+
+    /// Safety-net capture: when a Running task's exec session finishes a completed turn
+    /// without calling `task_report` during that turn, preserve its latest assistant reply
+    /// in `reports`/`report` so the user sees it directly inside Task Manager.
+    fn capture_turn_end_reply(&self, session_id: &str, turn_started_at: i64, reply_text: &str) {
+        let Ok(tasks) = self.store.list_tasks() else {
+            return;
+        };
+        let capped: String = reply_text.chars().take(12_000).collect();
+        for t in tasks {
+            if t.exec_session_id.as_deref() != Some(session_id) || t.status != Status::Running {
+                continue;
+            }
+            let reported_this_turn = t
+                .report
+                .as_ref()
+                .is_some_and(|r| turn_started_at > 0 && r.at >= turn_started_at);
+            if reported_this_turn {
+                continue;
+            }
+            let had_prior_report = t.report.is_some();
+            let reply = TaskReport {
+                text: capped.clone(),
+                at: now_ms(),
+                evidence: None,
+                status: Some("reply".to_string()),
+            };
+            let _ = self.store.mutate_task(&t.id, |rec| {
+                rec.push_report(reply);
+                rec.acknowledged = false;
+                rec.title = strip_done_title_suffix(&rec.title);
+                if had_prior_report && !rec.has_open_questions() {
+                    rec.status = Status::Done;
+                    rec.pause_reason = None;
+                }
+                Ok(())
+            });
+        }
+    }
+
+    pub fn sweep_select(
+        &self,
+        headers: Option<&[StoredHeader]>,
+        archived_ids: &[String],
+        live_ids: &[String],
+        live_agents: &[LiveAgent],
+    ) -> Result<ResumeSelection> {
+        let tracked = self.store.list_active_turns()?;
+        Ok(resume::partition_resumes_with_agents(
+            &tracked,
+            headers,
+            archived_ids,
+            live_ids,
+            live_agents,
+        ))
+    }
+
+    pub fn drop_turn(&self, session_id: &str) -> Result<()> {
+        let ids = validate_session_ids("sessionId", &[session_id.to_string()])?;
+        self.store.drop_turn(&ids[0])
+    }
+
+    pub fn classify_error(
+        &self,
+        code: Option<&str>,
+        name: Option<&str>,
+        message: Option<&str>,
+    ) -> bool {
+        resume::is_writer_held_error(code, name, message)
+    }
+
+    pub fn check_goal(&self, phase: Option<&str>) -> bool {
+        resume::goal_blocks_resume(phase)
+    }
+
+    pub fn check_live(&self, status: Option<&str>) -> bool {
+        resume::live_agent_needs_resume(status)
+    }
+}
+
+fn trim_opt(raw: String) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
+fn basename_of(path: &str) -> Option<String> {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn short_task_id(id: &str) -> String {
+    let short: String = id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    if short.is_empty() { "task".to_string() } else { short }
+}
+
+fn should_fallback_exec_preset(err: &OrchestratorError) -> bool {
+    if err.code == ErrorCode::CreationFailed {
+        return true;
+    }
+    let msg = err.message.to_ascii_lowercase();
+    msg.contains("preset")
+        && (msg.contains("unsupported")
+            || msg.contains("unknown")
+            || msg.contains("not found")
+            || msg.contains("missing"))
+}
+
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+async fn move_inbox_file(src: &Path, dest_dir: &Path, file_name: &str) {
+    if tokio::fs::create_dir_all(dest_dir).await.is_err() {
+        return;
+    }
+    let mut dest = dest_dir.join(file_name);
+    if tokio::fs::metadata(&dest).await.is_ok() {
+        let stem = Path::new(file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("trigger");
+        let ext = Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("txt");
+        dest = dest_dir.join(format!("{stem}-{}.{ext}", now_ms()));
+    }
+    if tokio::fs::rename(src, &dest).await.is_err()
+        && tokio::fs::copy(src, &dest).await.is_ok()
+    {
+        let _ = tokio::fs::remove_file(src).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::{BoxFuture, DeliverMessageResponse, ProbeSessionResponse};
+    use crate::workspaces::RawWorkspace;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    struct MockBridge {
+        next_sid: AtomicUsize,
+        created_presets: Mutex<Vec<String>>,
+        delivered: Mutex<Vec<DeliverMessageRequest>>,
+        seated: Mutex<Vec<EnsureWorkspaceSeatRequest>>,
+        workspaces: Mutex<Vec<RawWorkspace>>,
+        fail_exec_preset_with: Mutex<Option<ErrorCode>>,
+        fail_all_create: Mutex<Option<ErrorCode>>,
+        fail_deliver: Mutex<Option<ErrorCode>>,
+        probe_map: Mutex<HashMap<String, ProbeSessionResponse>>,
+        goal_map: Mutex<HashMap<String, Option<String>>>,
+    }
+
+    impl Default for MockBridge {
+        fn default() -> Self {
+            Self {
+                next_sid: AtomicUsize::new(1),
+                created_presets: Mutex::new(Vec::new()),
+                delivered: Mutex::new(Vec::new()),
+                seated: Mutex::new(Vec::new()),
+                workspaces: Mutex::new(Vec::new()),
+                fail_exec_preset_with: Mutex::new(None),
+                fail_all_create: Mutex::new(None),
+                fail_deliver: Mutex::new(None),
+                probe_map: Mutex::new(HashMap::new()),
+                goal_map: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl HostBridge for MockBridge {
+        fn create_session(&self, req: CreateSessionRequest) -> BoxFuture<'_, Result<CreateSessionResponse>> {
+            Box::pin(async move {
+                self.created_presets.lock().unwrap().push(req.agent_preset.clone());
+                if let Some(code) = *self.fail_all_create.lock().unwrap() {
+                    return Err(OrchestratorError::new(code, "forced create failure"));
+                }
+                if req.agent_preset == EXEC_PRESET
+                    && let Some(code) = *self.fail_exec_preset_with.lock().unwrap()
+                {
+                    return Err(OrchestratorError::new(code, "exec preset unavailable"));
+                }
+                let n = self.next_sid.fetch_add(1, Ordering::Relaxed);
+                Ok(CreateSessionResponse { session_id: format!("sid-{n}") })
+            })
+        }
+
+        fn deliver_message(&self, req: DeliverMessageRequest) -> BoxFuture<'_, Result<DeliverMessageResponse>> {
+            Box::pin(async move {
+                if let Some(code) = *self.fail_deliver.lock().unwrap() {
+                    return Err(OrchestratorError::new(code, "forced delivery failure"));
+                }
+                self.delivered.lock().unwrap().push(req);
+                Ok(DeliverMessageResponse { transport: DeliveryTransport::Live })
+            })
+        }
+
+        fn probe_session(&self, session_id: String) -> BoxFuture<'_, Result<ProbeSessionResponse>> {
+            Box::pin(async move {
+                Ok(self
+                    .probe_map
+                    .lock()
+                    .unwrap()
+                    .get(&session_id)
+                    .cloned()
+                    .unwrap_or(ProbeSessionResponse {
+                        live: false,
+                        status: None,
+                        last_activity_ms: Some(1),
+                    }))
+            })
+        }
+
+        fn list_workspaces(&self) -> BoxFuture<'_, Result<Vec<RawWorkspace>>> {
+            Box::pin(async move { Ok(self.workspaces.lock().unwrap().clone()) })
+        }
+
+        fn ensure_workspace_seat(&self, req: EnsureWorkspaceSeatRequest) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                self.seated.lock().unwrap().push(req);
+                Ok(())
+            })
+        }
+
+        fn list_stored_sessions(&self) -> BoxFuture<'_, Result<Vec<StoredHeader>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn list_archived_sessions(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn get_goal_phase(&self, session_id: String) -> BoxFuture<'_, Result<Option<String>>> {
+            Box::pin(async move {
+                Ok(self.goal_map.lock().unwrap().get(&session_id).cloned().flatten())
+            })
+        }
+    }
+
+    fn make_engine() -> (TempDir, Arc<MockBridge>, TaskManagerEngine) {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let bridge = Arc::new(MockBridge::default());
+        let engine = TaskManagerEngine::new(
+            store,
+            bridge.clone(),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: Some(tmp.path().to_path_buf()),
+            },
+        );
+        (tmp, bridge, engine)
+    }
+
+    async fn init_git_repo(dir: &Path) {
+        tokio::fs::create_dir_all(dir).await.unwrap();
+        git::git_output(dir, &["init", "-b", "main"], 15).await.unwrap();
+        git::git_output(dir, &["config", "user.email", "t@example.com"], 10).await.unwrap();
+        git::git_output(dir, &["config", "user.name", "Test"], 10).await.unwrap();
+        tokio::fs::write(dir.join("README.md"), "hello\n").await.unwrap();
+        git::git_output(dir, &["add", "README.md"], 10).await.unwrap();
+        git::git_output(dir, &["commit", "-m", "init"], 15).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_layer_assign_dispatch_and_dedup() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("demo-proj");
+        bridge.workspaces.lock().unwrap().push(RawWorkspace {
+            path: Some(proj.to_string_lossy().to_string()),
+            title: Some("Demo".into()),
+        });
+
+        let first = engine.assign_to_console("修复首页", None, Some("panel")).await.unwrap();
+        let second = engine.assign_to_console("再来一条", None, None).await.unwrap();
+        assert_eq!(first.manager_session_id, second.manager_session_id);
+        assert_eq!(first.delivered, DeliveryTransport::Live);
+        assert!(bridge.delivered.lock().unwrap()[0].text.contains("Demo"));
+
+        let d1 = engine
+            .dispatch_to_project(
+                DispatchProjectInput {
+                    project: proj.to_string_lossy().to_string(),
+                    text: "修复首页".into(),
+                    title: None,
+                    source: Some("panel".into()),
+                    run_mode: None,
+                    needs_review: Some(true),
+                },
+                Some(&first.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert!(!d1.reused);
+        assert_eq!(d1.task.global_session_id.as_deref(), Some(first.manager_session_id.as_str()));
+        assert_eq!(d1.task.project_session_id.as_deref(), Some(d1.manager_session_id.as_str()));
+
+        let d2 = engine
+            .dispatch_to_project(
+                DispatchProjectInput {
+                    project: proj.to_string_lossy().to_string(),
+                    text: "  修复首页  ".into(),
+                    title: None,
+                    source: None,
+                    run_mode: None,
+                    needs_review: None,
+                },
+                Some(&first.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert!(d2.reused);
+        assert_eq!(d2.task.id, d1.task.id);
+        assert_eq!(engine.state_snapshot().await.unwrap().tasks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn start_execution_exec_preset_fallback_and_session_reuse() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("app");
+        let task = engine
+            .create_task(
+                CreateTaskInput {
+                    title: None,
+                    content: "实现接口".into(),
+                    project: proj.to_string_lossy().to_string(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    start_now: false,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // DeliveryUnavailable must NOT fall back to 'all'.
+        *bridge.fail_exec_preset_with.lock().unwrap() = Some(ErrorCode::DeliveryUnavailable);
+        let err = engine.start_execution(&task.id, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::DeliveryUnavailable);
+        assert_eq!(*bridge.created_presets.lock().unwrap(), vec![EXEC_PRESET]);
+
+        // CreationFailed DOES fall back to 'all'.
+        bridge.created_presets.lock().unwrap().clear();
+        *bridge.fail_exec_preset_with.lock().unwrap() = Some(ErrorCode::CreationFailed);
+        let started = engine.start_execution(&task.id, None).await.unwrap();
+        assert!(!started.reused);
+        assert_eq!(started.task.status, Status::Running);
+        assert_eq!(*bridge.created_presets.lock().unwrap(), vec![EXEC_PRESET, "all"]);
+
+        // Subsequent start reuses existing exec session.
+        let again = engine.start_execution(&task.id, None).await.unwrap();
+        assert!(again.reused);
+        assert_eq!(again.session_id, started.session_id);
+    }
+
+    #[tokio::test]
+    async fn worktree_start_rollback_and_delete_guard() {
+        let (tmp, bridge, engine) = make_engine();
+        let plain_dir = tmp.path().join("not-a-repo");
+        let non_git = engine
+            .create_task(
+                CreateTaskInput {
+                    title: None,
+                    content: "尝试 worktree".into(),
+                    project: plain_dir.to_string_lossy().to_string(),
+                    run_mode: Some(RunMode::Worktree),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    start_now: false,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let err = engine.start_execution(&non_git.id, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotGitRepo);
+
+        let repo = tmp.path().join("repo");
+        init_git_repo(&repo).await;
+        let task = engine
+            .create_task(
+                CreateTaskInput {
+                    title: None,
+                    content: "隔离修复".into(),
+                    project: repo.to_string_lossy().to_string(),
+                    run_mode: Some(RunMode::Worktree),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    start_now: false,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let short = short_task_id(&task.id);
+        let expected_wt = engine.state_dir().join("worktrees").join(&short);
+
+        // Rollback when createSession fails.
+        *bridge.fail_all_create.lock().unwrap() = Some(ErrorCode::DeliveryUnavailable);
+        assert!(engine.start_execution(&task.id, None).await.is_err());
+        assert!(!expected_wt.exists());
+        assert_eq!(engine.load_task(&task.id).unwrap().status, Status::Queued);
+
+        // Rollback when deliverMessage fails.
+        *bridge.fail_all_create.lock().unwrap() = None;
+        *bridge.fail_deliver.lock().unwrap() = Some(ErrorCode::DeliveryUnavailable);
+        assert!(engine.start_execution(&task.id, None).await.is_err());
+        assert!(!expected_wt.exists());
+        assert_eq!(engine.load_task(&task.id).unwrap().status, Status::Queued);
+
+        // Succeed and verify worktree + delete protection.
+        *bridge.fail_deliver.lock().unwrap() = None;
+        let started = engine.start_execution(&task.id, None).await.unwrap();
+        assert!(expected_wt.is_dir());
+        assert_eq!(started.task.worktree_branch.as_deref(), Some(format!("task/{short}").as_str()));
+
+        let del_err = engine.update_status(&task.id, "delete", None).await.unwrap_err();
+        assert_eq!(del_err.code, ErrorCode::TaskRunning);
+
+        engine.update_status(&task.id, "fail", Some("取消")).await.unwrap();
+        let deleted = engine.update_status(&task.id, "delete", None).await.unwrap();
+        assert_eq!(deleted.deleted_id.as_deref(), Some(task.id.as_str()));
+        assert!(!expected_wt.exists());
+    }
+
+    #[tokio::test]
+    async fn qa_report_and_status_flow() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("proj");
+        let disp = engine
+            .dispatch_to_project(
+                DispatchProjectInput {
+                    project: proj.to_string_lossy().to_string(),
+                    text: "开发新接口".into(),
+                    title: Some("新接口".into()),
+                    source: None,
+                    run_mode: None,
+                    needs_review: Some(true),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let tid = disp.task.id.clone();
+
+        let started = engine.start_execution(&tid, None).await.unwrap();
+        let (waiting, q) = engine.add_question(&tid, "用哪种格式？", Some("JSON"), false).await.unwrap();
+        assert_eq!(waiting.status, Status::Waiting);
+        assert_eq!(waiting.exec_session_id.as_deref(), Some(started.session_id.as_str()));
+
+        let ans = engine.answer_question(&tid, &q.id, "用 JSON").await.unwrap();
+        assert_eq!(ans.task.status, Status::Running);
+        assert_eq!(ans.delivered, "live");
+        let dup = engine.answer_question(&tid, &q.id, "再答一次").await.unwrap_err();
+        assert_eq!(dup.code, ErrorCode::AlreadyAnswered);
+
+        // Exec submits report -> notifies project manager, sets unread Done.
+        bridge.delivered.lock().unwrap().clear();
+        let rep = engine
+            .submit_report(
+                &tid,
+                Status::Done,
+                "全部通过",
+                Some(vec!["cargo test ok".into()]),
+                Some(&started.session_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.task.status, Status::Done);
+        assert!(!rep.task.acknowledged);
+        assert!(rep.notified_project_manager);
+        assert_eq!(bridge.delivered.lock().unwrap()[0].session_id, disp.manager_session_id);
+
+        let ack = engine.update_status(&tid, "acknowledge", None).await.unwrap();
+        assert!(ack.task.unwrap().acknowledged);
+    }
+
+    #[tokio::test]
+    async fn inbox_scan_and_reconcile_retry_limit() {
+        let (tmp, bridge, engine) = make_engine();
+        let inbox = engine.state_dir().join("inbox");
+        tokio::fs::create_dir_all(&inbox).await.unwrap();
+        tokio::fs::write(inbox.join("a.json"), r#"{"text":"JSON触发","source":"ci"}"#).await.unwrap();
+        tokio::fs::write(inbox.join("b.md"), "Markdown触发").await.unwrap();
+        tokio::fs::write(inbox.join("bad.json"), "{broken").await.unwrap();
+        tokio::fs::write(inbox.join("empty.txt"), "   ").await.unwrap();
+
+        let (ok_n, bad_n) = engine.scan_inbox().await.unwrap();
+        assert_eq!((ok_n, bad_n), (2, 2));
+        assert!(inbox.join("processed").join("a.json").is_file());
+        assert!(inbox.join("processed").join("b.md").is_file());
+        assert!(inbox.join("failed").join("bad.json").is_file());
+        assert!(inbox.join("failed").join("empty.txt").is_file());
+
+        // Re-dropping identical file is deduplicated.
+        tokio::fs::write(inbox.join("b.md"), "Markdown触发").await.unwrap();
+        let (ok2, bad2) = engine.scan_inbox().await.unwrap();
+        assert_eq!((ok2, bad2), (0, 0));
+
+        // Reconcile retries up to MAX_AUTO_RETRIES=2 then marks Failed.
+        let proj = tmp.path().join("rproj");
+        let started = engine
+            .create_task(
+                CreateTaskInput {
+                    title: None,
+                    content: "长任务".into(),
+                    project: proj.to_string_lossy().to_string(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    start_now: true,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let r1 = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r1.scanned, r1.retried, r1.failed), (1, 1, 0));
+        let r2 = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r2.scanned, r2.retried, r2.failed), (1, 1, 0));
+        let r3 = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r3.scanned, r3.retried, r3.failed), (1, 0, 1));
+        let failed_task = engine.load_task(&started.id).unwrap();
+        assert_eq!(failed_task.status, Status::Failed);
+        assert!(failed_task.report.is_some());
+
+        // Manual retry resets auto_retries to 0.
+        let retried = engine.update_status(&started.id, "retry", None).await.unwrap().task.unwrap();
+        assert_eq!(retried.status, Status::Running);
+        assert_eq!(retried.auto_retries, 0);
+
+        // Paused goal blocks auto-reconcile.
+        bridge.goal_map.lock().unwrap().insert(retried.exec_session_id.clone().unwrap(), Some("paused".into()));
+        let r4 = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r4.scanned, r4.retried, r4.failed), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn sidebar_done_and_resume_facade() {
+        let (_tmp, _bridge, engine) = make_engine();
+        engine
+            .put_sidebar_done(SidebarDoneState {
+                shown: vec!["s1".into(), "s1".into()],
+                unread: vec!["s1".into()],
+            })
+            .unwrap();
+        let sd = engine.get_sidebar_done().unwrap();
+        assert_eq!(sd.shown, vec!["s1"]);
+        assert_eq!(sd.unread, vec!["s1"]);
+
+        assert_eq!(engine.record_session_event("s1", None, "turn/start", None, None).unwrap(), EventDecision::Kept);
+        let sel = engine.sweep_select(None, &[], &[], &[]).unwrap();
+        assert_eq!(sel.resume, vec!["s1"]);
+        engine.drop_turn("s1").unwrap();
+        assert!(engine.sweep_select(None, &[], &[], &[]).unwrap().resume.is_empty());
+        assert!(engine.classify_error(Some("session/writer-held"), None, None));
+        assert!(engine.check_goal(Some("blocked")));
+        assert!(engine.check_live(Some("idle")));
+    }
+
+    #[tokio::test]
+    async fn multi_question_restores_queued_without_exec_and_start_now_rolls_back() {
+        let (tmp, _bridge, engine) = make_engine();
+        let plain = tmp.path().join("plain");
+        // start_now=true with worktree on non-git repo must leave zero ghost cards.
+        let err = engine
+            .create_task(
+                CreateTaskInput {
+                    title: None,
+                    content: "应回滚".into(),
+                    project: plain.to_string_lossy().to_string(),
+                    run_mode: Some(RunMode::Worktree),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    start_now: true,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotGitRepo);
+        assert!(engine.state_snapshot().await.unwrap().tasks.is_empty());
+
+        // Two open questions on a Queued task without exec_session_id.
+        let task = engine
+            .create_task(
+                CreateTaskInput {
+                    title: None,
+                    content: "待确认项".into(),
+                    project: plain.to_string_lossy().to_string(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    start_now: false,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let (_, q1) = engine.add_question(&task.id, "问题1", None, false).await.unwrap();
+        let (_, q2) = engine.add_question(&task.id, "问题2", None, false).await.unwrap();
+        let a1 = engine.answer_question(&task.id, &q1.id, "答1").await.unwrap();
+        assert_eq!(a1.task.status, Status::Waiting);
+        assert_eq!(a1.delivered, "none");
+        let a2 = engine.answer_question(&task.id, &q2.id, "答2").await.unwrap();
+        assert_eq!(a2.task.status, Status::Queued);
+    }
+
+    #[tokio::test]
+    async fn acknowledge_clears_exec_session_from_sidebar_shown() {
+        let (tmp, _bridge, engine) = make_engine();
+        let dir = tmp.path().join("proj");
+        let task = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("联动测试".into()),
+                    content: "确认后清侧栏绿点".into(),
+                    project: dir.to_string_lossy().to_string(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: Some(true),
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    start_now: true,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let sid = task.exec_session_id.clone().unwrap();
+        engine
+            .submit_report(&task.id, Status::Done, "ok", None, Some(&sid))
+            .await
+            .unwrap();
+        engine
+            .put_sidebar_done(SidebarDoneState {
+                shown: vec![sid.clone(), "other".into()],
+                unread: vec![sid.clone(), "other".into()],
+            })
+            .unwrap();
+        engine.update_status(&task.id, "acknowledge", None).await.unwrap();
+        let after = engine.get_sidebar_done().unwrap();
+        assert_eq!(after.shown, vec!["other"]);
+        assert!(after.unread.contains(&sid));
+    }
+
+    #[tokio::test]
+    async fn refactor_dedup_cutin_autochain_worktree_pause_and_acceptance_gates() {
+        let (tmp, bridge, engine) = make_engine();
+        let repo = tmp.path().join("game-proj");
+        init_git_repo(&repo).await;
+        let proj = repo.to_string_lossy().to_string();
+
+        // Batch 1 + Batch 2 cut-in: g-b2-cutin runs first, then g-a & g-b run in parallel (auto-worktree),
+        // g-a feeds soft midway gate; both converge into hard final gate -> g-release.
+        let r1 = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj.clone(),
+                    upsert_goals: vec![
+                        GoalUpsertInput {
+                            id: "g-cutin".into(),
+                            title: "二批插队基座".into(),
+                            description: None,
+                            batch: Some("第2批".into()),
+                            depends_on: Some(vec![]),
+                            finalized: Some(true),
+                            paused: None,
+                            pause_reason: None,
+                            order: Some(1),
+                        },
+                        GoalUpsertInput {
+                            id: "g-a".into(),
+                            title: "功能A".into(),
+                            description: None,
+                            batch: Some("第1批".into()),
+                            depends_on: Some(vec!["g-cutin".into()]),
+                            finalized: Some(true),
+                            paused: None,
+                            pause_reason: None,
+                            order: Some(2),
+                        },
+                        GoalUpsertInput {
+                            id: "g-b".into(),
+                            title: "功能B".into(),
+                            description: None,
+                            batch: Some("第1批".into()),
+                            depends_on: Some(vec!["g-cutin".into()]),
+                            finalized: Some(true),
+                            paused: None,
+                            pause_reason: None,
+                            order: Some(3),
+                        },
+                        GoalUpsertInput {
+                            id: "g-release".into(),
+                            title: "收口发布".into(),
+                            description: None,
+                            batch: Some("第2批".into()),
+                            depends_on: Some(vec!["gate-final".into()]),
+                            finalized: Some(true),
+                            paused: None,
+                            pause_reason: None,
+                            order: Some(4),
+                        },
+                    ],
+                    upsert_gates: vec![
+                        GateUpsertInput {
+                            id: "gate-mid".into(),
+                            title: "中途验收圈".into(),
+                            goal_ids: Some(vec!["g-a".into()]),
+                            blocking: Some(false),
+                            order: Some(1),
+                        },
+                        GateUpsertInput {
+                            id: "gate-final".into(),
+                            title: "统一验收圈".into(),
+                            goal_ids: Some(vec!["g-a".into(), "g-b".into()]),
+                            blocking: Some(true),
+                            order: Some(2),
+                        },
+                    ],
+                    upsert_tasks: vec![
+                        TaskUpsertInput {
+                            id: Some("t-cutin".into()),
+                            title: Some("实现插队基座".into()),
+                            content: Some("先做基座".into()),
+                            goal_id: Some("g-cutin".into()),
+                            batch: Some("第2批".into()),
+                            depends_on: None,
+                            run_mode: None,
+                            needs_review: None,
+                            paused: None,
+                            pause_reason: None,
+                            model: None,
+                        },
+                        TaskUpsertInput {
+                            id: Some("t-a".into()),
+                            title: Some("实现功能A".into()),
+                            content: Some("做功能A".into()),
+                            goal_id: Some("g-a".into()),
+                            batch: Some("第1批".into()),
+                            depends_on: None,
+                            run_mode: None,
+                            needs_review: None,
+                            paused: None,
+                            pause_reason: None,
+                            model: None,
+                        },
+                        TaskUpsertInput {
+                            id: Some("t-a-dup".into()),
+                            title: Some("重复的功能A".into()),
+                            content: Some("补充边界".into()),
+                            goal_id: Some("g-a".into()),
+                            batch: Some("第2批".into()),
+                            depends_on: None,
+                            run_mode: None,
+                            needs_review: None,
+                            paused: None,
+                            pause_reason: None,
+                            model: None,
+                        },
+                        TaskUpsertInput {
+                            id: Some("t-b".into()),
+                            title: Some("实现功能B".into()),
+                            content: Some("做功能B".into()),
+                            goal_id: Some("g-b".into()),
+                            batch: Some("第1批".into()),
+                            depends_on: None,
+                            run_mode: None,
+                            needs_review: None,
+                            paused: None,
+                            pause_reason: None,
+                            model: None,
+                        },
+                        TaskUpsertInput {
+                            id: Some("t-rel".into()),
+                            title: Some("打包发布".into()),
+                            content: Some("验收通过后发布".into()),
+                            goal_id: Some("g-release".into()),
+                            batch: Some("第2批".into()),
+                            depends_on: None,
+                            run_mode: None,
+                            needs_review: None,
+                            paused: None,
+                            pause_reason: None,
+                            model: None,
+                        },
+                    ],
+                    auto_start: Some(true),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // Only t-cutin should auto-start initially.
+        assert_eq!(r1.auto_started, vec!["t-cutin"]);
+
+        // Merge duplicate t-a-dup into t-a without disturbing running t-cutin.
+        let r2 = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj.clone(),
+                    merge_tasks: vec![TaskMergeInput {
+                        target_task_id: "t-a".into(),
+                        merge_from_task_ids: vec!["t-a-dup".into()],
+                        title: None,
+                        content: None,
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.merged_count, 1);
+        assert!(engine.store.get_task("t-a-dup").unwrap().is_none());
+        assert!(engine.store.get_task("t-a").unwrap().unwrap().content.contains("补充边界"));
+
+        // Cycle refactor must be rejected atomically.
+        let cyc_err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj.clone(),
+                    upsert_goals: vec![GoalUpsertInput {
+                        id: "g-cutin".into(),
+                        title: "二批插队基座".into(),
+                        description: None,
+                        batch: None,
+                        depends_on: Some(vec!["g-a".into()]),
+                        finalized: None,
+                        paused: None,
+                        pause_reason: None,
+                        order: None,
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cyc_err.code, ErrorCode::InvalidInput);
+
+        // Completing t-cutin auto-starts BOTH t-a and t-b in parallel with automatic worktree isolation!
+        let rep_cutin = engine
+            .submit_report("t-cutin", Status::Done, "基座完成", None, None)
+            .await
+            .unwrap();
+        assert_eq!(rep_cutin.auto_started.len(), 2);
+        let ta = engine.store.get_task("t-a").unwrap().unwrap();
+        let tb = engine.store.get_task("t-b").unwrap().unwrap();
+        assert_eq!(ta.status, Status::Running);
+        assert_eq!(tb.status, Status::Running);
+        assert_eq!(ta.run_mode, RunMode::Worktree);
+        assert_eq!(tb.run_mode, RunMode::Worktree);
+
+        // Complete t-a and t-b -> hard gate-final still blocks t-rel until user accepts.
+        engine.submit_report("t-a", Status::Done, "A完成", None, None).await.unwrap();
+        let rep_b = engine.submit_report("t-b", Status::Done, "B完成", None, None).await.unwrap();
+        assert!(rep_b.auto_started.is_empty());
+        assert_eq!(engine.store.get_task("t-rel").unwrap().unwrap().status, Status::Queued);
+
+        // Reject g-a in gate-final -> wakes t-a original execution session with rework note!
+        bridge.delivered.lock().unwrap().clear();
+        let rej = engine
+            .handle_graph_action(GraphActionInput {
+                project: proj.clone(),
+                action: "reject".into(),
+                goal_id: Some("g-a".into()),
+                gate_id: Some("gate-final".into()),
+                note: Some("边界条件漏了空值检查".into()),
+                text: None,
+                next_model: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rej.reworked_task_id.as_deref(), Some("t-a"));
+        // Automatically escalates from Tier 0 (sensenova/deepseek-flash) -> Tier 1 (nvidia-nim/moonshotai/kimi-k3.1-pro)!
+        assert_eq!(rej.escalated_model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+        let ta_rework = engine.store.get_task("t-a").unwrap().unwrap();
+        assert_eq!(ta_rework.status, Status::Running);
+        assert_eq!(ta_rework.model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+        assert_eq!(ta_rework.escalation_index, 1);
+        assert_eq!(ta_rework.model_history.len(), 2);
+        assert!(bridge.delivered.lock().unwrap().iter().any(|req| req.text.contains("边界条件漏了空值检查") && req.text.contains("kimi-k3.1-pro")));
+
+        // Re-submit t-a Done -> rejection cleared -> accept all in gate-final -> auto-starts t-rel!
+        engine.submit_report("t-a", Status::Done, "A已修好空值", None, None).await.unwrap();
+        let acc = engine
+            .handle_graph_action(GraphActionInput {
+                project: proj.clone(),
+                action: "accept".into(),
+                goal_id: None,
+                gate_id: Some("gate-final".into()),
+                note: Some("全部验收通过".into()),
+                text: None,
+                next_model: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(acc.auto_started, vec!["t-rel"]);
+        assert_eq!(engine.store.get_task("t-rel").unwrap().unwrap().status, Status::Running);
+    }
+
+    #[tokio::test]
+    async fn auto_generates_graph_on_create_and_state_and_prunes_on_delete_and_refactor() {
+        let (dir, _bridge, engine) = make_engine();
+        let proj = dir.path().join("auto-graph-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+
+        // 1. Plain create_task (start_now=false) immediately materializes a ProjectGraph with draft goal + soft gate.
+        let t1 = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("模块 A".into()),
+                    content: "实现模块 A".into(),
+                    project: proj_str.clone(),
+                    run_mode: None,
+                    needs_review: None,
+                    source: None,
+                    start_now: false,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(t1.goal_id.as_deref().is_some_and(|g| g.starts_with(graph::AUTO_GOAL_PREFIX)));
+        let snap1 = engine.state_snapshot().await.unwrap();
+        assert_eq!(snap1.graphs.len(), 1);
+        assert_eq!(snap1.graphs[0].goals.len(), 1);
+        assert!(!snap1.graphs[0].goals[0].finalized);
+        assert_eq!(snap1.graphs[0].gates.len(), 1);
+        assert_eq!(snap1.graphs[0].gates[0].id, graph::AUTO_GATE_ID);
+
+        // 2. reconcile must NOT unexpectedly auto-start draft queued auto-goals.
+        let _ = engine.reconcile(Some(0), Some(10)).await.unwrap();
+        assert_eq!(engine.store.get_task(&t1.id).unwrap().unwrap().status, Status::Queued);
+
+        // 3. Starting t1 promotes its auto-goal to finalized=true, and completing + accepting on auto-gate works.
+        let started = engine.start_execution(&t1.id, None).await.unwrap();
+        assert_eq!(started.task.status, Status::Running);
+        let g_after_start = engine.store.get_graph(&proj_str).unwrap().unwrap();
+        assert!(g_after_start.goals[0].finalized);
+        engine.submit_report(&t1.id, Status::Done, "完成 A", None, None).await.unwrap();
+        let acc = engine
+            .handle_graph_action(GraphActionInput {
+                project: proj_str.clone(),
+                action: "accept".into(),
+                goal_id: t1.goal_id.clone(),
+                gate_id: Some(graph::AUTO_GATE_ID.into()),
+                note: Some("验收通过".into()),
+                text: None,
+                next_model: None,
+            })
+            .await
+            .unwrap();
+        assert!(acc.ok);
+
+        // 4. PM task_refactor cleanly replaces auto-goals and auto-gate without leaving ghosts.
+        let ref_res = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![GoalUpsertInput {
+                        id: "g-real".into(),
+                        title: "正式目标 A".into(),
+                        description: None,
+                        batch: Some("B1".into()),
+                        depends_on: Some(vec![]),
+                        finalized: Some(true),
+                        paused: None,
+                        pause_reason: None,
+                        order: Some(1),
+                    }],
+                    remove_goal_ids: vec![],
+                    upsert_gates: vec![GateUpsertInput {
+                        id: "gate-m1".into(),
+                        title: "M1 验收".into(),
+                        goal_ids: Some(vec!["g-real".into()]),
+                        blocking: Some(false),
+                        order: Some(1),
+                    }],
+                    remove_gate_ids: vec![],
+                    upsert_tasks: vec![TaskUpsertInput {
+                        id: Some(t1.id.clone()),
+                        title: None,
+                        content: None,
+                        goal_id: Some("g-real".into()),
+                        batch: Some("B1".into()),
+                        depends_on: None,
+                        run_mode: None,
+                        needs_review: None,
+                        paused: None,
+                        pause_reason: None,
+                        model: None,
+                    }],
+                    merge_tasks: vec![],
+                    remove_task_ids: vec![],
+                    auto_start: Some(false),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ref_res.graph.goals.len(), 1);
+        assert_eq!(ref_res.graph.goals[0].id, "g-real");
+        assert_eq!(ref_res.graph.gates.len(), 1);
+        assert_eq!(ref_res.graph.gates[0].id, "gate-m1");
+
+        // 5. Standalone auto-only project deletes its auto-graph cleanly when last task is deleted.
+        let proj2 = dir.path().join("auto-clean-proj");
+        std::fs::create_dir_all(&proj2).unwrap();
+        let proj2_str = proj2.to_string_lossy().to_string();
+        let t2 = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("临时任务".into()),
+                    content: "待删除".into(),
+                    project: proj2_str.clone(),
+                    run_mode: None,
+                    needs_review: None,
+                    source: None,
+                    start_now: false,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(engine.store.get_graph(&proj2_str).unwrap().is_some());
+        engine.update_status(&t2.id, "delete", None).await.unwrap();
+        assert!(engine.store.get_graph(&proj2_str).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn done_task_reopens_on_answer_and_turn_start_and_supports_multi_round_reports() {
+        let (dir, _bridge, engine) = make_engine();
+        let proj = dir.path().join("reopen-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+
+        let t = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("战争素材搜集 + 火山语音清单（已完成）".into()),
+                    content: "搜集素材".into(),
+                    project: proj_str.clone(),
+                    run_mode: None,
+                    needs_review: None,
+                    source: None,
+                    start_now: true,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let exec_sid = t.exec_session_id.clone().unwrap();
+        let (_, q) = engine
+            .add_question(&t.id, "要不要实跑试听？", Some("先不跑"), false)
+            .await
+            .unwrap();
+        engine
+            .submit_report(&t.id, Status::Done, "第 1 次汇报：清单已完成", None, None)
+            .await
+            .unwrap();
+        let done1 = engine.store.get_task(&t.id).unwrap().unwrap();
+        assert_eq!(done1.status, Status::Done);
+        assert_eq!(done1.reports.len(), 1);
+        assert_eq!(done1.title, "战争素材搜集 + 火山语音清单");
+        // Done task with an unanswered question still surfaces under Waiting filter & project summary.
+        let waiting_list = engine.list_tasks(None, Some(Status::Waiting), None).unwrap();
+        assert_eq!(waiting_list.len(), 1);
+        assert_eq!(waiting_list[0].id, t.id);
+
+        // Answering question on Done task immediately reopens it to Running.
+        let ans = engine
+            .answer_question(&t.id, &q.id, "告诉我网站地址")
+            .await
+            .unwrap();
+        assert_eq!(ans.task.status, Status::Running);
+        assert!(!ans.task.acknowledged);
+        assert!(engine.list_tasks(None, Some(Status::Waiting), None).unwrap().is_empty());
+
+        // Explicit second task_report (再次汇报) appends to reports history and updates latest report.
+        engine
+            .submit_report(&t.id, Status::Done, "第 2 次汇报：控制台地址 https://console.volcengine.com", None, None)
+            .await
+            .unwrap();
+        let done2 = engine.store.get_task(&t.id).unwrap().unwrap();
+        assert_eq!(done2.status, Status::Done);
+        assert_eq!(done2.reports.len(), 2);
+        assert!(done2.report.as_ref().unwrap().text.contains("console.volcengine.com"));
+        assert!(done2.reports[0].text.contains("第 1 次汇报"));
+        assert!(done2.reports[1].text.contains("第 2 次汇报"));
+
+        // Direct chat follow-up: turn/start reopens to Running; turn/end(completed) without task_report auto-captures reply!
+        engine
+            .record_session_event(&exec_sid, None, "turn/start", None, None)
+            .unwrap();
+        assert_eq!(engine.store.get_task(&t.id).unwrap().unwrap().status, Status::Running);
+        let completed_reason = serde_json::json!({ "kind": "completed" });
+        engine
+            .record_session_event(
+                &exec_sid,
+                None,
+                "turn/end",
+                Some(&completed_reason),
+                Some("直接聊天补充：打开 API Key 管理即可新建 Key"),
+            )
+            .unwrap();
+        let done3 = engine.store.get_task(&t.id).unwrap().unwrap();
+        assert_eq!(done3.status, Status::Done);
+        assert_eq!(done3.reports.len(), 3);
+        assert_eq!(done3.report.as_ref().unwrap().status.as_deref(), Some("reply"));
+        assert!(done3.report.as_ref().unwrap().text.contains("API Key 管理"));
+        assert!(!done3.acknowledged);
+
+        // Self-healing in state_snapshot when a Done task already has an active turn.
+        engine.store.track_turn(&exec_sid).unwrap();
+        let snap = engine.state_snapshot().await.unwrap();
+        let healed = snap.tasks.iter().find(|x| x.id == t.id).unwrap();
+        assert_eq!(healed.status, Status::Running);
+    }
+
+    #[tokio::test]
+    async fn empty_goal_pruned_on_task_removal_and_stalled_empty_goal_wakes_manager() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("second-sight");
+        init_git_repo(&proj).await;
+        let proj_str = proj.to_string_lossy().to_string();
+
+        // Register project manager via initial dispatch and finish base task.
+        let d = engine
+            .dispatch_to_project(
+                DispatchProjectInput {
+                    project: proj_str.clone(),
+                    text: "工程基座与主菜单".into(),
+                    title: Some("工程基座".into()),
+                    source: None,
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: Some(false),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let pm_sid = d.manager_session_id.clone();
+        let base_tid = d.task.id.clone();
+        engine
+            .submit_report(&base_tid, Status::Done, "基座与双端 Splash 已一并完成", None, Some("exec-1"))
+            .await
+            .unwrap();
+
+        // Build graph with g-flow, g-present (linked to t-menus), and gate-final.
+        engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![
+                        GoalUpsertInput {
+                            id: "g-flow".into(), title: "工程基座".into(), description: None,
+                            batch: Some("第1批".into()), depends_on: Some(vec![]), finalized: Some(true),
+                            paused: Some(false), pause_reason: None, order: Some(1),
+                        },
+                        GoalUpsertInput {
+                            id: "g-present".into(), title: "画面呈现".into(), description: None,
+                            batch: Some("第2批".into()), depends_on: Some(vec!["g-flow".into()]), finalized: Some(true),
+                            paused: Some(false), pause_reason: None, order: Some(2),
+                        },
+                    ],
+                    upsert_gates: vec![GateUpsertInput {
+                        id: "gate-final".into(), title: "最终硬门控".into(),
+                        goal_ids: Some(vec!["g-flow".into(), "g-present".into()]),
+                        blocking: Some(true), order: Some(1),
+                    }],
+                    upsert_tasks: vec![
+                        TaskUpsertInput {
+                            id: Some(base_tid.clone()), title: None, content: None,
+                            goal_id: Some("g-flow".into()), batch: None, depends_on: None,
+                            run_mode: None, needs_review: None, paused: None, pause_reason: None, model: None,
+                        },
+                        TaskUpsertInput {
+                            id: Some("t-menus".into()), title: Some("Splash与主菜单".into()),
+                            content: Some("补做画面".into()), goal_id: Some("g-present".into()),
+                            batch: Some("第2批".into()), depends_on: Some(vec![base_tid.clone()]),
+                            run_mode: None, needs_review: None, paused: None, pause_reason: None, model: None,
+                        },
+                    ],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                Some(&pm_sid),
+            )
+            .await
+            .unwrap();
+
+        // 1) Removing t-menus without removeGoalIds must auto-prune emptied g-present & clean gate-final.
+        let after_rm = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    remove_task_ids: vec!["t-menus".into()],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                Some(&pm_sid),
+            )
+            .await
+            .unwrap();
+        assert!(!after_rm.graph.goals.iter().any(|g| g.id == "g-present"), "emptied g-present must be auto-pruned");
+        let gate = after_rm.graph.gates.iter().find(|g| g.id == "gate-final").unwrap();
+        assert_eq!(gate.goal_ids, vec!["g-flow"]);
+
+        // 2) Explicitly upserting an empty finalized goal (0/0) whose deps are met:
+        //    reconcile wakes the idle project manager ONCE (deduped on repeat) and start-goal wakes it explicitly.
+        engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![GoalUpsertInput {
+                        id: "g-polish".into(), title: "收尾打磨".into(), description: None,
+                        batch: Some("第2批".into()), depends_on: Some(vec!["g-flow".into()]), finalized: Some(true),
+                        paused: Some(false), pause_reason: None, order: Some(3),
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                Some(&pm_sid),
+            )
+            .await
+            .unwrap();
+        bridge.delivered.lock().unwrap().clear();
+
+        engine.reconcile(Some(60_000), None).await.unwrap();
+        let msgs_after_first = bridge.delivered.lock().unwrap().clone();
+        assert_eq!(msgs_after_first.len(), 1, "reconcile must nudge PM once for stalled empty goal");
+        assert_eq!(msgs_after_first[0].session_id, pm_sid);
+        assert!(msgs_after_first[0].text.contains("g-polish"));
+
+        // Immediate repeat reconcile must NOT spam the PM again.
+        engine.reconcile(Some(60_000), None).await.unwrap();
+        assert_eq!(bridge.delivered.lock().unwrap().len(), 1, "repeat reconcile must be cooldown-deduped");
+
+        // Explicit user start-goal on an empty goal wakes PM and returns manager_session_id.
+        let started = engine
+            .handle_graph_action(GraphActionInput {
+                project: proj_str.clone(),
+                action: "start-goal".into(),
+                goal_id: Some("g-polish".into()),
+                gate_id: None, note: None, text: None, next_model: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(started.manager_session_id.as_deref(), Some(pm_sid.as_str()));
+        assert_eq!(bridge.delivered.lock().unwrap().len(), 2);
+    }
 }

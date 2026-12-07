@@ -1,96 +1,54 @@
+//! Domain models, errors, presets, and validation invariants for dsh-task-manager v0.8.
+
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use thiserror::Error;
 
-/// Maximum valid JS Date epoch ms (+/- 8.64e15).
-pub const MAX_EPOCH_MS: i64 = 8_640_000_000_000_000;
-
-/// Mandatory test skills for waiting-check manual verification.
-pub const TEST_SKILLS: [&str; 2] = [
-    "write-manual-test-doc",
-    "verification-before-completion",
-];
-
-/// Preset identifiers aligned with DSH profile cordis.patch.toml.
+pub const VERSION: &str = "0.8.0";
 pub const GLOBAL_MANAGER_PRESET: &str = "task-console-global";
 pub const PROJECT_MANAGER_PRESET: &str = "task-console-project";
-pub const DEFAULT_EXEC_PRESET: &str = "task-exec";
-
-/// All 11 management-side tools (complete list, fixing C9).
-pub const MANAGEMENT_TOOL_NAMES: [&str; 11] = [
-    "task_assign",
-    "task_create",
-    "task_set_status",
-    "task_list",
-    "task_nudge",
-    "task_console_state",
-    "task_dispatch_project",
-    "task_project_sources",
-    "task_question",
-    "task_next_step",
-    "task_start_execution",
-];
-
-#[cfg(test)]
-pub(crate) const ALL_TOOL_NAMES: [&str; 14] = [
-    "task_console_state",
-    "task_dispatch_project",
-    "task_project_sources",
-    "task_question",
-    "task_next_step",
-    "task_start_execution",
-    "task_assign",
-    "task_create",
-    "task_set_status",
-    "task_list",
-    "task_nudge",
-    "task_claim",
-    "task_report",
-    "task_test_doc",
-];
+pub const EXEC_PRESET: &str = "task-exec";
+pub const MAX_AUTO_RETRIES: u32 = 2;
+pub const MAX_CONCURRENT_PER_PROJECT: usize = 3;
+pub const MAX_SIDEBAR_IDS: usize = 500;
+pub const MAX_SESSION_ID_CHARS: usize = 256;
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Status {
-    #[serde(rename = "not-started")]
-    NotStarted,
-    #[serde(rename = "in-progress")]
-    InProgress,
-    #[serde(rename = "waiting-reply")]
-    WaitingReply,
-    #[serde(rename = "problem")]
-    Problem,
-    #[serde(rename = "waiting-check")]
-    WaitingCheck,
-    #[serde(rename = "done")]
+    Queued,
+    Running,
+    Waiting,
+    Paused,
     Done,
+    Failed,
 }
 
 impl Status {
     pub fn as_str(self) -> &'static str {
         match self {
-            Status::NotStarted => "not-started",
-            Status::InProgress => "in-progress",
-            Status::WaitingReply => "waiting-reply",
-            Status::Problem => "problem",
-            Status::WaitingCheck => "waiting-check",
+            Status::Queued => "queued",
+            Status::Running => "running",
+            Status::Waiting => "waiting",
+            Status::Paused => "paused",
             Status::Done => "done",
+            Status::Failed => "failed",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "not-started" => Some(Status::NotStarted),
-            "in-progress" => Some(Status::InProgress),
-            "waiting-reply" => Some(Status::WaitingReply),
-            "problem" => Some(Status::Problem),
-            "waiting-check" => Some(Status::WaitingCheck),
+        match s.trim() {
+            "queued" => Some(Status::Queued),
+            "running" => Some(Status::Running),
+            "waiting" => Some(Status::Waiting),
+            "paused" => Some(Status::Paused),
             "done" => Some(Status::Done),
+            "failed" => Some(Status::Failed),
             _ => None,
         }
     }
@@ -102,104 +60,58 @@ impl fmt::Display for Status {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum RunMode {
-    #[serde(rename = "cwd")]
+    #[default]
     Cwd,
-    #[serde(rename = "new-worktree")]
-    NewWorktree,
-    #[serde(rename = "existing-worktree")]
-    ExistingWorktree,
+    Worktree,
 }
 
 impl RunMode {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "cwd" => Some(RunMode::Cwd),
-            "new-worktree" => Some(RunMode::NewWorktree),
-            "existing-worktree" => Some(RunMode::ExistingWorktree),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum TaskSituation {
-    #[serde(rename = "simple")]
-    Simple,
-    #[serde(rename = "complex")]
-    Complex,
-    #[serde(rename = "long-running")]
-    LongRunning,
-}
-
-impl TaskSituation {
-    pub const ALL: [TaskSituation; 3] = [
-        TaskSituation::Simple,
-        TaskSituation::Complex,
-        TaskSituation::LongRunning,
-    ];
-
     pub fn as_str(self) -> &'static str {
         match self {
-            TaskSituation::Simple => "simple",
-            TaskSituation::Complex => "complex",
-            TaskSituation::LongRunning => "long-running",
+            RunMode::Cwd => "cwd",
+            RunMode::Worktree => "worktree",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "simple" => Some(TaskSituation::Simple),
-            "complex" => Some(TaskSituation::Complex),
-            "long-running" => Some(TaskSituation::LongRunning),
+        match s.trim() {
+            "cwd" => Some(RunMode::Cwd),
+            "worktree" => Some(RunMode::Worktree),
             _ => None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskSettings {
-    #[serde(default)]
-    pub allowed_models: Vec<String>,
-    #[serde(default)]
-    pub situation_models: BTreeMap<TaskSituation, String>,
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolRole {
+    Global,
+    Project,
+    Exec,
+    #[default]
+    General,
 }
+
+impl ToolRole {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "global" => Some(ToolRole::Global),
+            "project" => Some(ToolRole::Project),
+            "exec" => Some(ToolRole::Exec),
+            "general" => Some(ToolRole::General),
+            _ => None,
+        }
+    }
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TaskReport {
-    pub text: String,
-    pub at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<Status>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TestDocOrigin {
-    #[serde(rename = "generated")]
-    Generated,
-    #[serde(rename = "session")]
-    Session,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskTestDoc {
-    pub text: String,
-    pub at: i64,
-    pub origin: TestDocOrigin,
-    /// Rendered safe HTML attached at response time (not required on disk).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub html: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextStamp {
+pub struct QuestionAnswer {
     pub text: String,
     pub at: i64,
 }
@@ -211,185 +123,304 @@ pub struct TaskQuestion {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommendation: Option<String>,
+    #[serde(default)]
+    pub blocking: bool,
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer: Option<TextStamp>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DecidedBy {
-    #[serde(rename = "project-manager")]
-    ProjectManager,
-    #[serde(rename = "human")]
-    Human,
+    pub answer: Option<QuestionAnswer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TaskNextStep {
-    pub id: String,
+pub struct TaskReport {
     pub text: String,
-    pub decided_by: DecidedBy,
     pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationSummary {
-    pub id: String,
-    pub short_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
     pub id: String,
     pub title: String,
     pub content: String,
     pub status: Status,
-    pub run_mode: RunMode,
+    pub project: String,
     pub directory: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub situation: Option<TaskSituation>,
+    pub run_mode: RunMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge_commit: Option<String>,
+    pub worktree_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge_error: Option<String>,
+    pub global_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_retries: Option<u64>,
+    pub project_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversations: Option<Vec<ConversationSummary>>,
+    pub exec_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
+    pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub captain_session_id: Option<String>,
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default)]
-    pub dispatch_round: u64,
+    pub escalation_index: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_history: Vec<ModelAttempt>,
+    pub needs_review: bool,
+    pub acknowledged: bool,
+    pub auto_retries: u32,
+    pub questions: Vec<TaskQuestion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<TaskReport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub test_doc: Option<TaskTestDoc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub test_started_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_started_at: Option<i64>,
-    #[serde(default)]
-    pub needs_final_review: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_nudge_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_reply: Option<TextStamp>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub console_session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sources: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub questions: Option<Vec<TaskQuestion>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_steps: Option<Vec<TaskNextStep>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<TaskReport>,
     pub created_at: i64,
     pub updated_at: i64,
-    /// Preserve legacy/unknown keys round-trip without losing data.
-    #[serde(flatten, default)]
-    pub extra: BTreeMap<String, Value>,
+}
+
+impl TaskRecord {
+    pub fn has_open_questions(&self) -> bool {
+        self.questions.iter().any(|q| q.answer.is_none())
+    }
+
+    pub fn has_open_blocking_questions(&self) -> bool {
+        self.questions.iter().any(|q| q.answer.is_none() && q.blocking)
+    }
+
+    pub fn is_waiting_reply(&self) -> bool {
+        self.status == Status::Waiting || self.has_open_questions()
+    }
+
+    pub fn is_awaiting_acceptance(&self) -> bool {
+        self.status == Status::Done && !self.acknowledged
+    }
+
+    /// Append a new report to `reports` (preserving any legacy `report` first) and set `report` to latest.
+    pub fn push_report(&mut self, next: TaskReport) {
+        const MAX_REPORT_HISTORY: usize = 20;
+        if self.reports.is_empty()
+            && let Some(prev) = self.report.clone()
+        {
+            self.reports.push(prev);
+        }
+        self.reports.push(next.clone());
+        if self.reports.len() > MAX_REPORT_HISTORY {
+            let drop_n = self.reports.len() - MAX_REPORT_HISTORY;
+            self.reports.drain(0..drop_n);
+        }
+        self.report = Some(next);
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CaptainRecord {
-    pub charter: String,
+pub struct GoalNode {
+    pub id: String,
+    pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default = "default_true")]
+    pub finalized: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default)]
+    pub order: i32,
     pub created_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_dispatch_at: Option<i64>,
+    pub updated_at: i64,
 }
 
-pub type CaptainRegistryData = BTreeMap<String, CaptainRecord>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GateVerdict {
+    Accepted,
+    Rejected,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CaptainSummary {
-    pub category: String,
-    pub charter: String,
+pub struct GateDecision {
+    pub verdict: GateVerdict,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    pub created_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_dispatch_at: Option<i64>,
-    pub task_count: usize,
+    pub note: Option<String>,
+    pub at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ConsoleManagerRecord {
+pub struct AcceptanceGate {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub goal_ids: Vec<String>,
+    #[serde(default)]
+    pub blocking: bool,
+    #[serde(default)]
+    pub decisions: BTreeMap<String, GateDecision>,
+    #[serde(default)]
+    pub order: i32,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectGraph {
+    pub project: String,
+    #[serde(default)]
+    pub goals: Vec<GoalNode>,
+    #[serde(default)]
+    pub gates: Vec<AcceptanceGate>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineSessionSummary {
+    pub tree_title: String,
+    pub done: usize,
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelAttempt {
+    pub model: String,
+    pub reason: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalogEntry {
+    pub route: String,
+    pub provider: String,
+    pub model: String,
+    pub name: String,
+    #[serde(default)]
+    pub provider_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRoutingConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_model: Option<String>,
+    #[serde(default = "default_true")]
+    pub ai_auto_select: bool,
+    #[serde(default)]
+    pub escalation_ladder: Vec<String>,
+}
+
+impl Default for ModelRoutingConfig {
+    fn default() -> Self {
+        Self {
+            manager_model: Some("sensenova/deepseek-flash".into()),
+            ai_auto_select: true,
+            escalation_ladder: vec![
+                "sensenova/deepseek-flash".into(),
+                "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
+                "agy-acp/claude-sonnet-5-5".into(),
+                "agy-acp/gemini-4-neon".into(),
+                "agy-acp/claude-opus-5-5".into(),
+            ],
+        }
+    }
+}
+
+/// Split a canonical `provider/model` route on the FIRST `/`, preserving slashes in model IDs
+/// such as `nvidia-nim/moonshotai/kimi-k3.1-pro`.
+pub fn split_model_route(route: &str) -> Option<(&str, &str)> {
+    let trimmed = route.trim();
+    let (provider, model) = trimmed.split_once('/')?;
+    let p = provider.trim();
+    let m = model.trim();
+    if p.is_empty() || m.is_empty() {
+        return None;
+    }
+    Some((p, m))
+}
+
+/// Normalize and validate a `ModelRoutingConfig`.
+pub fn normalize_routing_config(raw: ModelRoutingConfig) -> Result<ModelRoutingConfig> {
+    let manager_model = match raw.manager_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(route) => {
+            let (p, m) = split_model_route(route).ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid managerModel route {route:?}; expected provider/model"),
+                )
+            })?;
+            Some(format!("{p}/{m}"))
+        }
+        None => None,
+    };
+    let mut seen = HashSet::new();
+    let mut ladder = Vec::new();
+    for item in raw.escalation_ladder {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (p, m) = split_model_route(trimmed).ok_or_else(|| {
+            OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid escalationLadder route {trimmed:?}; expected provider/model"),
+            )
+        })?;
+        let canonical = format!("{p}/{m}");
+        if seen.insert(canonical.clone()) {
+            ladder.push(canonical);
+        }
+    }
+    Ok(ModelRoutingConfig {
+        manager_model,
+        ai_auto_select: raw.ai_auto_select,
+        escalation_ladder: ladder,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagerEntry {
     pub session_id: String,
+    pub cwd: String,
+    pub preset: String,
     pub created_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_used_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sources: Option<Vec<String>>,
-    /// Legacy console.json round-trip: manager lives in this cwd.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    /// Legacy console.json round-trip: manager preset id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preset: Option<String>,
-    /// Legacy console.json round-trip: last touch timestamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
+    pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub global: Option<ConsoleManagerRecord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub projects: Option<BTreeMap<String, ConsoleManagerRecord>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorktreeRow {
-    pub path: String,
-    pub branch: Option<String>,
-    pub is_current: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceEntry {
-    pub title: String,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceBrief {
-    pub title: String,
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ContextInfo {
-    pub current_dir: String,
-    pub repo_root: Option<String>,
-    pub workspaces: Vec<WorkspaceEntry>,
-    pub worktrees: Vec<WorktreeRow>,
+    pub global: Option<ManagerEntry>,
+    #[serde(default)]
+    pub projects: BTreeMap<String, ManagerEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,78 +428,105 @@ pub struct ContextInfo {
 pub struct ProjectSummary {
     pub project: String,
     pub total: usize,
-    pub active: usize,
-    pub open_questions: usize,
-    pub waiting_check: usize,
-    pub problem: usize,
-    pub done: usize,
-    pub latest_updated_at: i64,
+    pub running: usize,
+    pub waiting: usize,
+    pub unread_done: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateSnapshot {
+    pub tasks: Vec<TaskRecord>,
+    pub projects: Vec<ProjectSummary>,
+    pub console: ConsoleState,
+    #[serde(default)]
+    pub graphs: Vec<ProjectGraph>,
+    #[serde(default)]
+    pub timeline: BTreeMap<String, TimelineSessionSummary>,
+    #[serde(default)]
+    pub routing: ModelRoutingConfig,
+    #[serde(default)]
+    pub available_models: Vec<ModelCatalogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceBrief {
+    pub title: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextInfo {
+    pub default_directory: String,
+    pub workspaces: Vec<WorkspaceBrief>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarDoneState {
+    #[serde(default)]
+    pub shown: Vec<String>,
+    #[serde(default)]
+    pub unread: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
-    #[serde(rename = "TASK_NOT_FOUND")]
-    TaskNotFound,
-    #[serde(rename = "NOT_CAPTAIN")]
-    NotCaptain,
-    #[serde(rename = "INVALID_STATUS")]
-    InvalidStatus,
-    #[serde(rename = "INVALID_INPUT")]
     InvalidInput,
-    #[serde(rename = "NOT_DISPATCHED")]
-    NotDispatched,
-    #[serde(rename = "MANAGER_AGENT_REQUIRED")]
-    ManagerAgentRequired,
-    #[serde(rename = "DELIVERY_UNAVAILABLE")]
+    TaskNotFound,
+    QuestionNotFound,
+    AlreadyAnswered,
+    TaskRunning,
+    Forbidden,
+    NotGitRepo,
+    WorktreeFailed,
     DeliveryUnavailable,
-    #[serde(rename = "CREATION_FAILED")]
     CreationFailed,
-    #[serde(rename = "TASK_IN_PROGRESS")]
-    TaskInProgress,
-    #[serde(rename = "METHOD_NOT_ALLOWED")]
-    MethodNotAllowed,
-    #[serde(rename = "PAYLOAD_TOO_LARGE")]
-    PayloadTooLarge,
-    #[serde(rename = "INTERNAL_ERROR")]
     InternalError,
 }
 
 impl ErrorCode {
     pub fn as_str(self) -> &'static str {
         match self {
-            ErrorCode::TaskNotFound => "TASK_NOT_FOUND",
-            ErrorCode::NotCaptain => "NOT_CAPTAIN",
-            ErrorCode::InvalidStatus => "INVALID_STATUS",
             ErrorCode::InvalidInput => "INVALID_INPUT",
-            ErrorCode::NotDispatched => "NOT_DISPATCHED",
-            ErrorCode::ManagerAgentRequired => "MANAGER_AGENT_REQUIRED",
+            ErrorCode::TaskNotFound => "TASK_NOT_FOUND",
+            ErrorCode::QuestionNotFound => "QUESTION_NOT_FOUND",
+            ErrorCode::AlreadyAnswered => "ALREADY_ANSWERED",
+            ErrorCode::TaskRunning => "TASK_RUNNING",
+            ErrorCode::Forbidden => "FORBIDDEN",
+            ErrorCode::NotGitRepo => "NOT_GIT_REPO",
+            ErrorCode::WorktreeFailed => "WORKTREE_FAILED",
             ErrorCode::DeliveryUnavailable => "DELIVERY_UNAVAILABLE",
             ErrorCode::CreationFailed => "CREATION_FAILED",
-            ErrorCode::TaskInProgress => "TASK_IN_PROGRESS",
-            ErrorCode::MethodNotAllowed => "METHOD_NOT_ALLOWED",
-            ErrorCode::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
             ErrorCode::InternalError => "INTERNAL_ERROR",
         }
     }
 
     pub fn http_status(self) -> u16 {
         match self {
-            ErrorCode::TaskNotFound => 404,
-            ErrorCode::NotCaptain => 403,
-            ErrorCode::InvalidStatus | ErrorCode::InvalidInput => 400,
-            ErrorCode::NotDispatched
-            | ErrorCode::ManagerAgentRequired
-            | ErrorCode::DeliveryUnavailable
-            | ErrorCode::TaskInProgress => 409,
-            ErrorCode::CreationFailed => 502,
-            ErrorCode::MethodNotAllowed => 405,
-            ErrorCode::PayloadTooLarge => 413,
-            ErrorCode::InternalError => 500,
+            ErrorCode::InvalidInput => 400,
+            ErrorCode::Forbidden => 403,
+            ErrorCode::TaskNotFound | ErrorCode::QuestionNotFound => 404,
+            ErrorCode::AlreadyAnswered | ErrorCode::TaskRunning | ErrorCode::NotGitRepo => 409,
+            ErrorCode::DeliveryUnavailable => 503,
+            ErrorCode::WorktreeFailed | ErrorCode::CreationFailed | ErrorCode::InternalError => 500,
+        }
+    }
+
+    pub fn from_host_code(code: Option<&str>) -> Self {
+        match code {
+            Some("INVALID_INPUT") => ErrorCode::InvalidInput,
+            Some("DELIVERY_UNAVAILABLE") => ErrorCode::DeliveryUnavailable,
+            Some("CREATION_FAILED") => ErrorCode::CreationFailed,
+            _ => ErrorCode::InternalError,
         }
     }
 }
 
-#[derive(Debug, Error, Clone)]
+#[derive(Debug, Clone, Error)]
 #[error("{message}")]
 pub struct OrchestratorError {
     pub code: ErrorCode,
@@ -486,557 +544,192 @@ impl OrchestratorError {
 
 pub type Result<T> = std::result::Result<T, OrchestratorError>;
 
-pub fn is_valid_epoch(n: i64) -> bool {
-    (0..=MAX_EPOCH_MS).contains(&n)
-}
-
-fn as_optional_string(v: Option<&Value>) -> Option<String> {
-    v.and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-fn as_optional_epoch(v: Option<&Value>) -> Option<i64> {
-    let n = v?.as_f64()?;
-    if !n.is_finite() || n < 0.0 || n > MAX_EPOCH_MS as f64 {
-        return None;
-    }
-    Some(n.trunc() as i64)
-}
-
-fn as_safe_count(v: Option<&Value>) -> Option<u64> {
-    let n = v?.as_f64()?;
-    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > (u64::MAX as f64) {
-        return None;
-    }
-    Some(n as u64)
-}
-
-pub fn as_model_route(v: &str) -> Option<String> {
-    let route = v.trim();
-    let (provider, model) = route.split_once('/')?;
-    if provider.is_empty() || model.is_empty() {
-        return None;
-    }
-    if provider.chars().any(char::is_whitespace) || model.chars().any(char::is_whitespace) {
-        return None;
-    }
-    Some(route.to_string())
-}
-
-pub fn normalize_settings(raw: &Value) -> TaskSettings {
-    let Some(obj) = raw.as_object() else {
-        return TaskSettings::default();
-    };
-    let mut seen = HashSet::new();
-    let mut allowed_models = Vec::new();
-    if let Some(arr) = obj.get("allowedModels").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str()
-                && let Some(route) = as_model_route(s)
-                && seen.insert(route.clone())
-            {
-                allowed_models.push(route);
-            }
-        }
-    }
-    let mut situation_models = BTreeMap::new();
-    if let Some(map) = obj.get("situationModels").and_then(Value::as_object) {
-        for situation in TaskSituation::ALL {
-            if let Some(raw_route) = map.get(situation.as_str()).and_then(Value::as_str)
-                && let Some(route) = as_model_route(raw_route)
-                && seen.contains(&route)
-            {
-                situation_models.insert(situation, route);
-            }
-        }
-    }
-    TaskSettings {
-        allowed_models,
-        situation_models,
-    }
-}
-
-pub fn normalize_report(raw: Option<&Value>) -> Option<TaskReport> {
-    let obj = raw?.as_object()?;
-    let text = obj.get("text")?.as_str()?.to_string();
-    let at = as_optional_epoch(obj.get("at"))?;
-    let evidence = match obj.get("evidence") {
-        Some(Value::Array(arr)) => {
-            let items: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            if items.is_empty() { None } else { Some(items) }
-        }
-        Some(Value::String(s)) if !s.is_empty() => Some(vec![s.clone()]),
-        _ => None,
-    };
-    let status = obj
-        .get("status")
-        .and_then(Value::as_str)
-        .and_then(Status::parse);
-    Some(TaskReport {
-        text,
-        at,
-        evidence,
-        status,
-    })
-}
-
-pub fn normalize_test_doc(raw: Option<&Value>) -> Option<TaskTestDoc> {
-    let obj = raw?.as_object()?;
-    let text = obj.get("text")?.as_str()?;
-    if text.trim().is_empty() {
-        return None;
-    }
-    let at = as_optional_epoch(obj.get("at"))?;
-    let origin = match obj.get("origin").and_then(Value::as_str) {
-        Some("generated") => TestDocOrigin::Generated,
-        Some("session") => TestDocOrigin::Session,
-        _ => return None,
-    };
-    Some(TaskTestDoc {
-        text: text.to_string(),
-        at,
-        origin,
-        html: None,
-    })
-}
-
-fn normalize_text_stamp(raw: Option<&Value>) -> Option<TextStamp> {
-    let obj = raw?.as_object()?;
-    let text = obj.get("text")?.as_str()?.to_string();
-    let at = as_optional_epoch(obj.get("at"))?;
-    Some(TextStamp { text, at })
-}
-
-fn normalize_questions(raw: Option<&Value>) -> Option<Vec<TaskQuestion>> {
-    let arr = raw?.as_array()?;
-    let out: Vec<TaskQuestion> = arr
-        .iter()
-        .filter_map(|v| {
-            let obj = v.as_object()?;
-            let id = as_optional_string(obj.get("id"))?;
-            let text = as_optional_string(obj.get("text"))?;
-            let at = as_optional_epoch(obj.get("at"))?;
-            let recommendation = as_optional_string(obj.get("recommendation"));
-            let answer = normalize_text_stamp(obj.get("answer"));
-            Some(TaskQuestion {
-                id,
-                text,
-                recommendation,
-                at,
-                answer,
-            })
-        })
-        .collect();
-    if out.is_empty() { None } else { Some(out) }
-}
-
-fn normalize_next_steps(raw: Option<&Value>) -> Option<Vec<TaskNextStep>> {
-    let arr = raw?.as_array()?;
-    let out: Vec<TaskNextStep> = arr
-        .iter()
-        .filter_map(|v| {
-            let obj = v.as_object()?;
-            let id = as_optional_string(obj.get("id"))?;
-            let text = as_optional_string(obj.get("text"))?;
-            let at = as_optional_epoch(obj.get("at"))?;
-            let decided_by = match obj.get("decidedBy").and_then(Value::as_str) {
-                Some("human") => DecidedBy::Human,
-                Some("project-manager") => DecidedBy::ProjectManager,
-                _ => return None,
-            };
-            Some(TaskNextStep {
-                id,
-                text,
-                decided_by,
-                at,
-            })
-        })
-        .collect();
-    if out.is_empty() { None } else { Some(out) }
-}
-
-fn normalize_conversations(raw: Option<&Value>) -> Option<Vec<ConversationSummary>> {
-    let arr = raw?.as_array()?;
-    let out: Vec<ConversationSummary> = arr
-        .iter()
-        .filter_map(|v| {
-            let obj = v.as_object()?;
-            let id = as_optional_string(obj.get("id"))?;
-            let short_id = as_optional_string(obj.get("shortId"))
-                .unwrap_or_else(|| id.chars().take(8).collect());
-            Some(ConversationSummary {
-                id,
-                short_id,
-                cwd: as_optional_string(obj.get("cwd")),
-                created_at: as_optional_epoch(obj.get("createdAt")),
-                origin: as_optional_string(obj.get("origin")),
-            })
-        })
-        .collect();
-    Some(out)
-}
-
-/// Derive a clean title from content when title is omitted or blank (single source of truth).
+/// Derive a concise title from free-form task text (first non-empty line, max 60 chars).
 pub fn auto_title(content: &str) -> String {
-    let first_line = content
+    let first = content
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let cleaned = first_line
-        .trim_start_matches(['#', '*', '-', '>', ' '])
-        .trim();
-    if cleaned.is_empty() {
-        return "Untitled".to_string();
-    }
-    let mut chars = cleaned.chars();
-    let prefix: String = chars.by_ref().take(60).collect();
+        .unwrap_or("未命名任务");
+    let mut chars = first.chars();
+    let head: String = chars.by_ref().take(60).collect();
     if chars.next().is_some() {
-        format!("{prefix}…")
+        format!("{head}…")
     } else {
-        prefix
+        head
     }
 }
 
-/// Known top-level keys of TaskRecord so `extra` retains only genuine unknown legacy keys.
-const KNOWN_TASK_KEYS: &[&str] = &[
-    "id",
-    "title",
-    "content",
-    "status",
-    "runMode",
-    "directory",
-    "situation",
-    "worktreeBranch",
-    "mergeCommit",
-    "mergeError",
-    "autoRetries",
-    "conversations",
-    "category",
-    "captainSessionId",
-    "dispatchRound",
-    "report",
-    "testDoc",
-    "testStartedAt",
-    "executionStartedAt",
-    "needsFinalReview",
-    "lastNudgeAt",
-    "lastReply",
-    "consoleSessionId",
-    "project",
-    "sources",
-    "questions",
-    "nextSteps",
-    "createdAt",
-    "updatedAt",
-];
-
-/// Normalize raw JSON task record: validates required fields, drops malformed optional fields,
-/// fills defaults for orchestration fields, and preserves unknown legacy keys (fixes C6/backend).
-pub fn normalize_task(raw: &Value) -> Option<TaskRecord> {
-    let obj = raw.as_object()?;
-    let id = as_optional_string(obj.get("id"))?;
-    let content = obj.get("content").and_then(Value::as_str).unwrap_or("").to_string();
-    let title = obj
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| auto_title(&content));
-    let status = obj
-        .get("status")
-        .and_then(Value::as_str)
-        .and_then(Status::parse)
-        .unwrap_or(Status::NotStarted);
-    let run_mode = obj
-        .get("runMode")
-        .and_then(Value::as_str)
-        .and_then(RunMode::parse)
-        .unwrap_or(RunMode::Cwd);
-    let directory = obj
-        .get("directory")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let created_at = as_optional_epoch(obj.get("createdAt")).unwrap_or(0);
-    let updated_at = as_optional_epoch(obj.get("updatedAt")).unwrap_or(created_at);
-
-    let sources = obj
-        .get("sources")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty());
-
-    let mut extra = BTreeMap::new();
-    for (k, v) in obj {
-        if !KNOWN_TASK_KEYS.contains(&k.as_str()) {
-            extra.insert(k.clone(), v.clone());
-        }
-    }
-
-    Some(TaskRecord {
-        id,
-        title,
-        content,
-        status,
-        run_mode,
-        directory,
-        situation: obj
-            .get("situation")
-            .and_then(Value::as_str)
-            .and_then(TaskSituation::parse),
-        worktree_branch: as_optional_string(obj.get("worktreeBranch")),
-        merge_commit: as_optional_string(obj.get("mergeCommit")),
-        merge_error: as_optional_string(obj.get("mergeError")),
-        auto_retries: as_safe_count(obj.get("autoRetries")),
-        conversations: normalize_conversations(obj.get("conversations")),
-        category: as_optional_string(obj.get("category")),
-        captain_session_id: as_optional_string(obj.get("captainSessionId")),
-        dispatch_round: as_safe_count(obj.get("dispatchRound")).unwrap_or(0),
-        report: normalize_report(obj.get("report")),
-        test_doc: normalize_test_doc(obj.get("testDoc")),
-        test_started_at: as_optional_epoch(obj.get("testStartedAt")),
-        execution_started_at: as_optional_epoch(obj.get("executionStartedAt")),
-        needs_final_review: obj
-            .get("needsFinalReview")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        last_nudge_at: as_optional_epoch(obj.get("lastNudgeAt")),
-        last_reply: normalize_text_stamp(obj.get("lastReply")),
-        console_session_id: as_optional_string(obj.get("consoleSessionId")),
-        project: as_optional_string(obj.get("project")),
-        sources,
-        questions: normalize_questions(obj.get("questions")),
-        next_steps: normalize_next_steps(obj.get("nextSteps")),
-        created_at,
-        updated_at,
-        extra,
-    })
-}
-
-pub fn normalize_captain_entry(raw: &Value) -> Option<CaptainRecord> {
-    let obj = raw.as_object()?;
-    let charter = obj.get("charter")?.as_str()?.to_string();
-    let created_at = as_optional_epoch(obj.get("createdAt")).unwrap_or(0);
-    let session_id = as_optional_string(obj.get("sessionId"));
-    let last_dispatch_at = as_optional_epoch(obj.get("lastDispatchAt"));
-    Some(CaptainRecord {
-        charter,
-        session_id,
-        created_at,
-        last_dispatch_at,
-    })
-}
-
-pub fn normalize_console_manager(raw: &Value) -> Option<ConsoleManagerRecord> {
-    let obj = raw.as_object()?;
-    let session_id = as_optional_string(obj.get("sessionId"))?;
-    let created_at = as_optional_epoch(obj.get("createdAt")).unwrap_or(0);
-    let last_used_at = as_optional_epoch(obj.get("lastUsedAt"));
-    let sources = obj
-        .get("sources")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty());
-    Some(ConsoleManagerRecord {
-        session_id,
-        created_at,
-        last_used_at,
-        sources,
-        cwd: obj
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        preset: obj
-            .get("preset")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        updated_at: as_optional_epoch(obj.get("updatedAt")),
-    })
-}
-
-pub fn normalize_console_state(raw: &Value) -> ConsoleState {
-    let Some(obj) = raw.as_object() else {
-        return ConsoleState::default();
-    };
-    let global = obj.get("global").and_then(normalize_console_manager);
-    let mut projects = BTreeMap::new();
-    if let Some(map) = obj.get("projects").and_then(Value::as_object) {
-        for (k, v) in map {
-            if k == "__proto__" || k == "constructor" || k == "prototype" {
-                continue;
-            }
-            if let Some(rec) = normalize_console_manager(v) {
-                projects.insert(k.clone(), rec);
+/// Strip mutable completion tags (e.g. `（已完成）`, `(Done)`) accidentally baked into a task title.
+/// Live task status is rendered by the status badge, so keeping frozen status text in titles misleads users
+/// whenever a task reopens.
+pub fn strip_done_title_suffix(title: &str) -> String {
+    const SUFFIXES: &[&str] = &[
+        "（已完成）",
+        "(已完成)",
+        "【已完成】",
+        "[已完成]",
+        "（done）",
+        "(done)",
+        "[done]",
+        "（Done）",
+        "(Done)",
+        "[Done]",
+        "（DONE）",
+        "(DONE)",
+        "[DONE]",
+    ];
+    let mut cur = title.trim();
+    loop {
+        let mut matched = false;
+        for suffix in SUFFIXES {
+            if let Some(rest) = cur.strip_suffix(suffix) {
+                let trimmed = rest.trim_end();
+                if !trimmed.is_empty() {
+                    cur = trimmed;
+                    matched = true;
+                    break;
+                }
             }
         }
+        if !matched {
+            break;
+        }
     }
-    ConsoleState {
-        global,
-        projects: if projects.is_empty() {
-            None
-        } else {
-            Some(projects)
-        },
-    }
+    cur.to_string()
 }
 
-/// Apply a captain/execution report to a task with final-review clamping.
-pub fn apply_report_to_task(
-    task: &mut TaskRecord,
-    status: Status,
-    text: String,
-    evidence: Option<Vec<String>>,
-    at: i64,
-) -> (Status, bool) {
-    apply_report_to_task_with_clamp(task, status, text, evidence, at, true)
-}
-
-/// Apply a report to a task, optionally clamping `done` -> `waiting-check` when `needs_final_review` is set.
-pub fn apply_report_to_task_with_clamp(
-    task: &mut TaskRecord,
-    status: Status,
-    text: String,
-    evidence: Option<Vec<String>>,
-    at: i64,
-    clamp_final_review: bool,
-) -> (Status, bool) {
-    let clamped = clamp_final_review && task.needs_final_review && status == Status::Done;
-    let effective = if clamped { Status::WaitingCheck } else { status };
-    let clean_evidence = evidence.and_then(|v| {
-        let filtered: Vec<String> = v
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if filtered.is_empty() { None } else { Some(filtered) }
-    });
-    task.status = effective;
-    task.report = Some(TaskReport {
-        text,
-        at,
-        evidence: clean_evidence,
-        status: Some(effective),
-    });
-    task.updated_at = at;
-    (effective, clamped)
-}
-
-/// Answer one open question on a task; omitted/blank question_id targets first open question (fixes C4).
-pub fn apply_answer_to_task(
-    task: &mut TaskRecord,
-    question_id: Option<&str>,
-    answer_text: &str,
-    at: i64,
-) -> Result<TaskQuestion> {
-    let trimmed = answer_text.trim();
-    if trimmed.is_empty() {
+/// Validate and normalize one sidebar session-id array (matches dsh-sidebar-taskbar bounds).
+pub fn validate_session_ids(field: &str, raw: &[String]) -> Result<Vec<String>> {
+    if raw.len() > MAX_SIDEBAR_IDS {
         return Err(OrchestratorError::new(
             ErrorCode::InvalidInput,
-            "answer text must not be empty",
+            format!("{field} exceeds maximum length of {MAX_SIDEBAR_IDS}"),
         ));
     }
-    let qid = question_id.map(str::trim).filter(|s| !s.is_empty());
-    let questions = task.questions.as_mut().ok_or_else(|| {
-        OrchestratorError::new(ErrorCode::InvalidInput, "the task has no question to answer")
-    })?;
-    let target = match qid {
-        None => questions.iter_mut().find(|q| q.answer.is_none()),
-        Some(id) => questions.iter_mut().find(|q| q.id == id),
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        if item.chars().any(char::is_control) {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("{field} contains control characters"),
+            ));
+        }
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("{field} contains an empty session id"),
+            ));
+        }
+        if trimmed.chars().count() > MAX_SESSION_ID_CHARS {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("{field} session id exceeds {MAX_SESSION_ID_CHARS} characters"),
+            ));
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
     }
-    .ok_or_else(|| {
-        OrchestratorError::new(ErrorCode::InvalidInput, "the task has no question to answer")
-    })?;
-    if target.answer.is_some() {
-        return Err(OrchestratorError::new(
-            ErrorCode::InvalidInput,
-            format!("question {} is already answered", target.id),
-        ));
-    }
-    target.answer = Some(TextStamp {
-        text: trimmed.to_string(),
-        at,
-    });
-    let answered = target.clone();
-    let still_open = questions.iter().any(|q| q.answer.is_none());
-    task.last_reply = Some(TextStamp {
-        text: trimmed.to_string(),
-        at,
-    });
-    if !still_open && task.status == Status::WaitingReply {
-        task.status = Status::InProgress;
-    }
-    task.updated_at = at;
-    Ok(answered)
+    Ok(out)
 }
 
-/// Aggregate project summaries directly from tasks (single source of truth for GUI).
+/// Summarize tasks by project, ordered deterministically by project path.
 pub fn summarize_projects(tasks: &[TaskRecord]) -> Vec<ProjectSummary> {
-    let mut map: BTreeMap<String, ProjectSummary> = BTreeMap::new();
+    let mut by_project: BTreeMap<&str, ProjectSummary> = BTreeMap::new();
     for task in tasks {
-        let key = task
-            .project
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&task.directory)
-            .to_string();
-        let entry = map.entry(key.clone()).or_insert(ProjectSummary {
-            project: key,
-            total: 0,
-            active: 0,
-            open_questions: 0,
-            waiting_check: 0,
-            problem: 0,
-            done: 0,
-            latest_updated_at: 0,
-        });
+        let entry = by_project
+            .entry(task.project.as_str())
+            .or_insert_with(|| ProjectSummary {
+                project: task.project.clone(),
+                total: 0,
+                running: 0,
+                waiting: 0,
+                unread_done: 0,
+            });
         entry.total += 1;
-        if task.status != Status::Done {
-            entry.active += 1;
+        if task.status == Status::Running {
+            entry.running += 1;
         }
-        match task.status {
-            Status::WaitingCheck => entry.waiting_check += 1,
-            Status::Problem => entry.problem += 1,
-            Status::Done => entry.done += 1,
-            _ => {}
+        if task.is_waiting_reply() {
+            entry.waiting += 1;
         }
-        if let Some(qs) = &task.questions {
-            entry.open_questions += qs.iter().filter(|q| q.answer.is_none()).count();
-        }
-        if task.updated_at > entry.latest_updated_at {
-            entry.latest_updated_at = task.updated_at;
+        if task.is_awaiting_acceptance() {
+            entry.unread_done += 1;
         }
     }
-    let mut rows: Vec<ProjectSummary> = map.into_values().collect();
-    rows.sort_by(|a, b| {
-        b.latest_updated_at
-            .cmp(&a.latest_updated_at)
-            .then_with(|| a.project.cmp(&b.project))
-    });
-    rows
+    by_project.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_roundtrip_and_rejects_unknown() {
+        for status in [Status::Queued, Status::Running, Status::Waiting, Status::Paused, Status::Done, Status::Failed] {
+            assert_eq!(Status::parse(status.as_str()), Some(status));
+        }
+        assert_eq!(Status::parse("waiting-check"), None);
+        assert_eq!(Status::parse("not-started"), None);
+    }
+
+    #[test]
+    fn strip_done_title_suffix_removes_status_tags_cleanly() {
+        assert_eq!(
+            strip_done_title_suffix("战争素材搜集 + 火山引擎语音生成功能清单（已完成）"),
+            "战争素材搜集 + 火山引擎语音生成功能清单"
+        );
+        assert_eq!(strip_done_title_suffix("Build UI (Done)"), "Build UI");
+        assert_eq!(strip_done_title_suffix("（已完成）"), "（已完成）");
+    }
+
+    #[test]
+    fn auto_title_trims_and_truncates_unicode_safely() {
+        assert_eq!(auto_title("\n  修复编译报错  \n细节"), "修复编译报错");
+        let long = "汉".repeat(65);
+        let title = auto_title(&long);
+        assert_eq!(title.chars().count(), 61);
+        assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn validate_session_ids_trims_dedups_and_rejects_bad_values() {
+        let ok = validate_session_ids("shown", &[" a ".into(), "a".into(), "b".into()]).unwrap();
+        assert_eq!(ok, vec!["a", "b"]);
+        assert!(validate_session_ids("shown", &["a\nb".into()]).is_err());
+        assert!(validate_session_ids("shown", &["   ".into()]).is_err());
+        assert!(validate_session_ids("shown", &["x".repeat(257)]).is_err());
+        let too_many = (0..501).map(|i| format!("s-{i}")).collect::<Vec<_>>();
+        assert!(validate_session_ids("shown", &too_many).is_err());
+    }
+
+    #[test]
+    fn task_record_ignores_legacy_steps_field_on_deserialize() {
+        let raw = r#"{"id":"t-legacy","title":"Demo","content":"Body","status":"queued","project":"/p","directory":"/p","runMode":"cwd","needsReview":false,"acknowledged":false,"autoRetries":0,"steps":[{"id":"s1","title":"old","status":"pending"}],"questions":[],"createdAt":1,"updatedAt":2}"#;
+        let rec: TaskRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(rec.id, "t-legacy");
+        let reserialized = serde_json::to_string(&rec).unwrap();
+        assert!(!reserialized.contains("steps"));
+    }
+
+    #[test]
+    fn summarize_projects_counts_open_questions_on_done_task_as_waiting_and_awaiting_acceptance() {
+        let raw = r#"{"id":"t-done-q","title":"TTS","content":"Body","status":"done","project":"/p","directory":"/p","runMode":"cwd","needsReview":false,"acknowledged":false,"autoRetries":0,"questions":[{"id":"q1","text":"Need API key?","blocking":false,"at":10}],"createdAt":1,"updatedAt":2}"#;
+        let done_with_q: TaskRecord = serde_json::from_str(raw).unwrap();
+        let raw_ack = r#"{"id":"t-ack","title":"Acked","content":"Body","status":"done","project":"/p","directory":"/p","runMode":"cwd","needsReview":false,"acknowledged":true,"autoRetries":0,"questions":[],"createdAt":1,"updatedAt":2}"#;
+        let done_acked: TaskRecord = serde_json::from_str(raw_ack).unwrap();
+        assert!(done_with_q.is_waiting_reply());
+        assert!(done_with_q.is_awaiting_acceptance());
+        assert!(!done_acked.is_waiting_reply());
+        assert!(!done_acked.is_awaiting_acceptance());
+
+        let summary = summarize_projects(&[done_with_q, done_acked]);
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].total, 2);
+        assert_eq!(summary[0].waiting, 1);
+        assert_eq!(summary[0].unread_done, 1);
+    }
 }

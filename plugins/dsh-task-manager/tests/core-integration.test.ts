@@ -1,191 +1,233 @@
 /**
- * Integration test: drive the REAL Rust core over stdio.
+ * Real Rust binary integration tests for dsh-task-manager v0.8.0.
  *
- * Skipped when the release binary is absent (a checkout without `cargo build`).
- * This is the test that would have caught the delete-route payload drift: it
- * asserts the bytes the GUI actually receives, not just internal state.
+ * Skips cleanly via `describe.skipIf` when the Rust binary has not been built
+ * yet (e.g. during parallel development). When the binary exists, verifies the
+ * full frozen wire contract over real stdio NDJSON.
  */
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-
-/** Scratch dir: /tmp (tmpfs) keeps test data off the near-full storage mount. */
-const SCRATCH = '/tmp'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { defineTool } from '@deepseek-ai/dsh-tools'
 import { CoreClient, resolveCoreBin } from '../src/core.ts'
+import { registerTaskTools } from '../src/tools.ts'
 
-const bin = resolveCoreBin();
-const suite = bin === undefined ? describe.skip : describe;
+const CORE_BIN = resolveCoreBin()
 
 interface HttpResponse {
-  status: number;
-  contentType: string;
-  body: string;
-  headers: Array<[string, string]>;
+  status: number
+  headers?: Array<[string, string]> | Record<string, string>
+  body: string
 }
 
-suite('Rust 核心集成（真实二进制 + 真实 stdio）', () => {
-  let client: CoreClient;
-  let stateDir: string;
+function headerValue(headers: HttpResponse['headers'], name: string): string | undefined {
+  const target = name.toLowerCase()
+  if (Array.isArray(headers)) {
+    return headers.find(([k]) => k.toLowerCase() === target)?.[1]
+  }
+  if (headers !== undefined) {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target) return v
+    }
+  }
+  return undefined
+}
+
+describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over stdio)', () => {
+  let client: CoreClient
+  let stateDir: string
 
   beforeAll(async () => {
-    stateDir = await mkdtemp(join(SCRATCH, 'task-manager-core-int-'));
-    client = new CoreClient({ bin, stateDir });
-    // Minimal host stubs: every SDK callback answers with a safe default.
+    stateDir = await mkdtemp(join('/tmp', 'task-manager-v08-int-'))
+    client = new CoreClient({ bin: CORE_BIN, stateDir })
+    // Stub the 8 frozen host callbacks.
     client.onHostRequest(async (method) => {
       switch (method) {
         case 'createSession':
-          return { sessionId: 'session-host-stub' };
+          return { sessionId: 'sess-stub-1' }
         case 'deliverMessage':
-          return { transport: 'live' };
+          return { transport: 'live' }
         case 'probeSession':
-          return { live: false, lastActivityMs: null };
-        case 'listModelCatalog':
-          return { models: [] };
+          return { live: false, lastActivityMs: null }
         case 'listWorkspaces':
-          return { workspaces: [] };
-        case 'listSessions':
-          return { sessions: [] };
-        case 'getSessionCwd':
-          return { cwd: stateDir };
-        case 'readManagedSnapshot':
-          return { snapshot: null };
-        case 'readSessionEvents':
-          return { events: [] };
-        case 'subagentStart':
-          return { sessionId: 'session-captain-stub' };
-        case 'hasLiveAgent':
-          return { live: false };
+          return { workspaces: [{ path: stateDir, title: 'Integration' }] }
+        case 'ensureWorkspaceSeat':
+          return {}
+        case 'listStoredSessions':
+          return { sessions: [] }
+        case 'listArchivedSessions':
+          return { ids: [] }
+        case 'getGoalPhase':
+          return {}
         default:
-          return {};
+          return {}
       }
-    });
-  });
+    })
+  })
 
   afterAll(async () => {
-    await client.dispose();
-    await rm(stateDir, { recursive: true, force: true });
-  });
+    await client.dispose()
+    await rm(stateDir, { recursive: true, force: true })
+  })
 
-  it('i1 engine.ping 报出真实状态目录与版本', async () => {
-    const ping = await client.call<{ ok: boolean; stateDir: string; version: string }>('engine.ping', {});
-    expect(ping.ok).toBe(true);
-    expect(ping.stateDir).toBe(stateDir);
-    expect(ping.version).toMatch(/^\d+\.\d+\.\d+$/);
-  });
+  it('engine.ping reports ok and version 0.8.0', async () => {
+    const ping = await client.call<{ ok: boolean; version: string }>('engine.ping', {})
+    expect(ping.ok).toBe(true)
+    expect(ping.version).toBe('0.8.0')
+  })
 
-  it('i2 tool.specs 恰好 14 个且参数是参数表（不是 JSON Schema）', async () => {
-    const specs = await client.call<Array<{ name: string; role: string; parameters: Record<string, unknown>; outputSchema: Record<string, unknown> }>>('tool.specs', {});
-    expect(specs).toHaveLength(14);
-    expect(new Set(specs.map((spec) => spec.name)).size).toBe(14);
-    expect(specs.filter((spec) => spec.role === 'management')).toHaveLength(11);
-    expect(specs.filter((spec) => spec.role === 'exec')).toHaveLength(3);
-    for (const spec of specs) {
-      // parameters is the per-property table defineTool consumes; the output is a sealed object schema.
-      expect(spec.parameters['type']).toBeUndefined();
-      expect(spec.outputSchema['type']).toBe('object');
-      expect(spec.outputSchema['additionalProperties']).toBe(false);
-    }
-  });
+  it('tool.specs serves the 7 frozen tools filtered by role and compatible with defineTool', async () => {
+    type Spec = { name: string; description: string; parameters: Record<string, unknown>; outputSchema: Record<string, unknown> }
+    const general = await client.call<Spec[]>('tool.specs', { role: 'general' })
+    expect(general.map((s) => s.name).sort()).toEqual([
+      'task_create', 'task_dispatch', 'task_list', 'task_question', 'task_refactor', 'task_report', 'task_start',
+    ])
 
-  it('i3 http.routes 播出的路径与 http_router 的 18 条一致', async () => {
-    const routes = await client.call<string[]>('http.routes', {});
-    expect(routes).toHaveLength(18);
-    for (const route of routes) expect(route.startsWith('/plugins/dsh-task-manager/')).toBe(true);
-  });
+    const globalSpecs = await client.call<Spec[]>('tool.specs', { role: 'global' })
+    expect(globalSpecs.map((s) => s.name).sort()).toEqual(['task_dispatch', 'task_list', 'task_question'])
 
-  it('i4 create → state → set-status → delete 的响应体与 GUI 契约一致', async () => {
+    const projectSpecs = await client.call<Spec[]>('tool.specs', { role: 'project' })
+    expect(projectSpecs.map((s) => s.name).sort()).toEqual([
+      'task_create', 'task_list', 'task_question', 'task_refactor', 'task_report', 'task_start',
+    ])
+
+    const execSpecs = await client.call<Spec[]>('tool.specs', { role: 'exec' })
+    expect(execSpecs.map((s) => s.name).sort()).toEqual(['task_list', 'task_question', 'task_report'])
+
+    const registered: Array<{ name: string }> = []
+    await registerTaskTools(
+      { register: (def) => { registered.push(def as { name: string }); return () => {} } },
+      client,
+      (factory) => { factory() },
+      'general',
+    )
+    expect(registered.map((t) => t.name).sort()).toEqual(general.map((s) => s.name).sort())
+  })
+
+  it('http.routes exposes the 12 frozen paths under /plugins/dsh-task-manager', async () => {
+    const res = await client.call<{ routes: string[] }>('http.routes', {})
+    expect([...res.routes].sort()).toEqual([
+      '/plugins/dsh-task-manager/answer',
+      '/plugins/dsh-task-manager/context',
+      '/plugins/dsh-task-manager/dispatch',
+      '/plugins/dsh-task-manager/graph/action',
+      '/plugins/dsh-task-manager/reconcile',
+      '/plugins/dsh-task-manager/routing',
+      '/plugins/dsh-task-manager/sidebar-done',
+      '/plugins/dsh-task-manager/start',
+      '/plugins/dsh-task-manager/state',
+      '/plugins/dsh-task-manager/status',
+      '/plugins/dsh-task-manager/tasks',
+      '/plugins/dsh-task-manager/trigger',
+    ])
+  })
+
+  it('HTTP task lifecycle: POST /tasks -> GET /state -> POST /status(done/acknowledge/delete)', async () => {
     const created = await client.call<HttpResponse>('http.handle', {
       method: 'POST',
-      path: '/plugins/dsh-task-manager/create',
+      path: '/plugins/dsh-task-manager/tasks',
       query: '',
-      body: JSON.stringify({ title: '集成单', content: '链路', runMode: 'cwd', directory: stateDir }),
-    });
-    expect(created.status).toBe(200);
-    const task = JSON.parse(created.body) as { id: string; status: string; dispatchRound: number; needsFinalReview: boolean };
-    expect(task.status).toBe('not-started');
-    expect(task.dispatchRound).toBe(0);
-    expect(task.needsFinalReview).toBe(false);
+      contentType: 'application/json',
+      bodyTooLarge: false,
+      body: JSON.stringify({ title: 'E2E Task', content: 'Verify v0.8', project: stateDir, runMode: 'cwd' }),
+    })
+    expect(created.status).toBe(201)
+    expect(headerValue(created.headers, 'cache-control')).toBe('no-store')
+    const task = JSON.parse(created.body) as { id: string; status: string; acknowledged: boolean }
+    expect(task.status).toBe('queued')
+    expect(task.acknowledged).toBe(false)
 
-    const state = await client.call<HttpResponse>('http.handle', { method: 'GET', path: '/plugins/dsh-task-manager/state', query: '', body: '' });
-    const listed = JSON.parse(state.body) as { tasks: Array<{ id: string }>; projects: unknown[] };
-    expect(listed.tasks.some((item) => item.id === task.id)).toBe(true);
-    expect(Array.isArray(listed.projects)).toBe(true);
+    const state = await client.call<HttpResponse>('http.handle', {
+      method: 'GET', path: '/plugins/dsh-task-manager/state', query: '', body: '', bodyTooLarge: false,
+    })
+    expect(state.status).toBe(200)
+    const snap = JSON.parse(state.body) as { tasks: Array<{ id: string }>; projects: unknown[]; console: { projects: Record<string, unknown> } }
+    expect(snap.tasks.some((t) => t.id === task.id)).toBe(true)
+    expect(Array.isArray(snap.projects)).toBe(true)
 
-    const closed = await client.call<HttpResponse>('http.handle', {
-      method: 'POST',
-      path: '/plugins/dsh-task-manager/set-status',
-      query: '',
-      body: JSON.stringify({ id: task.id, status: 'done' }),
-    });
-    expect(JSON.parse(closed.body)).toMatchObject({ status: 'done' });
+    const done = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/status', query: '', contentType: 'application/json', bodyTooLarge: false,
+      body: JSON.stringify({ taskId: task.id, action: 'done' }),
+    })
+    expect(done.status).toBe(200)
+    expect(JSON.parse(done.body)).toMatchObject({ ok: true, task: { id: task.id, status: 'done' } })
 
-    const removed = await client.call<HttpResponse>('http.handle', {
-      method: 'POST',
-      path: '/plugins/dsh-task-manager/delete',
-      query: '',
-      body: JSON.stringify({ id: task.id }),
-    });
-    // The GUI's tm-e2e asserts exactly this field name.
-    expect(JSON.parse(removed.body)).toEqual({ taskId: task.id });
-  });
+    const ack = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/status', query: '', contentType: 'application/json', bodyTooLarge: false,
+      body: JSON.stringify({ taskId: task.id, action: 'acknowledge' }),
+    })
+    expect(ack.status).toBe(200)
+    expect(JSON.parse(ack.body)).toMatchObject({ ok: true, task: { id: task.id, acknowledged: true } })
 
-  it('i5 读路由永不写：GET /reconcile 是 405，POST 才是 200', async () => {
-    const got = await client.call<HttpResponse>('http.handle', { method: 'GET', path: '/plugins/dsh-task-manager/reconcile', query: '', body: '' });
-    expect(got.status).toBe(405);
-    expect(JSON.parse(got.body)).toMatchObject({ code: 'METHOD_NOT_ALLOWED' });
-    const posted = await client.call<HttpResponse>('http.handle', { method: 'POST', path: '/plugins/dsh-task-manager/reconcile', query: '', body: '' });
-    expect(posted.status).toBe(200);
-  });
+    const del = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/status', query: '', contentType: 'application/json', bodyTooLarge: false,
+      body: JSON.stringify({ taskId: task.id, action: 'delete' }),
+    })
+    expect(del.status).toBe(200)
+    expect(JSON.parse(del.body)).toMatchObject({ ok: true, deletedId: task.id })
+  })
 
-  it('i6 错误码映射到 HTTP 状态，且响应体带 code', async () => {
-    const missing = await client.call<HttpResponse>('http.handle', {
-      method: 'POST',
-      path: '/plugins/dsh-task-manager/set-status',
-      query: '',
-      body: JSON.stringify({ id: 'no-such-task', status: 'done' }),
-    });
-    expect(missing.status).toBe(404);
-    expect(JSON.parse(missing.body)).toMatchObject({ code: 'TASK_NOT_FOUND' });
+  it('HTTP guards enforce 405+Allow, 413 bodyTooLarge, 415 Content-Type, 400 bad JSON, and sidebar-done round-trip', async () => {
+    const getRec = await client.call<HttpResponse>('http.handle', {
+      method: 'GET', path: '/plugins/dsh-task-manager/reconcile', query: '', body: '', bodyTooLarge: false,
+    })
+    expect(getRec.status).toBe(405)
+    expect(headerValue(getRec.headers, 'allow')).toBeTruthy()
 
-    const badBody = await client.call<HttpResponse>('http.handle', {
-      method: 'POST',
-      path: '/plugins/dsh-task-manager/create',
-      query: '',
-      body: 'not json'
-    });
-    expect(badBody.status).toBe(400);
-    expect(JSON.parse(badBody.body)).toMatchObject({ code: 'INVALID_INPUT' });
-  });
+    const postRec = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/reconcile', query: '', contentType: 'application/json', body: '{}', bodyTooLarge: false,
+    })
+    expect(postRec.status).toBe(200)
 
-  it('i7 tool.call 与 http.handle 命中同一份数据（进程内一致性）', async () => {
-    const created = await client.call<HttpResponse>('http.handle', {
-      method: 'POST',
-      path: '/plugins/dsh-task-manager/create',
-      query: '',
-      body: JSON.stringify({ title: 'tool-vs-http', content: '一致性', runMode: 'cwd', directory: stateDir }),
-    });
-    const id = (JSON.parse(created.body) as { id: string }).id;
-    const listed = await client.call<{ data: { total: number; tasks: Array<{ id: string }> }; text: string }>('tool.call', { name: 'task_list', args: {} });
-    expect(listed.data.tasks.some((item) => item.id === id)).toBe(true);
-    expect(listed.text).toContain('共');
-    await client.call('http.handle', { method: 'POST', path: '/plugins/dsh-task-manager/delete', query: '', body: JSON.stringify({ id }) });
-  });
+    const tooBig = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/tasks', query: '', contentType: 'application/json', body: '', bodyTooLarge: true,
+    })
+    expect(tooBig.status).toBe(413)
 
-  it('i8 核心播出的 14 个 spec 全部能过 defineTool（参数表与输出 schema 都合规）', async () => {
-    const specs = await client.call<Array<{ name: string; description: string; parameters: Record<string, unknown>; outputSchema: Record<string, unknown> }>>('tool.specs', {});
-    // This is the check that matters: the Rust core authors these shapes, and a
-    // single unsupported construct would make the whole tools row fail to mount.
-    for (const spec of specs) {
-      expect(() =>
-        defineTool({
-          name: spec.name,
-          description: spec.description,
-          parameters: spec.parameters as never,
-          output: { schema: spec.outputSchema as never, render: () => [] },
-          execute: async () => ({}),
-        } as never),
-      ).not.toThrow();
-    }
-  });
-});
+    const badCt = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/tasks', query: '', contentType: 'text/plain', body: '{}', bodyTooLarge: false,
+    })
+    expect(badCt.status).toBe(415)
+
+    const badJson = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/tasks', query: '', contentType: 'application/json', body: 'not-json', bodyTooLarge: false,
+    })
+    expect(badJson.status).toBe(400)
+
+    const putDone = await client.call<HttpResponse>('http.handle', {
+      method: 'PUT', path: '/plugins/dsh-task-manager/sidebar-done', query: '', contentType: 'application/json', bodyTooLarge: false,
+      body: JSON.stringify({ shown: ['s1', 's2'], unread: ['s2'] }),
+    })
+    expect(putDone.status).toBe(200)
+    const getDone = await client.call<HttpResponse>('http.handle', {
+      method: 'GET', path: '/plugins/dsh-task-manager/sidebar-done', query: '', body: '', bodyTooLarge: false,
+    })
+    expect(getDone.status).toBe(200)
+    expect(JSON.parse(getDone.body)).toEqual({ shown: ['s1', 's2'], unread: ['s2'] })
+  })
+
+  it('resume.* RPCs track active turns, ignore subagents, select sweeps, check live/goal/error, and drop rows', async () => {
+    const subIgnored = await client.call<{ decision: string }>('resume.event', {
+      sessionId: 'sess-sub', origin: 'subagent', eventType: 'turn/start',
+    })
+    expect(subIgnored.decision).toBe('ignored')
+
+    const kept = await client.call<{ decision: string }>('resume.event', {
+      sessionId: 'sess-r1', eventType: 'turn/start',
+    })
+    expect(kept.decision).toBe('kept')
+
+    const selected = await client.call<{ resume: string[]; drop: string[]; live: string[] }>('resume.sweep_select', {
+      headers: [{ id: 'sess-r1' }, { id: 'sess-sub', origin: 'subagent' }],
+      archivedIds: [],
+      liveAgents: [],
+    })
+    expect(selected.resume).toEqual(['sess-r1'])
+
+    expect(await client.call<{ needsResume: boolean }>('resume.check_live', { status: 'running' })).toEqual({ needsResume: false })
+    expect(await client.call<{ needsResume: boolean }>('resume.check_live', { status: 'idle' })).toEqual({ needsResume: true })
+    expect(await client.call<{ blocks: boolean }>('resume.check_goal', { phase: 'paused' })).toEqual({ blocks: true })
+    expect(await client.call<{ blocks: boolean }>('resume.check_goal', {})).toEqual({ blocks: false })
+    expect(await client.call<{ writerHeld: boolean }>('resume.classify_error', { message: 'ordinary failure' })).toEqual({ writerHeld: false })
+    expect(await client.call<{ ok: boolean }>('resume.drop', { sessionId: 'sess-r1' })).toEqual({ ok: true })
+  })
+})

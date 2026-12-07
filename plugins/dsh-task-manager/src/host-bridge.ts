@@ -1,88 +1,101 @@
 /**
- * dsh-task-manager — the only DSH-contact surface left in TypeScript.
+ * dsh-task-manager — thin DSH callback bridge (8 callbacks per v0.8.0 contract).
  *
- * The Rust core owns every decision; this file answers its 14 host callbacks by
- * talking to cordis services. Anything policy-shaped (identity checks, final
- * review clamping, reconcile, worktree allocation) lives in Rust, so a missing
- * DSH service degrades a single callback instead of the whole plugin.
+ * Every scheduling/routing/resume decision lives in Rust; this module only maps
+ * inbound `host_req` calls to Cordis services.
  */
 import { randomUUID } from 'node:crypto'
 
-/** Structural slice of a live Agent (followup/wakeup delivery). */
+/** Structural slice of a live Agent (followup delivery + liveness status). */
 export interface AgentLike {
-  followup(message: unknown): void;
+  followup(message: unknown): void
+  readonly status?: string
 }
 
 interface AgentsRegistry {
-  get(sessionId: string): AgentLike | undefined;
+  get(sessionId: string): AgentLike | undefined
 }
 
 interface SessionHeaderLike {
-  id?: string;
-  cwd?: string;
-  createdAt?: number;
-  origin?: string;
+  id?: string
+  origin?: string
 }
 
 interface SessionLike {
-  header?: SessionHeaderLike;
-}
-
-interface SessionQueryLike {
-  listSessions?(signal?: AbortSignal): Promise<SessionLike[]>;
-  readSession?(sessionId: string): Promise<{ events?: readonly unknown[] }>;
-  getListMetadata?(session: unknown): { lastPromptAt?: number | null };
+  header?: SessionHeaderLike
 }
 
 interface SessionsLike {
-  get(sessionId: string): SessionLike | undefined;
+  get(sessionId: string): SessionLike | undefined
+}
+
+interface SessionQueryLike {
+  listSessions?(signal?: AbortSignal): Promise<readonly SessionLike[]>
+  getListMetadata?(session: unknown): { lastPromptAt?: number | null } | undefined
+}
+
+interface SessionPersistenceLike {
+  list(): Promise<readonly { readonly header: { readonly id: string; readonly origin?: string } }[]>
 }
 
 interface WorkspaceHandle {
-  attachSession?(sessionId: string): Promise<void>;
+  attachSession?(sessionId: string): Promise<void>
 }
 
 interface WorkspaceLike {
-  path?: unknown;
-  title?: unknown;
-  record?: { path?: unknown; title?: unknown };
+  path?: unknown
+  title?: unknown
+  record?: { path?: unknown; title?: unknown }
 }
 
 interface WorkspaceRegistryLike {
-  create(path: string, title?: string): Promise<WorkspaceHandle>;
-  list?(): WorkspaceLike[];
+  create(path: string, title?: string): Promise<WorkspaceHandle>
+  list?(): readonly WorkspaceLike[]
+  readonly archivedSessionIds?: readonly string[]
 }
 
-interface ModelCatalogLike {
-  groups?: Array<{ id?: string; models?: Array<{ id?: string; name?: string }> }>;
+interface ModelCatalogGroupLike {
+  readonly id?: unknown
+  readonly name?: unknown
+  readonly models?: readonly { readonly id?: unknown; readonly name?: unknown }[]
 }
 
 interface SessionControllerLike {
-  create?(request: { sessionId?: string; cwd?: string; workspaceId?: string; agentPreset?: string }): Promise<{ sessionId?: string }>;
-  resolveAgent?(sessionId: string): Promise<{ agent?: AgentLike }>;
-  selectModel?(request: { sessionId: string; provider: string; model: string }): Promise<unknown>;
-  modelCatalog?(): Promise<ModelCatalogLike>;
+  create?(request: { sessionId?: string; cwd: string; agentPreset: string }): Promise<{ sessionId?: string }>
+  resolveAgent?(sessionId: string): Promise<{ agent?: AgentLike }>
+  selectModel?(request: { sessionId: string; provider: string; model: string }): Promise<unknown>
+  modelCatalog?(): Promise<{ readonly groups?: readonly ModelCatalogGroupLike[] }>
 }
 
-interface SubagentsLike {
-  startContinuable?(spec: unknown): Promise<unknown>;
-  followup?(parent: unknown, sessionId: string, content: unknown, options?: unknown): Promise<unknown>;
-  sendMessage?(sender: unknown, targetId: string, content: unknown, options?: unknown): Promise<unknown>;
+interface GoalsLike {
+  get(agent: AgentLike): { readonly phase?: string } | undefined
 }
 
-interface StorageDomainLike {
-  get(name: string): { global: { get(): unknown } } | undefined;
+interface TimelineTaskLike {
+  readonly title?: unknown
+  readonly status?: unknown
 }
 
-/** The cordis services this bridge may read; all are resolved lazily. */
+interface TimelineTreeLike {
+  readonly id?: unknown
+  readonly title?: unknown
+  readonly tasks?: readonly TimelineTaskLike[]
+}
+
+interface TimelineStorageLike {
+  stateOf?(session: SessionLike): { readonly view?: { readonly activeTreeId?: unknown; readonly trees?: readonly TimelineTreeLike[] } } | undefined
+}
+
+/** Lazy Cordis service lookups consumed by the host callbacks. */
 export interface HostServices {
-  agents?(): AgentsRegistry | undefined;
-  sessions?(): SessionsLike | undefined;
-  sessionQuery?(): SessionQueryLike | undefined;
-  sessionController?(): SessionControllerLike | undefined;
-  subagents?(): SubagentsLike | undefined;
-  workspaces?(): WorkspaceRegistryLike | undefined;
-  storageDomain?(): StorageDomainLike | undefined;
+  agents?(): AgentsRegistry | undefined
+  sessions?(): SessionsLike | undefined
+  sessionQuery?(): SessionQueryLike | undefined
+  sessionPersistence?(): SessionPersistenceLike | undefined
+  sessionController?(): SessionControllerLike | undefined
+  workspaces?(): WorkspaceRegistryLike | undefined
+  goals?(): GoalsLike | undefined
+  timeline?(): TimelineStorageLike | undefined
 }
 
 /** Bind lazy Cordis lookups from any host or session Context. */
@@ -91,264 +104,264 @@ export function hostServicesFromContext(ctx: { get(key: string): unknown }): Hos
     agents: () => ctx.get('agents') as never,
     sessions: () => ctx.get('sessions') as never,
     sessionQuery: () => ctx.get('sessionQuery') as never,
+    sessionPersistence: () => ctx.get('sessionPersistence') as never,
     sessionController: () => ctx.get('sessionController') as never,
-    subagents: () => ctx.get('subagents') as never,
     workspaces: () => (ctx.get('workspaceRegistry') ?? ctx.get('workspace')) as never,
-    storageDomain: () => ctx.get('storageDomain') as never,
-  };
+    goals: () => ctx.get('goals') as never,
+    timeline: () => ctx.get('timeline') as never,
+  }
 }
 
-/** Raised when a callback's DSH dependency is missing or refused the work. */
+/** Raised when a callback dependency is missing or refused the work. */
 export class HostError extends Error {
-  readonly code: string;
+  readonly code: string
   constructor(code: string, message: string) {
-    super(message);
-    this.name = 'HostError';
-    this.code = code;
+    super(message)
+    this.name = 'HostError'
+    this.code = code
   }
 }
 
 function nonEmpty(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined
 }
 
-/** One durable user message authored by the task manager (format v4 source kind). */
 function outboundMessage(text: string, source: 'task-manager' | 'user'): unknown {
   return Object.freeze({
     id: randomUUID(),
     role: 'user' as const,
     content: [{ type: 'text' as const, text }],
     source: { kind: source },
-  });
+  })
 }
 
-/** Turn one DSH callback from the Rust core into a cordis service call. */
+/** Answer the 8 frozen Rust -> Node host callbacks via Cordis services. */
 export function createHostBridge(services: HostServices): (method: string, params: unknown) => Promise<unknown> {
-  /** Wake a session with one message; live agents get it directly. */
   const deliver = async (
     sessionId: string,
     text: string,
     source: 'task-manager' | 'user',
   ): Promise<{ transport: 'live' | 'resumed' }> => {
-    const live = services.agents?.()?.get(sessionId);
+    const live = services.agents?.()?.get(sessionId)
     if (live !== undefined) {
-      live.followup(outboundMessage(text, source));
-      return { transport: 'live' };
+      live.followup(outboundMessage(text, source))
+      return { transport: 'live' }
     }
-    const controller = services.sessionController?.();
+    const controller = services.sessionController?.()
     if (controller?.resolveAgent === undefined) {
-      throw new HostError('DELIVERY_UNAVAILABLE', `session ${sessionId} is not live and this host cannot resume it`);
+      throw new HostError('DELIVERY_UNAVAILABLE', `session ${sessionId} is not live and this host cannot resume it`)
     }
-    const resolved = await controller.resolveAgent(sessionId);
+    const resolved = await controller.resolveAgent(sessionId)
     if (resolved.agent === undefined) {
-      throw new HostError('DELIVERY_UNAVAILABLE', `session ${sessionId} could not be resumed`);
+      throw new HostError('DELIVERY_UNAVAILABLE', `session ${sessionId} could not be resumed`)
     }
-    resolved.agent.followup(outboundMessage(text, source));
-    return { transport: 'resumed' };
-  };
+    resolved.agent.followup(outboundMessage(text, source))
+    return { transport: 'resumed' }
+  }
 
   return async (method: string, params: unknown): Promise<unknown> => {
-    const p = (params ?? {}) as Record<string, unknown>;
+    const p = (params ?? {}) as Record<string, unknown>
     switch (method) {
       case 'createSession': {
-        const controller = services.sessionController?.();
+        const controller = services.sessionController?.()
         if (controller?.create === undefined) {
-          throw new HostError('DELIVERY_UNAVAILABLE', 'this host cannot create sessions (sessionController.create is absent)');
+          throw new HostError('DELIVERY_UNAVAILABLE', 'this host cannot create sessions (sessionController.create is absent)')
         }
         const request: { sessionId?: string; cwd: string; agentPreset: string } = {
           cwd: String(p['cwd'] ?? ''),
           agentPreset: String(p['agentPreset'] ?? ''),
-        };
-        const sessionId = nonEmpty(p['sessionId']);
-        if (sessionId !== undefined) request.sessionId = sessionId;
-        const created = await controller.create(request);
-        const id = nonEmpty(created.sessionId);
-        if (id === undefined) {
-          throw new HostError('CREATION_FAILED', 'the session was created without an id');
         }
-        return { sessionId: id };
+        const sessionId = nonEmpty(p['sessionId'])
+        if (sessionId !== undefined) request.sessionId = sessionId
+        const created = await controller.create(request)
+        const id = nonEmpty(created.sessionId)
+        if (id === undefined) {
+          throw new HostError('CREATION_FAILED', 'the session was created without an id')
+        }
+        return { sessionId: id }
       }
       case 'deliverMessage': {
-        const kind = p['source'] === 'user' ? 'user' : 'task-manager';
-        return await deliver(String(p['sessionId'] ?? ''), String(p['text'] ?? ''), kind);
+        const source = p['source'] === 'user' ? 'user' : 'task-manager'
+        return await deliver(String(p['sessionId'] ?? ''), String(p['text'] ?? ''), source)
       }
       case 'probeSession': {
-        // Liveness comes from the live agent registry; recency from the session log.
-        const id = String(p['sessionId'] ?? '');
-        const live = services.agents?.()?.get(id) !== undefined;
-        const session = services.sessions?.()?.get(id);
-        const meta = session !== undefined ? services.sessionQuery?.()?.getListMetadata?.(session).lastPromptAt : undefined;
-        return { live, lastActivityMs: typeof meta === 'number' ? meta : null };
-      }
-      case 'selectModel': {
-        const controller = services.sessionController?.();
-        if (controller?.selectModel === undefined) {
-          throw new HostError('DELIVERY_UNAVAILABLE', 'this host cannot select a session model');
+        const id = String(p['sessionId'] ?? '')
+        const agent = services.agents?.()?.get(id)
+        const live = agent !== undefined
+        const status = nonEmpty(agent?.status)
+        const session = services.sessions?.()?.get(id)
+        const meta = session !== undefined ? services.sessionQuery?.()?.getListMetadata?.(session)?.lastPromptAt : undefined
+        return {
+          live,
+          ...(status !== undefined ? { status } : {}),
+          lastActivityMs: typeof meta === 'number' ? meta : null,
         }
-        await controller.selectModel({
-          sessionId: String(p['sessionId'] ?? ''),
-          provider: String(p['provider'] ?? ''),
-          model: String(p['model'] ?? ''),
-        });
-        return {};
-      }
-      case 'listModelCatalog': {
-        const controller = services.sessionController?.();
-        if (controller?.modelCatalog === undefined) return { models: [] };
-        try {
-          const catalog = await controller.modelCatalog();
-          const models = (catalog.groups ?? []).flatMap((group) => {
-            const route = nonEmpty(group.id);
-            if (route === undefined) return [];
-            return (group.models ?? []).flatMap((model) => {
-              const id = nonEmpty(model.id);
-              return id === undefined ? [] : [{ route: `${route}/${id}`, name: nonEmpty(model.name) ?? id }];
-            });
-          });
-          return { models };
-        } catch {
-          return { models: [] };
-        }
-      }
-      case 'ensureWorkspaceSeat': {
-        const registry = services.workspaces?.();
-        if (registry === undefined) return {};
-        const path = String(p['path'] ?? '');
-        const title = nonEmpty(p['title']);
-        const sessionIds = Array.isArray(p['sessionIds'])
-          ? (p['sessionIds'] as unknown[]).filter((item): item is string => typeof item === 'string' && item !== '')
-          : [];
-        try {
-          const workspace = title === undefined ? await registry.create(path) : await registry.create(path, title);
-          for (const sessionId of sessionIds) await workspace.attachSession?.(sessionId);
-        } catch {
-          // Seating is presentation only: a failure must not fail the dispatch.
-        }
-        return {};
       }
       case 'listWorkspaces': {
-        const registry = services.workspaces?.();
-        if (registry?.list === undefined) return { workspaces: [] };
+        const registry = services.workspaces?.()
+        if (registry?.list === undefined) return { workspaces: [] }
         try {
           const workspaces = registry.list().map((row) => ({
             path: nonEmpty(row.record?.path) ?? nonEmpty(row.path) ?? null,
             title: nonEmpty(row.record?.title) ?? nonEmpty(row.title) ?? null,
-          }));
-          return { workspaces };
+          }))
+          return { workspaces }
         } catch {
-          return { workspaces: [] };
+          return { workspaces: [] }
         }
       }
-      case 'listSessions': {
-        const sessions: Array<{ id: string; cwd: string | null; createdAt: number | null; origin: string | null }> = [];
-        const query = services.sessionQuery?.();
-        if (query?.listSessions !== undefined) {
-          try {
-            for (const record of await query.listSessions()) {
-              const id = nonEmpty(record.header?.id);
-              if (id === undefined) continue;
-              sessions.push({
-                id,
-                cwd: nonEmpty(record.header?.cwd) ?? null,
-                createdAt: typeof record.header?.createdAt === 'number' ? record.header.createdAt : null,
-                origin: nonEmpty(record.header?.origin) ?? null,
-              });
+      case 'ensureWorkspaceSeat': {
+        const registry = services.workspaces?.()
+        if (registry === undefined) return {}
+        const path = String(p['path'] ?? '')
+        const title = nonEmpty(p['title'])
+        const sessionIds = Array.isArray(p['sessionIds'])
+          ? (p['sessionIds'] as unknown[]).filter((item): item is string => typeof item === 'string' && item !== '')
+          : []
+        try {
+          const workspace = title === undefined ? await registry.create(path) : await registry.create(path, title)
+          for (const sessionId of sessionIds) await workspace.attachSession?.(sessionId)
+        } catch {
+          // Seating is presentation only: never fail dispatch on seating errors.
+        }
+        return {}
+      }
+      case 'listStoredSessions': {
+        const sessions: Array<{ id: string; origin?: string }> = []
+        try {
+          const persistence = services.sessionPersistence?.()
+          if (persistence !== undefined) {
+            for (const row of await persistence.list()) {
+              const id = nonEmpty(row.header?.id)
+              if (id === undefined) continue
+              const origin = nonEmpty(row.header?.origin)
+              sessions.push(origin === undefined ? { id } : { id, origin })
             }
-            return { sessions };
+            return { sessions }
+          }
+          const query = services.sessionQuery?.()
+          if (query?.listSessions !== undefined) {
+            for (const row of await query.listSessions()) {
+              const id = nonEmpty(row.header?.id)
+              if (id === undefined) continue
+              const origin = nonEmpty(row.header?.origin)
+              sessions.push(origin === undefined ? { id } : { id, origin })
+            }
+          }
+        } catch {
+          return { sessions: [] }
+        }
+        return { sessions }
+      }
+      case 'listArchivedSessions': {
+        try {
+          const raw = services.workspaces?.()?.archivedSessionIds
+          const ids = Array.isArray(raw)
+            ? raw.filter((id): id is string => typeof id === 'string' && id !== '')
+            : []
+          return { ids }
+        } catch {
+          return { ids: [] }
+        }
+      }
+      case 'getGoalPhase': {
+        const id = String(p['sessionId'] ?? '')
+        const agent = services.agents?.()?.get(id)
+        if (agent === undefined) return {}
+        try {
+          const phase = nonEmpty(services.goals?.()?.get(agent)?.phase)
+          return phase === undefined ? {} : { phase }
+        } catch {
+          return {}
+        }
+      }
+      case 'readTimelineProgress': {
+        const timeline = services.timeline?.()
+        const sessions = services.sessions?.()
+        const rawIds = Array.isArray(p['sessionIds']) ? (p['sessionIds'] as unknown[]) : []
+        if (timeline?.stateOf === undefined || sessions === undefined || rawIds.length === 0) {
+          return { summaries: {} }
+        }
+        const summaries: Record<string, { treeTitle: string; done: number; total: number; currentStep?: string; currentStatus?: string }> = {}
+        for (const raw of rawIds) {
+          const sid = nonEmpty(raw)
+          if (sid === undefined) continue
+          const session = sessions.get(sid)
+          if (session === undefined) continue
+          try {
+            const view = timeline.stateOf(session)?.view
+            const trees = Array.isArray(view?.trees) ? view.trees : []
+            if (trees.length === 0) continue
+            const activeId = nonEmpty(view?.activeTreeId)
+            const tree = (activeId !== undefined ? trees.find((tr) => tr.id === activeId) : undefined) ?? trees[trees.length - 1]
+            if (tree === undefined) continue
+            const rawTasks: readonly TimelineTaskLike[] = Array.isArray(tree.tasks) ? tree.tasks : []
+            const activeTasks = rawTasks.filter((item) => item.status !== 'retired')
+            if (activeTasks.length === 0) continue
+            const done = activeTasks.filter((item) => item.status === 'done').length
+            const focus = activeTasks.find((item) => item.status === 'active')
+              ?? activeTasks.find((item) => item.status === 'blocked' || item.status === 'paused')
+              ?? activeTasks.find((item) => item.status === 'pending')
+              ?? activeTasks[activeTasks.length - 1]
+            const currentStep = nonEmpty(focus?.title)
+            const currentStatus = nonEmpty(focus?.status)
+            summaries[sid] = {
+              treeTitle: nonEmpty(tree.title) ?? '',
+              done,
+              total: activeTasks.length,
+              ...(currentStep !== undefined ? { currentStep } : {}),
+              ...(currentStatus !== undefined ? { currentStatus } : {}),
+            }
           } catch {
-            // Fall through to the live-only read below.
+            // Read-only enrichment: never break /state if timeline state is unavailable.
           }
         }
-        return { sessions };
+        return { summaries }
       }
-      case 'getSessionCwd': {
-        const id = String(p['sessionId'] ?? '');
-        const cwd = nonEmpty(services.sessions?.()?.get(id)?.header?.cwd);
-        return { cwd: cwd ?? null };
-      }
-      case 'readManagedSnapshot': {
-        const domain = services.storageDomain?.();
+      case 'selectModel': {
+        const controller = services.sessionController?.()
+        const sessionId = nonEmpty(p['sessionId'])
+        const provider = nonEmpty(p['provider'])
+        const model = nonEmpty(p['model'])
+        if (controller?.selectModel === undefined || !sessionId || !provider || !model) return {}
         try {
-          const snapshot = domain?.get('session_manager')?.global.get();
-          return { snapshot: snapshot ?? null };
+          await controller.selectModel({ sessionId, provider, model })
         } catch {
-          return { snapshot: null };
+          // Non-fatal: keep task running with host default model if selection fails.
         }
+        return {}
       }
-      case 'readSessionEvents': {
-        const query = services.sessionQuery?.();
-        if (query?.readSession === undefined) return { events: [] };
+      case 'listModelCatalog': {
+        const controller = services.sessionController?.()
+        if (controller?.modelCatalog === undefined) return { models: [] }
         try {
-          const snapshot = await query.readSession(String(p['sessionId'] ?? ''));
-          return { events: snapshot.events ?? [] };
+          const catalog = await controller.modelCatalog()
+          const groups = Array.isArray(catalog?.groups) ? catalog.groups : []
+          const models: Array<{ route: string; provider: string; model: string; name: string; providerName: string }> = []
+          for (const g of groups) {
+            const provider = nonEmpty(g.id)
+            if (provider === undefined) continue
+            const providerName = nonEmpty(g.name) ?? provider
+            const list = Array.isArray(g.models) ? g.models : []
+            for (const m of list) {
+              const model = nonEmpty(m.id)
+              if (model === undefined) continue
+              models.push({
+                route: `${provider}/${model}`,
+                provider,
+                model,
+                name: nonEmpty(m.name) ?? model,
+                providerName,
+              })
+            }
+          }
+          return { models }
         } catch {
-          return { events: [] };
+          return { models: [] }
         }
-      }
-      case 'subagentStart': {
-        const subagents = services.subagents?.();
-        const managerSessionId = String(p['managerSessionId'] ?? '');
-        const parent = services.agents?.()?.get(managerSessionId);
-        if (subagents?.startContinuable === undefined) {
-          throw new HostError('DELIVERY_UNAVAILABLE', 'this host cannot start continuable subagents (use task_start_execution instead)');
-        }
-        if (parent === undefined) {
-          throw new HostError('MANAGER_AGENT_REQUIRED', 'the manager session must be live to parent a captain session');
-        }
-        const persona = String(p['persona'] ?? '');
-        const prompt = nonEmpty(p['prompt']) ?? persona;
-        const denyTools = Array.isArray(p['denyTools']) ? p['denyTools'] : [];
-        const spec: Record<string, unknown> = {
-          provider: 'spawn',
-          label: nonEmpty(p['label']) ?? 'task-manager captain',
-          request: {
-            prompt: [{ type: 'text', text: prompt }],
-            parent,
-            signal: new AbortController().signal,
-            persona,
-            toolFilter: { deny: denyTools },
-          },
-          signal: new AbortController().signal,
-        };
-        const childId = nonEmpty(p['childId']);
-        if (childId !== undefined) spec.childId = childId;
-        const started = (await subagents.startContinuable(spec)) as { childId?: unknown };
-        const sessionId = nonEmpty(started.childId) ?? childId;
-        if (sessionId === undefined) {
-          throw new HostError('CREATION_FAILED', 'the captain session was created without an id');
-        }
-        return { sessionId };
-      }
-      case 'subagentFollowup': {
-        const subagents = services.subagents?.();
-        const managerSessionId = String(p['managerSessionId'] ?? '');
-        const parent = services.agents?.()?.get(managerSessionId);
-        if (parent === undefined) {
-          throw new HostError('MANAGER_AGENT_REQUIRED', 'cold-resume delivery needs a live manager session');
-        }
-        const text = String(p['text'] ?? '');
-        if (subagents?.followup !== undefined) {
-          await subagents.followup(parent, String(p['sessionId'] ?? ''), [{ type: 'text', text }], {
-            source: { kind: 'task-manager' },
-            signal: new AbortController().signal,
-          });
-          return {};
-        }
-        if (subagents?.sendMessage !== undefined) {
-          await subagents.sendMessage(parent, String(p['sessionId'] ?? ''), [{ type: 'text', text }], {
-            signal: new AbortController().signal,
-          });
-          return {};
-        }
-        throw new HostError('DELIVERY_UNAVAILABLE', 'this host cannot deliver into a subagent session');
-      }
-      case 'hasLiveAgent': {
-        return { live: services.agents?.()?.get(String(p['sessionId'] ?? '')) !== undefined };
       }
       default:
-        throw new HostError('INVALID_INPUT', `unknown host callback ${method}`);
+        throw new HostError('INVALID_INPUT', `unknown host callback ${method}`)
     }
-  };
+  }
 }
-
-
