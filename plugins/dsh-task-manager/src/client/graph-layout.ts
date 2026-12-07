@@ -3,6 +3,7 @@
  * acceptance gate aggregation, and read-only official Timeline progress projection.
  */
 import {
+  isGateReadyForHuman,
   shortModelName,
   type AcceptanceGate,
   type AcceptanceState,
@@ -44,6 +45,8 @@ export interface GoalComputed {
   readonly primaryTestModel?: string
   readonly testRound: number
   readonly hasTestCircuitBreak: boolean
+  readonly awaitingHumanAcceptance: boolean
+  readonly linkedAcceptanceState?: AcceptanceState
   readonly stageText: string
   readonly blockedReason?: string
   readonly rejectedNote?: string
@@ -416,6 +419,14 @@ export function computeProjectGraphLayout(
       stageText = t('stageReady')
     }
 
+    const awaitingHumanAcceptance = status === 'awaiting-acceptance' && (
+      linkedGates.length === 0
+      || linkedGates.some((gt) => isGateReadyForHuman(gt) && gt.decisions[goal.id]?.verdict !== 'accepted')
+    )
+    const linkedAcceptanceState: AcceptanceState | undefined = linkedGates.find((gt) => gt.acceptanceState === 'running')?.acceptanceState
+      ?? linkedGates.find((gt) => gt.acceptanceState === 'blocked')?.acceptanceState
+      ?? linkedGates.find((gt) => gt.acceptanceState === 'ready-for-human')?.acceptanceState
+      ?? linkedGates.find((gt) => gt.acceptanceState === 'rejected')?.acceptanceState
     const pos = posOf.get(goal.id) ?? { layer: 0, row: 0, x: PAD_X, y: PAD_Y }
     return {
       goal,
@@ -433,6 +444,8 @@ export function computeProjectGraphLayout(
       ...(primaryTestModel !== undefined ? { primaryTestModel } : {}),
       testRound,
       hasTestCircuitBreak,
+      awaitingHumanAcceptance,
+      ...(linkedAcceptanceState !== undefined ? { linkedAcceptanceState } : {}),
       stageText,
       ...(blockedReason !== undefined ? { blockedReason } : {}),
       ...(rejectedDecision?.note !== undefined ? { rejectedNote: rejectedDecision.note } : {}),
@@ -445,12 +458,13 @@ export function computeProjectGraphLayout(
     const acceptedGoalIds: string[] = []
     const rejectedGoalIds: string[] = []
     const pendingGoalIds: string[] = []
+    const humanReady = isGateReadyForHuman(gate)
     for (const gid of gate.goalIds) {
       const dec = gate.decisions[gid]
       const done = isGoalDone(gid, projectTasks)
       if (dec?.verdict === 'accepted' && done) acceptedGoalIds.push(gid)
       else if (dec?.verdict === 'rejected') rejectedGoalIds.push(gid)
-      else if (done) readyGoalIds.push(gid)
+      else if (done && humanReady) readyGoalIds.push(gid)
       else pendingGoalIds.push(gid)
     }
     const acceptanceState: AcceptanceState = gate.acceptanceState ?? 'idle'
@@ -567,8 +581,12 @@ export function computeProjectGraphLayout(
   let pending = 0
   for (const g of goals) {
     if (g.status === 'accepted') accepted += 1
-    else if (g.status === 'awaiting-acceptance') awaitingAcceptance += 1
-    else if (g.status === 'running' || g.status === 'rejected') running += 1
+    else if (g.status === 'awaiting-acceptance') {
+      if (g.awaitingHumanAcceptance) awaitingAcceptance += 1
+      else if (g.linkedAcceptanceState === 'running') running += 1
+      else if (g.linkedAcceptanceState === 'blocked') blockedOrPaused += 1
+      else pending += 1
+    } else if (g.status === 'running' || g.status === 'rejected') running += 1
     else if (g.status === 'paused' || g.status === 'blocked' || g.status === 'waiting' || g.status === 'failed') blockedOrPaused += 1
     else pending += 1
   }

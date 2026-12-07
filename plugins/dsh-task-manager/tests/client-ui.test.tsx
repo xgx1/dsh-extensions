@@ -771,7 +771,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
           { id: 'g-ui', title: '首屏渲染', batch: '第1批', dependsOn: ['g-tpl'], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
         ],
         gates: [
-          { id: 'gate-1', title: '第1批验收圈', goalIds: ['g-tpl', 'g-ui'], blocking: true, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
+          { id: 'gate-1', title: '第1批验收圈', goalIds: ['g-tpl', 'g-ui'], blocking: true, acceptanceState: 'ready-for-human' as const, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
         ],
       }],
       timeline: {
@@ -992,8 +992,8 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
         { id: 'g-slice', title: '首个可玩切片', batch: '第2批', dependsOn: ['g-flow'], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
       ],
       gates: [
-        { id: 'gate-base', title: '中途软验收：工程可在 UE6 打开', goalIds: ['g-flow'], blocking: false, decisions: {} as Record<string, { verdict: 'accepted' | 'rejected'; note?: string; at: number }>, order: 1, createdAt: 1, updatedAt: 1 },
-        { id: 'gate-final', title: '最终硬门控：双端跑通', goalIds: ['g-flow', 'g-slice'], blocking: true, decisions: {} as Record<string, { verdict: 'accepted' | 'rejected'; note?: string; at: number }>, order: 2, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-base', title: '中途软验收：工程可在 UE6 打开', goalIds: ['g-flow'], blocking: false, acceptanceState: 'ready-for-human' as const, decisions: {} as Record<string, { verdict: 'accepted' | 'rejected'; note?: string; at: number }>, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-final', title: '最终硬门控：双端跑通', goalIds: ['g-flow', 'g-slice'], blocking: true, acceptanceState: 'ready-for-human' as const, decisions: {} as Record<string, { verdict: 'accepted' | 'rejected'; note?: string; at: number }>, order: 2, createdAt: 1, updatedAt: 1 },
       ],
     }]
     ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (url: string, init?: RequestInit) => {
@@ -1234,10 +1234,24 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     await clickNode(container.querySelector('button[data-open-acceptance-session="gate-live"]')!)
     expect(openedSessions).toContain('acc-1')
 
-    // Ready-for-human Gate displays guide-ready badge
+    // Running Acceptance Gate must NOT expose human ready count or accept buttons yet
+    expect(liveGate.getAttribute('data-gate-ready')).toBe('0')
+    await clickNode(liveGate)
+    expect(container.querySelector('[data-gate-dialog="gate-live"] [data-gate-accept-all]')).toBeNull()
+    expect(container.querySelector('[data-gate-dialog="gate-live"] [data-gate-accept="g-done"]')).toBeNull()
+    await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
+
+    // Ready-for-human Gate displays guide-ready badge & ready count = 1
     const guideGate = container.querySelector('[data-gate-circle="gate-guide"]')!
     expect(guideGate.getAttribute('data-gate-state')).toBe('ready-human')
+    expect(guideGate.getAttribute('data-gate-ready')).toBe('1')
     expect(guideGate.querySelector('[data-gate-pill="ready-human"]')?.textContent).toContain('文档就绪')
+
+    // Switch back to list view: awaitingAcceptance must include ONLY gate-guide/g-guide (NOT gate-live/g-done!)
+    await clickNode(container.querySelector('button[data-view-switch="list"]')!)
+    await clickNode(container.querySelector('button[data-filter-tab="awaitingAcceptance"]')!)
+    expect(container.querySelectorAll('button[data-acceptance-gate]').map((el) => el.getAttribute('data-acceptance-gate'))).toEqual(['gate-guide'])
+    expect(container.querySelectorAll('button[data-task-id]').map((el) => el.getAttribute('data-task-id'))).toEqual(['t-guide'])
   })
 
   it('surfaces 401 unauthorized cleanly without crashing', async () => {

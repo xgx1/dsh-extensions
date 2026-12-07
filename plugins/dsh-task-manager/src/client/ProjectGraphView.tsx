@@ -531,7 +531,11 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                       {g.primaryTestModel ? <span className="dsh-taskm-pill" title={g.primaryTestModel}>{`→ ${shortModelName(g.primaryTestModel)}`}</span> : null}
                     </div>
                   </div>
-                  <span className="dsh-taskm-goal-badge" data-goal-status={g.status} data-goal-phase={g.activePhase}>{phaseTag ?? goalStatusLabel(t, g.status)}</span>
+                  <span className="dsh-taskm-goal-badge" data-goal-status={g.status === 'awaiting-acceptance' && !g.awaitingHumanAcceptance && g.linkedAcceptanceState === 'running' ? 'running' : g.status} data-goal-phase={g.activePhase}>
+                    {phaseTag ?? (g.status === 'awaiting-acceptance' && !g.awaitingHumanAcceptance
+                      ? (g.linkedAcceptanceState === 'running' ? t('accStateRunning') : g.linkedAcceptanceState === 'blocked' ? t('accStateBlocked') : t('gatePendingLabel'))
+                      : goalStatusLabel(t, g.status))}
+                  </span>
                   <div className="dsh-taskm-bar-wrap" role="progressbar" aria-valuenow={g.progressPct} aria-valuemin={0} aria-valuemax={100}>
                     <div className="dsh-taskm-bar-track"><div className={isIndet ? 'dsh-taskm-bar-fill is-indeterminate' : 'dsh-taskm-bar-fill'} data-goal-status={g.status} data-goal-phase={g.activePhase} style={isIndet ? undefined : { width: `${g.progressPct}%` }} /></div>
                     <span className="dsh-taskm-bar-pct">{isIndet ? '···' : `${g.progressPct}%`}</span>
@@ -714,7 +718,12 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
               <div className="dsh-taskm-meta-row">
                 <strong>{activeGate.gate.title}</strong>
                 <span className="dsh-taskm-pill">{activeGate.gate.blocking ? t('gateHard') : t('gateSoft')}</span>
-                <span className="dsh-taskm-pill is-warn">{`${t('gateReadyPrefix')} ${activeGate.readyGoalIds.length}/${activeGate.totalGoals}`}</span>
+                {activeGate.acceptanceState !== 'idle' ? (
+                  <span className="dsh-taskm-pill" data-gate-dialog-acc-state={activeGate.acceptanceState}>{gateStateBadgeLabel(activeGate, gateVisualState(activeGate))}</span>
+                ) : null}
+                {activeGate.readyGoalIds.length > 0 ? (
+                  <span className="dsh-taskm-pill is-warn">{`${t('gateReadyPrefix')} ${activeGate.readyGoalIds.length}/${activeGate.totalGoals}`}</span>
+                ) : null}
               </div>
               <button type="button" className="dsh-taskm-btn" onClick={() => { setActiveGateId(null); setRejectTargetGoal(null) }} aria-label={t('close')}>×</button>
             </div>

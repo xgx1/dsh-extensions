@@ -471,9 +471,14 @@ pub fn is_gate_satisfied(gate: &AcceptanceGate, tasks: &[TaskRecord]) -> bool {
     }
 }
 
-/// Return true if a goal is ready to be accepted inside a gate (all its tasks are done and not yet accepted).
+/// Return true when a gate is eligible for human acceptance (AI acceptance passed or explicitly skipped).
+pub fn is_gate_ready_for_human(gate: &AcceptanceGate) -> bool {
+    gate.skip_acceptance || gate.acceptance_state == AcceptanceState::ReadyForHuman
+}
+
+/// Return true if a goal is ready to be accepted by a human inside a gate.
 pub fn is_goal_ready_for_gate(gate: &AcceptanceGate, goal_id: &str, tasks: &[TaskRecord]) -> bool {
-    if !is_goal_done(goal_id, tasks) {
+    if !is_gate_ready_for_human(gate) || !is_goal_done(goal_id, tasks) {
         return false;
     }
     !matches!(

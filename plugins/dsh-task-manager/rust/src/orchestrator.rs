@@ -3375,6 +3375,12 @@ impl TaskManagerEngine {
                                 format!("acceptance gate {gate_id} not found"),
                             )
                         })?;
+                    if !graph::is_gate_ready_for_human(gate) {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidInput,
+                            "AI 验收尚未完成，请等待自动验收通过并生成人工测试文档，或先点击「跳过自动验收」后再人工验收",
+                        ));
+                    }
                     let accept_ids: Vec<String> = match target_goal {
                         Some(gid) => {
                             if !gate.goal_ids.iter().any(|g| g == gid) {
@@ -5359,6 +5365,33 @@ mod tests {
         let g_after_start = engine.store.get_graph(&proj_str).unwrap().unwrap();
         assert!(g_after_start.goals[0].finalized);
         engine.submit_report(&t1.id, Status::Done, "完成 A", None, None, None).await.unwrap();
+        // Human accept while AI acceptance has not finished must be rejected at trust boundary!
+        let premature_err = engine
+            .handle_graph_action(GraphActionInput {
+                project: proj_str.clone(),
+                action: "accept".into(),
+                goal_id: t1.goal_id.clone(),
+                gate_id: Some(graph::AUTO_GATE_ID.into()),
+                note: Some("过早验收".into()),
+                text: None,
+                next_model: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(premature_err.code, ErrorCode::InvalidInput);
+        // Explicit skip_acceptance transitions gate to ReadyForHuman and unlocks human accept.
+        engine
+            .handle_graph_action(GraphActionInput {
+                project: proj_str.clone(),
+                action: "skip_acceptance".into(),
+                goal_id: None,
+                gate_id: Some(graph::AUTO_GATE_ID.into()),
+                note: None,
+                text: None,
+                next_model: None,
+            })
+            .await
+            .unwrap();
         let acc = engine
             .handle_graph_action(GraphActionInput {
                 project: proj_str.clone(),

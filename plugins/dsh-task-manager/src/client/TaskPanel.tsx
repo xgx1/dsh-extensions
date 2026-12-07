@@ -558,7 +558,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
     ...tasks.map((x) => x.project || x.directory).filter(Boolean),
   ]))
   const pendingGates = collectPendingAcceptanceGates(tasks, graphs, projectFilter)
-  const { filtered, counts, readyGoalKeys } = filterTasks(tasks, { status: statusTab, project: projectFilter, graphs })
+  const { filtered, counts, readyGoalKeys, gatedGoalKeys } = filterTasks(tasks, { status: statusTab, project: projectFilter, graphs })
   const activeGate: PendingAcceptanceGate | null =
     statusTab === 'awaitingAcceptance' && selectedGateKey !== null
       ? (pendingGates.find((g) => g.key === selectedGateKey) ?? pendingGates[0] ?? null)
@@ -769,7 +769,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
               {filtered.map((task) => {
                 const openQ = openQuestions(task)
                 const unread = isUnreadDone(task)
-                const awaitingAcceptance = isAwaitingAcceptance(task, readyGoalKeys)
+                const awaitingAcceptance = isAwaitingAcceptance(task, readyGoalKeys, gatedGoalKeys)
                 const readyGateCount = linkedGatesForTask(task, tasks, graphs).filter((l) => l.state === 'ready').length
                 const isSel = activeGate === null && selectedTask?.id === task.id
                 return (
@@ -843,7 +843,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                     <span className="dsh-taskm-pill" data-detail-phase="dev">{t('phaseDev')}</span>
                   ) : null}
                   {selectedTask.testModel ? <span className="dsh-taskm-pill" title={selectedTask.testModel}>{`${t('openTest')}: ${shortModelName(selectedTask.testModel)}`}</span> : null}
-                  {isAwaitingAcceptance(selectedTask, readyGoalKeys) ? (
+                  {isAwaitingAcceptance(selectedTask, readyGoalKeys, gatedGoalKeys) ? (
                     <span className={selectedTask.needsReview ? 'dsh-taskm-pill is-warn' : 'dsh-taskm-pill is-await-accept'} data-awaiting-acceptance="true">
                       {selectedTask.needsReview ? t('needsReview') : t('filterAwaitingAcceptance')}
                     </span>
@@ -862,7 +862,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                   {selectedTask.status === 'queued' ? (
                     <button type="button" data-action="start" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={busyAction !== null} onClick={() => { void handleStart(selectedTask) }}>{t('startExec')}</button>
                   ) : null}
-                  {isUnreadDone(selectedTask) ? (
+                  {isUnreadDone(selectedTask) && isAwaitingAcceptance(selectedTask, readyGoalKeys, gatedGoalKeys) ? (
                     <button type="button" data-action="acknowledge" className="dsh-taskm-btn dsh-taskm-btn-success" disabled={busyAction !== null} onClick={() => { void handleStatusAction(selectedTask, 'acknowledge') }}>{t('acknowledge')}</button>
                   ) : null}
                   {selectedTask.status === 'paused' ? (

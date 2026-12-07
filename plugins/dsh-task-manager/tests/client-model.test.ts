@@ -358,8 +358,8 @@ describe('Task filtering, progress, PollGuard, and API errors', () => {
         { id: 'g-voice', title: '素材储备', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 3, createdAt: 1, updatedAt: 1 },
       ],
       gates: [
-        { id: 'gate-base', title: '中途软验收', goalIds: ['g-flow'], blocking: false, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
-        { id: 'gate-final', title: '最终硬门控', goalIds: ['g-flow', 'g-slice'], blocking: true, decisions: {}, order: 2, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-base', title: '中途软验收', goalIds: ['g-flow'], blocking: false, acceptanceState: 'ready-for-human', decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-final', title: '最终硬门控', goalIds: ['g-flow', 'g-slice'], blocking: true, acceptanceState: 'ready-for-human', decisions: {}, order: 2, createdAt: 1, updatedAt: 1 },
       ],
     }
 
@@ -400,6 +400,28 @@ describe('Task filtering, progress, PollGuard, and API errors', () => {
     }
     expect(collectPendingAcceptanceGates(tasks, [afterBoth])).toEqual([])
     expect(filterTasks(tasks, { project: '/p/ss', status: 'awaitingAcceptance', graphs: [afterBoth] }).counts.awaitingAcceptance).toBe(0)
+  })
+
+  it('hides gates and unacknowledged done tasks from awaitingAcceptance while AI acceptance is still running/idle/rejected/blocked', () => {
+    const tasks = [
+      makeTask({ id: 't-done-unack', title: '未确认但待AI验收', status: 'done', acknowledged: false, goalId: 'g-1', project: '/p/ai', directory: '/p/ai' }),
+      makeTask({ id: 't-standalone', title: '无门控独立任务', status: 'done', acknowledged: false, project: '/p/ai', directory: '/p/ai' }),
+    ]
+    for (const accState of ['idle', 'running', 'rejected', 'blocked'] as const) {
+      const graph: ProjectGraph = {
+        project: '/p/ai', updatedAt: 100,
+        goals: [{ id: 'g-1', title: '模块1', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 }],
+        gates: [{ id: 'gate-1', title: 'AI验收圈', goalIds: ['g-1'], blocking: true, acceptanceState: accState, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 }],
+      }
+      expect(collectPendingAcceptanceGates(tasks, [graph], '/p/ai')).toEqual([])
+      const res = filterTasks(tasks, { project: '/p/ai', status: 'awaitingAcceptance', graphs: [graph] })
+      expect(res.filtered.map((t) => t.id)).toEqual(['t-standalone'])
+      expect(res.counts.awaitingAcceptance).toBe(1)
+      const layout = computeProjectGraphLayout(graph, tasks, {})
+      expect(layout.gates[0]!.readyGoalIds).toEqual([])
+      expect(layout.summary.awaitingAcceptance).toBe(0)
+      if (accState === 'running') expect(layout.summary.running).toBe(1)
+    }
   })
 
   it('invalidates stale polls and parses structured API error codes', () => {
@@ -505,7 +527,7 @@ describe('Project DAG layout, official Timeline projection, and model escalation
         { id: 'g3', title: '发布', batch: '第2批', dependsOn: ['gate-1'], finalized: true, paused: false, order: 3, createdAt: 1, updatedAt: 1 },
       ],
       gates: [
-        { id: 'gate-1', title: '统一验收圈', goalIds: ['g1', 'g2'], blocking: true, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-1', title: '统一验收圈', goalIds: ['g1', 'g2'], blocking: true, acceptanceState: 'ready-for-human' as const, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
       ],
     }
     const tasks = [

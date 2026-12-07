@@ -383,6 +383,11 @@ export function TaskGateAcceptanceSection(props: TaskGateAcceptanceSectionProps)
                 {link.gate.blocking ? t('gateHard') : t('gateSoft')}
               </span>
               <span className={gateStatePillClass(link.state)}>{gateStateLabel(t, link.state)}</span>
+              {link.gate.acceptanceState && link.gate.acceptanceState !== 'idle' ? (
+                <span className={acceptanceStatePillClass(link.gate.acceptanceState)} data-task-gate-acc-state={link.gate.acceptanceState}>
+                  {acceptanceStateLabel(t, link.gate.acceptanceState)}
+                </span>
+              ) : null}
             </div>
             {link.decisionNote ? <div className="dsh-taskm-hint-inline">{link.decisionNote}</div> : null}
             <div className="dsh-taskm-actions">

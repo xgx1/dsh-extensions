@@ -514,6 +514,11 @@ function readyGoalKey(project: string, goalId: string): string {
   return `${project}\0${goalId}`
 }
 
+/** True only after AI acceptance passes (ready-for-human) or gate explicitly skips AI acceptance. */
+export function isGateReadyForHuman(gate: Pick<AcceptanceGate, 'acceptanceState' | 'skipAcceptance'>): boolean {
+  return gate.skipAcceptance === true || gate.acceptanceState === 'ready-for-human'
+}
+
 function evaluateGateGoalState(
   gate: AcceptanceGate, goalId: string, goalTasks: readonly TaskRecord[],
 ): { state: GateGoalState; decisionNote?: string } {
@@ -521,7 +526,7 @@ function evaluateGateGoalState(
   const done = goalTasks.length > 0 && goalTasks.every((t) => t.status === 'done')
   if (dec?.verdict === 'accepted' && done) return { state: 'accepted', ...(dec.note ? { decisionNote: dec.note } : {}) }
   if (dec?.verdict === 'rejected') return { state: 'rejected', ...(dec.note ? { decisionNote: dec.note } : {}) }
-  if (done) return { state: 'ready' }
+  if (done && isGateReadyForHuman(gate)) return { state: 'ready' }
   return { state: 'pending' }
 }
 
@@ -588,6 +593,17 @@ export function readyGoalKeysFromGraphs(
   return keys
 }
 
+export function gatedGoalKeysFromGraphs(graphs: readonly ProjectGraph[] = []): ReadonlySet<string> {
+  if (graphs.length === 0) return EMPTY_READY_GOALS
+  const keys = new Set<string>()
+  for (const graph of graphs) {
+    for (const gate of graph.gates) {
+      for (const gid of gate.goalIds) keys.add(readyGoalKey(graph.project, gid))
+    }
+  }
+  return keys
+}
+
 export function linkedGatesForTask(
   task: TaskRecord, tasks: readonly TaskRecord[], graphs: readonly ProjectGraph[] = [],
 ): TaskGateLink[] {
@@ -617,27 +633,34 @@ export function linkedGatesForTask(
 export function isAwaitingAcceptance(
   task: Pick<TaskRecord, 'status' | 'acknowledged'> & Partial<Pick<TaskRecord, 'project' | 'directory' | 'goalId'>>,
   readyGoalKeys?: ReadonlySet<string>,
+  gatedGoalKeys?: ReadonlySet<string>,
 ): boolean {
   if (task.status !== 'done') return false
+  const proj = task.project || task.directory || ''
+  // Tasks governed by an acceptance gate wait for AI acceptance to finish (ready-for-human) instead of raw !acknowledged.
+  if (task.goalId && gatedGoalKeys && gatedGoalKeys.size > 0) {
+    const key = readyGoalKey(proj, task.goalId)
+    if (gatedGoalKeys.has(key)) return Boolean(readyGoalKeys && readyGoalKeys.has(key))
+  }
   if (!task.acknowledged) return true
   if (!readyGoalKeys || readyGoalKeys.size === 0 || !task.goalId) return false
-  const proj = task.project || task.directory || ''
   return readyGoalKeys.has(readyGoalKey(proj, task.goalId))
 }
 export function filterTasks(
   tasks: readonly TaskRecord[], opts: { status?: FilterTab; project?: string; graphs?: readonly ProjectGraph[] } = {},
-): { filtered: TaskRecord[]; counts: Record<FilterTab, number>; readyGoalKeys: ReadonlySet<string> } {
+): { filtered: TaskRecord[]; counts: Record<FilterTab, number>; readyGoalKeys: ReadonlySet<string>; gatedGoalKeys: ReadonlySet<string> } {
   const proj = opts.project ?? ''
   const scoped = (proj === '' ? [...tasks] : tasks.filter((t) => t.project === proj || t.directory === proj))
     .sort((a, b) => b.updatedAt - a.updatedAt)
   const readyGoalKeys = opts.graphs && opts.graphs.length > 0 ? readyGoalKeysFromGraphs(tasks, opts.graphs) : EMPTY_READY_GOALS
+  const gatedGoalKeys = opts.graphs && opts.graphs.length > 0 ? gatedGoalKeysFromGraphs(opts.graphs) : EMPTY_READY_GOALS
   const counts: Record<FilterTab, number> = {
     all: scoped.length, queued: 0, running: 0, waiting: 0, awaitingAcceptance: 0, paused: 0, done: 0, failed: 0,
   }
   for (const t of scoped) {
     if (t.status !== 'waiting') counts[t.status] += 1
     if (isWaitingReply(t)) counts.waiting += 1
-    if (isAwaitingAcceptance(t, readyGoalKeys)) counts.awaitingAcceptance += 1
+    if (isAwaitingAcceptance(t, readyGoalKeys, gatedGoalKeys)) counts.awaitingAcceptance += 1
   }
   const tab = opts.status ?? 'all'
   const filtered = tab === 'all'
@@ -645,9 +668,9 @@ export function filterTasks(
     : tab === 'waiting'
       ? scoped.filter((t) => isWaitingReply(t))
       : tab === 'awaitingAcceptance'
-        ? scoped.filter((t) => isAwaitingAcceptance(t, readyGoalKeys))
+        ? scoped.filter((t) => isAwaitingAcceptance(t, readyGoalKeys, gatedGoalKeys))
         : scoped.filter((t) => t.status === tab)
-  return { filtered, counts, readyGoalKeys }
+  return { filtered, counts, readyGoalKeys, gatedGoalKeys }
 }
 export function shortModelName(route: string): string {
   const trimmed = route.trim()
