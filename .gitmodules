@@ -93,3 +93,9 @@
 	path = skills/rust-skills
 	url = https://github.com/xgx1/rust-skills.git
 	branch = main
+[submodule "skills/sculta"]
+	path = skills/sculta
+	url = https://github.com/xgx1/sculta.git
+[submodule "skills/RustGIS"]
+	path = skills/RustGIS
+	url = https://github.com/xgx1/RustGIS.git
