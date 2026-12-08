@@ -600,3 +600,273 @@ export function computeProjectGraphLayout(
     summary: { total: goals.length, accepted, awaitingAcceptance, running, blockedOrPaused, pending },
   }
 }
+
+// --- Metro Circuit Topology layout (#3) & Dependency Pipeline Gantt plan (#4) ---
+export const METRO_GOAL_R = 20
+export const METRO_GATE_HALF = 19
+export const GANTT_ROW_H = 44
+
+export interface MetroNodePos {
+  readonly x: number
+  readonly y: number
+  readonly track: number
+}
+
+export interface MetroEdge {
+  readonly id: string
+  readonly fromId: string
+  readonly toId: string
+  readonly pathD: string
+  readonly kind: GraphEdge['kind']
+  readonly railLane: number
+  readonly labelX?: number
+  readonly labelY?: number
+  readonly round?: number
+}
+
+export interface MetroLayout {
+  readonly width: number
+  readonly height: number
+  readonly trackCount: number
+  readonly trackYs: readonly number[]
+  readonly goalPos: ReadonlyMap<string, MetroNodePos>
+  readonly gatePos: ReadonlyMap<string, MetroNodePos>
+  readonly edges: readonly MetroEdge[]
+}
+
+function metroElbowPath(x1: number, y1: number, x2: number, y2: number): string {
+  if (Math.abs(y1 - y2) < 2) return `M ${x1} ${y1} L ${x2} ${y2}`
+  const diag = Math.min(Math.abs(y2 - y1), Math.max(24, Math.round(Math.abs(x2 - x1) * 0.34)))
+  const midX = Math.round((x1 + x2) / 2)
+  const b1 = Math.round(midX - diag / 2)
+  const b2 = Math.round(midX + diag / 2)
+  return `M ${x1} ${y1} L ${b1} ${y1} L ${b2} ${y2} L ${x2} ${y2}`
+}
+
+export function computeMetroLayout(layout: ProjectGraphLayout): MetroLayout {
+  const goalById = new Map(layout.goals.map((g) => [g.goal.id, g]))
+  const sortedGoals = [...layout.goals].sort((a, b) => a.layer - b.layer || a.goal.order - b.goal.order || a.goal.id.localeCompare(b.goal.id))
+  const trackOf = new Map<string, number>()
+  const usedByLayer = new Map<number, Set<number>>()
+  const claim = (layer: number, pref: number): number => {
+    let set = usedByLayer.get(layer)
+    if (!set) { set = new Set(); usedByLayer.set(layer, set) }
+    let t = pref
+    while (set.has(t)) t += 1
+    set.add(t)
+    return t
+  }
+  for (const g of sortedGoals) {
+    const depTracks = g.goal.dependsOn.map((d) => trackOf.get(d)).filter((v): v is number => v !== undefined)
+    const pref = depTracks.length > 0 ? Math.min(...depTracks) : 0
+    trackOf.set(g.goal.id, claim(g.layer, pref))
+  }
+  const maxTrack = Math.max(0, ...trackOf.values())
+  const maxGoalLayer = layout.goals.reduce((mx, g) => Math.max(mx, g.layer), 0)
+
+  // Slot assignment: goals at 2*layer, mid gates at 2*afterLayer+1, final hard gates rightmost
+  const slotBuckets = new Map<number, string[]>()
+  const pushSlot = (slot: number, id: string): void => {
+    const list = slotBuckets.get(slot) ?? []
+    list.push(id)
+    slotBuckets.set(slot, list)
+  }
+  const gateSlotOf = new Map<string, number>()
+  for (const g of sortedGoals) pushSlot(g.layer * 2, g.goal.id)
+  const finalSlot = (maxGoalLayer + 1) * 2
+  for (const gt of layout.gates) {
+    const targetLayers = gt.gate.goalIds.map((id) => goalById.get(id)?.layer).filter((v): v is number => v !== undefined)
+    const afterLayer = targetLayers.length > 0 ? Math.max(...targetLayers) : maxGoalLayer
+    const isFinal = gt.gate.blocking && afterLayer >= maxGoalLayer
+    const slot = isFinal ? finalSlot : afterLayer * 2 + 1
+    gateSlotOf.set(gt.gate.id, slot)
+    pushSlot(slot, gt.gate.id)
+  }
+  const orderedSlots = [...slotBuckets.keys()].sort((a, b) => a - b)
+  const slotToCol = new Map(orderedSlots.map((s, idx) => [s, idx]))
+
+  const PAD_X = 122
+  const COL_STEP = 224
+  const TOP_Y = 74
+  const TRACK_STEP = 148
+  const goalPos = new Map<string, MetroNodePos>()
+  for (const g of sortedGoals) {
+    const col = slotToCol.get(g.layer * 2) ?? 0
+    const tr = trackOf.get(g.goal.id) ?? 0
+    goalPos.set(g.goal.id, { x: PAD_X + col * COL_STEP, y: TOP_Y + tr * TRACK_STEP, track: tr })
+  }
+  const gatePos = new Map<string, MetroNodePos>()
+  const usedGateCols = new Map<number, number[]>()
+  for (const gt of layout.gates) {
+    const slot = gateSlotOf.get(gt.gate.id) ?? finalSlot
+    const col = slotToCol.get(slot) ?? 0
+    const ys = gt.gate.goalIds.map((id) => goalPos.get(id)?.y).filter((v): v is number => v !== undefined)
+    let y = ys.length > 0 ? Math.round(ys.reduce((a, b) => a + b, 0) / ys.length) : TOP_Y
+    const taken = usedGateCols.get(col) ?? []
+    while (taken.some((ty) => Math.abs(ty - y) < 116)) y += TRACK_STEP
+    taken.push(y)
+    usedGateCols.set(col, taken)
+    gatePos.set(gt.gate.id, { x: PAD_X + col * COL_STEP, y, track: 0 })
+  }
+
+  const allNodeYs = [...[...goalPos.values()].map((p) => p.y), ...[...gatePos.values()].map((p) => p.y)]
+  const lowestNodeY = allNodeYs.length > 0 ? Math.max(...allNodeYs) : TOP_Y
+  const baseBottomY = lowestNodeY + 96
+  const reworkEdges = layout.edges.filter((e) => e.kind === 'rework')
+  const height = Math.max(250, baseBottomY + (reworkEdges.length > 0 ? 44 + Math.min(reworkEdges.length, 3) * 22 : 16))
+  const width = Math.max(640, PAD_X * 2 + Math.max(0, orderedSlots.length - 1) * COL_STEP + 36)
+  const trackYs = Array.from({ length: maxTrack + 1 }, (_, i) => TOP_Y + i * TRACK_STEP)
+
+  const posOf = (id: string): MetroNodePos | undefined => goalPos.get(id) ?? gatePos.get(id)
+  const gateById = new Map(layout.gates.map((gt) => [gt.gate.id, gt]))
+  const edges: MetroEdge[] = []
+  let reworkIdx = 0
+  for (const e of layout.edges) {
+    const a = posOf(e.fromId)
+    const b = posOf(e.toId)
+    if (!a || !b) continue
+    if (e.kind === 'rework') {
+      const railY = baseBottomY + 12 + (reworkIdx % 3) * 22
+      reworkIdx += 1
+      const sx = a.x
+      const sy = a.y + METRO_GATE_HALF + 8
+      const ex = b.x
+      const ey = b.y + METRO_GOAL_R + 72
+      const dir = ex <= sx ? -1 : 1
+      const r = 10
+      const pathD = `M ${sx} ${sy} L ${sx} ${railY - r} Q ${sx} ${railY} ${sx + dir * r} ${railY} L ${ex - dir * r} ${railY} Q ${ex} ${railY} ${ex} ${railY - r} L ${ex} ${ey}`
+      edges.push({
+        id: e.id, fromId: e.fromId, toId: e.toId, pathD, kind: 'rework', railLane: 0,
+        labelX: Math.round((sx + ex) / 2), labelY: railY, round: gateById.get(e.fromId)?.acceptanceRound || 1,
+      })
+      continue
+    }
+    edges.push({
+      id: e.id, fromId: e.fromId, toId: e.toId,
+      pathD: metroElbowPath(a.x, a.y, b.x, b.y),
+      kind: e.kind, railLane: a.track % 4,
+    })
+  }
+
+  return { width, height, trackCount: maxTrack + 1, trackYs, goalPos, gatePos, edges }
+}
+
+export interface GanttStageColumn {
+  readonly index: number
+  readonly label: string
+  readonly isFinal: boolean
+}
+
+export type GanttRow =
+  | { readonly kind: 'goal'; readonly rowIndex: number; readonly goal: GoalComputed; readonly expanded: boolean; readonly leftPct: number; readonly widthPct: number }
+  | { readonly kind: 'task'; readonly rowIndex: number; readonly task: TaskRecord; readonly parentGoal: GoalComputed; readonly leftPct: number; readonly widthPct: number }
+  | { readonly kind: 'gate'; readonly rowIndex: number; readonly gate: GateComputed; readonly xPct: number }
+
+export interface GanttGateLine {
+  readonly id: string
+  readonly xPct: number
+  readonly blocking: boolean
+  readonly rejected: boolean
+}
+
+export interface GanttConnector {
+  readonly id: string
+  readonly kind: 'dep' | 'rework'
+  readonly pathD: string
+}
+
+export interface GanttPlan {
+  readonly columns: readonly GanttStageColumn[]
+  readonly rows: readonly GanttRow[]
+  readonly gateLines: readonly GanttGateLine[]
+  readonly connectors: readonly GanttConnector[]
+  readonly totalHeight: number
+}
+
+export function computeGanttPlan(
+  layout: ProjectGraphLayout,
+  expandedMap: Readonly<Record<string, boolean>>,
+  t: Translate = (k) => k,
+): GanttPlan {
+  const goalById = new Map(layout.goals.map((g) => [g.goal.id, g]))
+  const stageCount = layout.goals.reduce((mx, g) => Math.max(mx, g.layer), 0) + 1
+  const hasGates = layout.gates.length > 0
+  const totalCols = stageCount + (hasGates ? 1 : 0)
+  const columns: GanttStageColumn[] = []
+  for (let lv = 0; lv < stageCount; lv++) {
+    const batch = layout.goals.find((g) => g.layer === lv && g.goal.batch)?.goal.batch
+    columns.push({ index: lv, label: batch ?? `${t('ganttStagePrefix')} ${lv + 1}`, isFinal: false })
+  }
+  if (hasGates) columns.push({ index: stageCount, label: t('ganttStageFinal'), isFinal: true })
+
+  const colW = 100 / Math.max(1, totalCols)
+  const gateMeta = layout.gates.map((gt) => {
+    const targetLayers = gt.gate.goalIds.map((id) => goalById.get(id)?.layer).filter((v): v is number => v !== undefined)
+    const afterLayer = targetLayers.length > 0 ? Math.max(...targetLayers) : stageCount - 1
+    const isFinal = gt.gate.blocking && afterLayer >= stageCount - 1
+    const xPct = isFinal ? ((stageCount + 0.36) / totalCols) * 100 : ((afterLayer + 0.94) / totalCols) * 100
+    return { gt, afterLayer, isFinal, xPct }
+  })
+
+  const rows: GanttRow[] = []
+  const rowOfNode = new Map<string, { rowIndex: number; leftPct: number; rightPct: number }>()
+  for (let lv = 0; lv < stageCount; lv++) {
+    const lvGoals = layout.goals.filter((g) => g.layer === lv).sort((a, b) => a.goal.order - b.goal.order || a.goal.id.localeCompare(b.goal.id))
+    for (const g of lvGoals) {
+      const defExp = g.tasks.length <= 4 || g.tasks.some((tk) => tk.status !== 'done')
+      const expanded = expandedMap[g.goal.id] !== undefined ? Boolean(expandedMap[g.goal.id]) : defExp
+      const leftPct = lv * colW + 1.4
+      const widthPct = Math.max(8, colW - 3.2)
+      const rowIndex = rows.length
+      rows.push({ kind: 'goal', rowIndex, goal: g, expanded, leftPct, widthPct })
+      rowOfNode.set(g.goal.id, { rowIndex, leftPct, rightPct: leftPct + widthPct })
+      if (expanded) {
+        for (const task of g.tasks) {
+          const tRatio = task.status === 'done' ? 0.92 : task.status === 'running' ? 0.74 : task.status === 'paused' || task.status === 'waiting' ? 0.62 : 0.44
+          rows.push({ kind: 'task', rowIndex: rows.length, task, parentGoal: g, leftPct: leftPct + 1.0, widthPct: Math.max(6, (widthPct - 2.0) * tRatio) })
+        }
+      }
+    }
+    for (const gm of gateMeta.filter((x) => !x.isFinal && x.afterLayer === lv)) {
+      const rowIndex = rows.length
+      rows.push({ kind: 'gate', rowIndex, gate: gm.gt, xPct: gm.xPct })
+      rowOfNode.set(gm.gt.gate.id, { rowIndex, leftPct: gm.xPct, rightPct: gm.xPct })
+    }
+  }
+  for (const gm of gateMeta.filter((x) => x.isFinal)) {
+    const rowIndex = rows.length
+    rows.push({ kind: 'gate', rowIndex, gate: gm.gt, xPct: gm.xPct })
+    rowOfNode.set(gm.gt.gate.id, { rowIndex, leftPct: gm.xPct, rightPct: gm.xPct })
+  }
+
+  const gateLines: GanttGateLine[] = gateMeta.map((gm) => ({
+    id: gm.gt.gate.id, xPct: gm.xPct, blocking: gm.gt.gate.blocking,
+    rejected: gm.gt.acceptanceState === 'rejected' || gm.gt.rejectedGoalIds.length > 0,
+  }))
+
+  const connectors: GanttConnector[] = []
+  const yOf = (rowIdx: number): number => rowIdx * GANTT_ROW_H + Math.round(GANTT_ROW_H / 2)
+  for (const e of layout.edges) {
+    if (e.kind === 'gate') continue
+    const a = rowOfNode.get(e.fromId)
+    const b = rowOfNode.get(e.toId)
+    if (!a || !b) continue
+    if (e.kind === 'rework') {
+      const sx = Math.round(a.leftPct * 10)
+      const sy = yOf(a.rowIndex)
+      const ex = Math.round(b.rightPct * 10)
+      const ey = yOf(b.rowIndex)
+      const elbow = Math.min(992, Math.max(sx, ex) + 22)
+      connectors.push({ id: e.id, kind: 'rework', pathD: `M ${sx} ${sy} L ${elbow} ${sy} L ${elbow} ${ey} L ${ex} ${ey}` })
+      continue
+    }
+    const sx = Math.round(a.rightPct * 10)
+    const sy = yOf(a.rowIndex)
+    const ex = Math.round(b.leftPct * 10)
+    const ey = yOf(b.rowIndex)
+    const midX = sx + Math.max(10, Math.round((ex - sx) * 0.45))
+    connectors.push({ id: e.id, kind: 'dep', pathD: `M ${sx} ${sy} L ${midX} ${sy} L ${midX} ${ey} L ${ex} ${ey}` })
+  }
+
+  return { columns, rows, gateLines, connectors, totalHeight: Math.max(GANTT_ROW_H, rows.length * GANTT_ROW_H) }
+}

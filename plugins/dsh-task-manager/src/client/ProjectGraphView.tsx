@@ -6,8 +6,11 @@
 import { useEffect, useId, useMemo, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import {
-  GATE_RADIUS,
-  GOAL_RADIUS,
+  GANTT_ROW_H,
+  METRO_GATE_HALF,
+  METRO_GOAL_R,
+  computeGanttPlan,
+  computeMetroLayout,
   computeProjectGraphLayout,
   goalStatusLabel,
   type GateComputed,
@@ -46,6 +49,26 @@ function formatErr(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+type GraphViewMode = 'metro' | 'gantt'
+const GRAPH_MODE_KEY = 'dsh-taskm-graph-mode'
+
+function safeLocalStorage(): Storage | undefined {
+  if (typeof window === 'undefined') return undefined
+  try {
+    const desc = Object.getOwnPropertyDescriptor(window, 'localStorage')
+    if (!desc && !('localStorage' in window)) return undefined
+    const st = window.localStorage
+    return st && typeof st.getItem === 'function' ? st : undefined
+  } catch { return undefined }
+}
+
+function loadGraphMode(): GraphViewMode {
+  try {
+    if (safeLocalStorage()?.getItem(GRAPH_MODE_KEY) === 'gantt') return 'gantt'
+  } catch { /* ignore storage unavailable */ }
+  return 'metro'
+}
+
 export interface ProjectGraphViewProps {
   readonly project: string
   readonly graph?: ProjectGraph
@@ -73,6 +96,17 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
   const [rejectDrafts, setRejectDrafts] = useState<Record<string, string>>({})
   const [rejectTargetGoal, setRejectTargetGoal] = useState<string | null>(null)
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({})
+  const [graphMode, setGraphMode] = useState<GraphViewMode>(loadGraphMode)
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null)
+  const [ganttExpanded, setGanttExpanded] = useState<Record<string, boolean>>({})
+
+  const switchGraphMode = (mode: GraphViewMode): void => {
+    setGraphMode(mode)
+    setHoveredNodeId(null)
+    try {
+      safeLocalStorage()?.setItem(GRAPH_MODE_KEY, mode)
+    } catch { /* ignore */ }
+  }
 
   const projectTasks = useMemo(
     () => tasks.filter((x) => x.project === project || x.directory === project),
@@ -84,6 +118,21 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [graph, projectTasks, timeline, localeId],
   )
+  const metro = useMemo(() => (layout ? computeMetroLayout(layout) : null), [layout])
+  const gantt = useMemo(
+    () => (layout && graphMode === 'gantt' ? computeGanttPlan(layout, ganttExpanded, t) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [layout, graphMode, ganttExpanded, localeId],
+  )
+  const connectedNodes = useMemo(() => {
+    if (!hoveredNodeId || !metro) return null
+    const set = new Set<string>([hoveredNodeId])
+    for (const e of metro.edges) {
+      if (e.fromId === hoveredNodeId) set.add(e.toId)
+      if (e.toId === hoveredNodeId) set.add(e.fromId)
+    }
+    return set
+  }, [hoveredNodeId, metro])
 
   const activeGoal: GoalComputed | null =
     activeGoalId && layout ? (layout.goals.find((g) => g.goal.id === activeGoalId) ?? null) : null
@@ -196,8 +245,8 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
   }
 
   const ladder = routing?.escalationLadder ?? []
-  const circum = 2 * Math.PI * (GOAL_RADIUS + 4)
-  const gateCircum = 2 * Math.PI * (GATE_RADIUS + 4)
+  const circum = 2 * Math.PI * (METRO_GOAL_R + 4)
+  const gateCircum = 2 * Math.PI * (METRO_GATE_HALF + 8)
   const isAutoGraph = Boolean(graph && graph.goals.length > 0 && graph.goals.every((g) => g.id.startsWith('goal-auto-')))
 
   const gateVisualState = (gt: GateComputed): 'accepting' | 'blocked' | 'rejected' | 'accepted' | 'ready-human' | 'ready' | 'pending' => {
@@ -225,10 +274,28 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
   const visibleChartGates = layout ? layout.gates.filter((gt) => gt.acceptanceState !== 'idle' || gt.hasManualGuide || gt.readyGoalIds.length > 0 || gt.rejectedGoalIds.length > 0) : []
 
   return (
-    <div className="dsh-taskm-graph-wrap" data-project-graph={project}>
+    <div className="dsh-taskm-graph-wrap" data-project-graph={project} data-graph-mode={graphMode}>
       <div className="dsh-taskm-graph-bar">
         <div className="dsh-taskm-graph-bar-left">
           <span className="dsh-taskm-pill">{shortPath(project)}</span>
+          <div className="dsh-taskm-mode-switch" role="tablist" aria-label={t('viewGraph')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={graphMode === 'metro'}
+              data-graph-mode-btn="metro"
+              className={graphMode === 'metro' ? 'dsh-taskm-mode-btn is-active' : 'dsh-taskm-mode-btn'}
+              onClick={() => switchGraphMode('metro')}
+            >{t('graphModeMetro')}</button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={graphMode === 'gantt'}
+              data-graph-mode-btn="gantt"
+              className={graphMode === 'gantt' ? 'dsh-taskm-mode-btn is-active' : 'dsh-taskm-mode-btn'}
+              onClick={() => switchGraphMode('gantt')}
+            >{t('graphModeGantt')}</button>
+          </div>
           {isAutoGraph ? <span className="dsh-taskm-pill" data-auto-graph-badge="">{t('graphAutoTag')}</span> : null}
           <span className="dsh-taskm-legend">
             <span className="dsh-taskm-legend-dot" data-kind="dev" />
@@ -271,39 +338,58 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
       ) : null}
 
       <section className="dsh-taskm-graph-stage" aria-label={t('viewGraph')}>
-        {!layout || (layout.goals.length === 0 && layout.gates.length === 0) ? (
+        {!layout || !metro || (layout.goals.length === 0 && layout.gates.length === 0) ? (
           <div className="dsh-taskm-graph-empty">
             <h3 className="dsh-taskm-section-title">{t('graphEmptyTitle')}</h3>
             <p className="dsh-taskm-hint-inline">{t('graphEmptyDesc')}</p>
           </div>
-        ) : (
+        ) : graphMode === 'metro' ? (
           <div className="dsh-taskm-svg-scroll">
-            <svg className="dsh-taskm-dag-svg" width={layout.width} height={layout.height} viewBox={`0 0 ${layout.width} ${layout.height}`}>
+            <svg className="dsh-taskm-dag-svg dsh-taskm-metro-svg" width={metro.width} height={metro.height} viewBox={`0 0 ${metro.width} ${metro.height}`}>
               <defs>
-                <marker id="tm-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" />
-                </marker>
                 <marker id="tm-arrow-rework" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" className="dsh-taskm-arrow-rework" />
                 </marker>
               </defs>
 
-              {layout.edges.map((e) => (
-                <path
-                  key={e.id}
-                  d={e.pathD}
-                  className="dsh-taskm-edge"
-                  data-edge-kind={e.kind}
-                  fill="none"
-                  markerEnd={e.kind === 'rework' ? 'url(#tm-arrow-rework)' : 'url(#tm-arrow)'}
-                />
+              {metro.trackYs.map((ty, idx) => (
+                <g key={`track-${idx}`} className="dsh-taskm-metro-guide" aria-hidden="true">
+                  <line x1={38} y1={ty} x2={metro.width - 24} y2={ty} className="dsh-taskm-metro-guide-line" />
+                  <text x={14} y={ty + 4} className="dsh-taskm-metro-track-lbl" data-rail-lane={idx % 4}>{`L${idx + 1}`}</text>
+                </g>
               ))}
 
+              {metro.edges.map((e) => {
+                const dimmed = connectedNodes !== null && !(e.fromId === hoveredNodeId || e.toId === hoveredNodeId)
+                const isFlow = e.kind === 'active' || e.kind === 'testing' || e.kind === 'accepting'
+                return (
+                  <g key={e.id} className={dimmed ? 'dsh-taskm-metro-edge-wrap is-dimmed' : 'dsh-taskm-metro-edge-wrap'}>
+                    <path
+                      d={e.pathD}
+                      className={e.kind === 'rework' ? 'dsh-taskm-edge dsh-taskm-metro-rework' : 'dsh-taskm-edge dsh-taskm-metro-rail'}
+                      data-edge-kind={e.kind}
+                      data-rail-lane={e.railLane}
+                      fill="none"
+                      markerEnd={e.kind === 'rework' ? 'url(#tm-arrow-rework)' : undefined}
+                    />
+                    {isFlow ? <path d={e.pathD} className="dsh-taskm-metro-flow" data-flow-kind={e.kind} fill="none" /> : null}
+                    {e.kind === 'rework' && e.labelX !== undefined && e.labelY !== undefined ? (
+                      <g transform={`translate(${e.labelX}, ${e.labelY})`}>
+                        <rect x="-42" y="-9" width="84" height="18" rx="9" className="dsh-taskm-pill-bg" data-pill-kind="rework" />
+                        <text className="dsh-taskm-pill-txt" textAnchor="middle" dominantBaseline="central">{`◀ ${t('pillRework')} #${e.round ?? 1}`}</text>
+                      </g>
+                    ) : null}
+                  </g>
+                )
+              })}
+
               {layout.goals.map((g) => {
+                const pos = metro.goalPos.get(g.goal.id) ?? { x: g.x, y: g.y, track: 0 }
                 const dashOffset = circum * (1 - g.progressPct / 100)
                 const isLive = g.runningCount > 0
                 const isTesting = g.activePhase === 'testing'
                 const pulseKind = isTesting ? 'testing' : 'dev'
+                const dimmed = connectedNodes !== null && !connectedNodes.has(g.goal.id)
                 const centerText = isLive
                   ? (g.timeline && g.timeline.total > 0 ? `${g.timeline.done}/${g.timeline.total}` : g.progressPct > 0 ? `${g.progressPct}%` : isTesting ? t('pillTest') : t('pillDev'))
                   : (g.status === 'accepted' ? '✓' : g.status === 'failed' ? '!' : g.status === 'paused' ? '‖' : `${g.doneCount}/${g.totalCount}`)
@@ -334,31 +420,36 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                       : isTesting && (g.status === 'paused' || g.status === 'waiting')
                         ? 'paused'
                         : 'idle'
-                const liveSubText = isLive
-                  ? (g.timeline?.currentStep ?? (isTesting && g.primaryTestModel ? shortModelName(g.primaryTestModel) : g.primaryModel ? shortModelName(g.primaryModel) : isTesting ? t('phaseTesting') : t('phaseDev')))
-                  : g.goal.batch
+                const subParts: string[] = [goalStatusLabel(t, g.status)]
+                if (isLive && g.timeline?.currentStep) subParts[0] = g.timeline.currentStep
+                else if (isTesting && g.primaryTestModel) subParts.push(shortModelName(g.primaryTestModel))
+                else if (g.primaryModel) subParts.push(shortModelName(g.primaryModel))
+                else if (g.goal.batch) subParts.push(g.goal.batch)
+                const liveSubText = subParts.join(' · ')
                 return (
                   <g
                     key={g.goal.id}
-                    className="dsh-taskm-node-goal"
+                    className={dimmed ? 'dsh-taskm-node-goal is-dimmed' : 'dsh-taskm-node-goal'}
                     data-goal-circle={g.goal.id}
                     data-goal-status={g.status}
                     data-goal-phase={g.activePhase}
-                    transform={`translate(${g.x}, ${g.y})`}
+                    transform={`translate(${pos.x}, ${pos.y})`}
                     role="button"
                     tabIndex={0}
                     aria-label={`${g.goal.title} (${goalStatusLabel(t, g.status)})`}
+                    onMouseEnter={() => setHoveredNodeId(g.goal.id)}
+                    onMouseLeave={() => setHoveredNodeId(null)}
                     onClick={() => setActiveGoalId(g.goal.id)}
                     onKeyDown={(ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setActiveGoalId(g.goal.id) } }}
                   >
-                    <title>{`${g.goal.title} — ${goalStatusLabel(t, g.status)} · ${g.stageText}`}</title>
-                    {isLive ? <circle r={GOAL_RADIUS + 9} className="dsh-taskm-node-pulse" data-pulse-kind={pulseKind} fill="none" /> : null}
-                    <circle r={GOAL_RADIUS + 4} className="dsh-taskm-node-track" fill="none" />
+                    <title>{`${g.goal.title} — ${g.stageText}`}</title>
+                    {isLive ? <circle r={METRO_GOAL_R + 10} className="dsh-taskm-node-pulse" data-pulse-kind={pulseKind} fill="none" /> : null}
+                    <circle r={METRO_GOAL_R + 4} className="dsh-taskm-node-track" fill="none" />
                     {g.progressPct > 0 ? (
                       <circle
-                        r={GOAL_RADIUS + 4}
+                        r={METRO_GOAL_R + 4}
                         className="dsh-taskm-node-arc"
-                        data-arc-phase={g.activePhase}
+                        data-arc-phase={isTesting ? 'testing' : 'dev'}
                         fill="none"
                         strokeDasharray={circum}
                         strokeDashoffset={dashOffset}
@@ -366,43 +457,42 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                       />
                     ) : isLive ? (
                       <circle
-                        r={GOAL_RADIUS + 4}
+                        r={METRO_GOAL_R + 4}
                         className="dsh-taskm-node-spinner"
                         data-spinner-kind={pulseKind}
                         fill="none"
-                        strokeDasharray="36 190"
+                        strokeDasharray="36 140"
                       />
                     ) : null}
-                    <circle r={GOAL_RADIUS} className="dsh-taskm-node-body" />
+                    <circle r={METRO_GOAL_R} className="dsh-taskm-node-body" />
                     <text className="dsh-taskm-node-metric" textAnchor="middle" dominantBaseline="central">{centerText}</text>
                     {goalPill ? (
-                      <g transform={`translate(0, ${-GOAL_RADIUS - 16})`} data-goal-pill={goalPill.kind}>
-                        <rect x="-32" y="-10" width="64" height="19" rx="9" className="dsh-taskm-pill-bg" data-pill-kind={goalPill.kind} />
+                      <g transform={`translate(0, ${-METRO_GOAL_R - 17})`} data-goal-pill={goalPill.kind}>
+                        <rect x="-34" y="-10" width="68" height="19" rx="9" className="dsh-taskm-pill-bg" data-pill-kind={goalPill.kind} />
                         <text className="dsh-taskm-pill-txt" textAnchor="middle" dominantBaseline="central">{goalPill.text}</text>
                       </g>
                     ) : null}
-                    <g transform={`translate(0, ${GOAL_RADIUS + 13})`} className="dsh-taskm-pipe-strip" aria-hidden="true">
-                      <circle cx="-15" cy="0" r="3.5" className="dsh-taskm-pipe-dot" data-dot-state={devDotState} />
-                      {g.testRound > 0 ? (
-                        <text x="0" y="0" className="dsh-taskm-pipe-round" textAnchor="middle" dominantBaseline="central">{`↔${g.testRound}`}</text>
-                      ) : (
-                        <line x1="-9" y1="0" x2="9" y2="0" className="dsh-taskm-pipe-line" />
-                      )}
-                      <circle cx="15" cy="0" r="3.5" className="dsh-taskm-pipe-dot" data-dot-state={testDotState} />
+                    <g transform={`translate(0, ${METRO_GOAL_R + 10})`} className="dsh-taskm-metro-plaque">
+                      <rect x="-90" y="0" width="180" height="52" rx="9" className="dsh-taskm-plaque-box" />
+                      <text className="dsh-taskm-node-label" x="0" y="17" textAnchor="middle">{truncate(g.goal.title, 15)}</text>
+                      <g transform="translate(-76, 36)" aria-hidden="true">
+                        <circle cx="0" cy="0" r="3" className="dsh-taskm-pipe-dot" data-dot-state={devDotState} />
+                        <line x1="5" y1="0" x2="13" y2="0" className="dsh-taskm-pipe-line" />
+                        <circle cx="18" cy="0" r="3" className="dsh-taskm-pipe-dot" data-dot-state={testDotState} />
+                      </g>
+                      <text className="dsh-taskm-node-sub" data-live={isLive ? 'true' : undefined} x="12" y="39" textAnchor="middle">{truncate(liveSubText, 16)}</text>
                     </g>
-                    <text className="dsh-taskm-node-label" y={GOAL_RADIUS + 30} textAnchor="middle">{truncate(g.goal.title, 14)}</text>
-                    {liveSubText ? (
-                      <text className="dsh-taskm-node-sub" data-live={isLive ? 'true' : undefined} y={GOAL_RADIUS + 46} textAnchor="middle">{truncate(liveSubText, 18)}</text>
-                    ) : null}
                   </g>
                 )
               })}
 
               {layout.gates.map((gt) => {
+                const pos = metro.gatePos.get(gt.gate.id) ?? { x: gt.x, y: gt.y, track: 0 }
                 const allAccepted = gt.totalGoals > 0 && gt.acceptedGoalIds.length === gt.totalGoals
                 const gateState = gateVisualState(gt)
                 const isAccepting = gateState === 'accepting'
                 const isGuideReady = gateState === 'ready-human'
+                const dimmed = connectedNodes !== null && !connectedNodes.has(gt.gate.id)
                 const gateDashOffset = gateCircum * (1 - gt.acceptanceProgressPct / 100)
                 const gatePill = gateState === 'accepting'
                   ? { kind: 'accepting', text: gateStateBadgeLabel(gt, gateState), width: 74 }
@@ -417,7 +507,7 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                           : null
                 const gateCenter = isAccepting
                   ? (gt.acceptanceTimeline && gt.acceptanceTimeline.total > 0 ? `${gt.acceptanceTimeline.done}/${gt.acceptanceTimeline.total}` : t('pillAccepting'))
-                  : allAccepted ? '✓' : `${gt.acceptedGoalIds.length + gt.readyGoalIds.length}/${gt.totalGoals}`
+                  : allAccepted ? '✓' : gateState === 'rejected' ? '!' : `${gt.acceptedGoalIds.length + gt.readyGoalIds.length}/${gt.totalGoals}`
                 const gateSub1 = isAccepting
                   ? (gt.acceptanceTimeline?.currentStep ?? (gt.acceptanceModel ? shortModelName(gt.acceptanceModel) : t('accStateRunning')))
                   : isGuideReady
@@ -427,28 +517,29 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                       : gateState === 'rejected'
                         ? t('pillAccRejected')
                         : (gt.gate.blocking ? t('gateHard') : t('gateSoft'))
-                const gateSub2 = isAccepting && gt.acceptanceModel && gt.acceptanceTimeline?.currentStep ? shortModelName(gt.acceptanceModel) : undefined
                 return (
                   <g
                     key={gt.gate.id}
-                    className="dsh-taskm-node-gate"
+                    className={dimmed ? 'dsh-taskm-node-gate is-dimmed' : 'dsh-taskm-node-gate'}
                     data-gate-circle={gt.gate.id}
                     data-gate-state={gateState}
                     data-acceptance-state={gt.acceptanceState}
                     data-gate-ready={gt.readyGoalIds.length}
-                    transform={`translate(${gt.x}, ${gt.y})`}
+                    data-gate-blocking={gt.gate.blocking ? 'true' : 'false'}
+                    transform={`translate(${pos.x}, ${pos.y})`}
                     role="button"
                     tabIndex={0}
                     aria-label={`${gt.gate.title} (${gateStateBadgeLabel(gt, gateState)})`}
+                    onMouseEnter={() => setHoveredNodeId(gt.gate.id)}
+                    onMouseLeave={() => setHoveredNodeId(null)}
                     onClick={() => { setActiveGateId(gt.gate.id); setRejectTargetGoal(null) }}
                     onKeyDown={(ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setActiveGateId(gt.gate.id); setRejectTargetGoal(null) } }}
                   >
                     <title>{`${gt.gate.title} (${gt.gate.blocking ? t('gateHard') : t('gateSoft')}) — ${gt.acceptanceStageText}`}</title>
-                    {isAccepting ? <circle r={GATE_RADIUS + 10} className="dsh-taskm-node-pulse" data-pulse-kind="accepting" fill="none" /> : null}
-                    {isAccepting ? <circle r={GATE_RADIUS + 4} className="dsh-taskm-node-track" fill="none" /> : null}
+                    {isAccepting ? <circle r={METRO_GATE_HALF + 13} className="dsh-taskm-node-pulse" data-pulse-kind="accepting" fill="none" /> : null}
                     {isAccepting && gt.acceptanceProgressPct > 0 ? (
                       <circle
-                        r={GATE_RADIUS + 4}
+                        r={METRO_GATE_HALF + 8}
                         className="dsh-taskm-node-arc"
                         data-arc-phase="accepting"
                         fill="none"
@@ -458,35 +549,231 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                       />
                     ) : isAccepting ? (
                       <circle
-                        r={GATE_RADIUS + 4}
+                        r={METRO_GATE_HALF + 8}
                         className="dsh-taskm-node-spinner"
                         data-spinner-kind="accepting"
                         fill="none"
-                        strokeDasharray="40 205"
+                        strokeDasharray="36 140"
                       />
                     ) : null}
-                    <circle r={GATE_RADIUS} className="dsh-taskm-gate-outer" strokeDasharray={gt.gate.blocking ? undefined : '5 3'} />
-                    <circle r={GATE_RADIUS - 7} className="dsh-taskm-gate-inner" />
+                    <rect
+                      x={-METRO_GATE_HALF}
+                      y={-METRO_GATE_HALF}
+                      width={METRO_GATE_HALF * 2}
+                      height={METRO_GATE_HALF * 2}
+                      rx="6"
+                      transform="rotate(45)"
+                      className="dsh-taskm-gate-outer"
+                      strokeDasharray={gt.gate.blocking ? undefined : '5 3'}
+                    />
                     <text className="dsh-taskm-node-metric" textAnchor="middle" dominantBaseline="central">{gateCenter}</text>
                     {gatePill ? (
-                      <g transform={`translate(0, ${-GATE_RADIUS - 16})`} data-gate-pill={gatePill.kind}>
+                      <g transform={`translate(0, ${-METRO_GATE_HALF - 20})`} data-gate-pill={gatePill.kind}>
                         <rect x={-gatePill.width / 2} y="-10" width={gatePill.width} height="19" rx="9" className="dsh-taskm-pill-bg" data-pill-kind={gatePill.kind} />
                         <text className="dsh-taskm-pill-txt" textAnchor="middle" dominantBaseline="central">{gatePill.text}</text>
                       </g>
                     ) : null}
-                    <text className="dsh-taskm-node-label" y={GATE_RADIUS + 20} textAnchor="middle">{truncate(gt.gate.title, 14)}</text>
-                    <text className="dsh-taskm-node-sub" data-live={isAccepting ? 'true' : undefined} y={GATE_RADIUS + 36} textAnchor="middle">{truncate(gateSub1, 18)}</text>
-                    {gateSub2 ? (
-                      <text className="dsh-taskm-node-sub" y={GATE_RADIUS + 50} textAnchor="middle">{truncate(gateSub2, 18)}</text>
-                    ) : null}
+                    <g transform={`translate(0, ${METRO_GATE_HALF + 14})`} className="dsh-taskm-metro-plaque">
+                      <rect x="-84" y="0" width="168" height="46" rx="8" className="dsh-taskm-plaque-box is-gate" />
+                      <text className="dsh-taskm-node-label" x="0" y="17" textAnchor="middle">{truncate(gt.gate.title, 14)}</text>
+                      <text className="dsh-taskm-node-sub" data-live={isAccepting ? 'true' : undefined} x="0" y="35" textAnchor="middle">{truncate(gateSub1, 17)}</text>
+                    </g>
                   </g>
                 )
               })}
             </svg>
           </div>
-        )}
+        ) : gantt ? (
+          <div className="dsh-taskm-gantt" data-gantt-view="">
+            <div className="dsh-taskm-gantt-scroll">
+              <div className="dsh-taskm-gantt-grid">
+                <div className="dsh-taskm-gantt-head">
+                  <div className="dsh-taskm-gantt-head-left">
+                    <span>{t('ganttTreeCol')}</span>
+                    <div className="dsh-taskm-gantt-head-acts">
+                      <button
+                        type="button"
+                        data-gantt-expand-all=""
+                        className="dsh-taskm-btn dsh-taskm-btn-xs"
+                        onClick={() => {
+                          const next: Record<string, boolean> = {}
+                          for (const g of layout.goals) next[g.goal.id] = true
+                          setGanttExpanded(next)
+                        }}
+                      >{t('ganttExpandAll')}</button>
+                      <button
+                        type="button"
+                        data-gantt-collapse-all=""
+                        className="dsh-taskm-btn dsh-taskm-btn-xs"
+                        onClick={() => {
+                          const next: Record<string, boolean> = {}
+                          for (const g of layout.goals) next[g.goal.id] = false
+                          setGanttExpanded(next)
+                        }}
+                      >{t('ganttCollapseAll')}</button>
+                    </div>
+                  </div>
+                  <div className="dsh-taskm-gantt-head-cols" style={{ gridTemplateColumns: `repeat(${gantt.columns.length}, minmax(0, 1fr))` }}>
+                    {gantt.columns.map((c) => (
+                      <div key={c.index} className={c.isFinal ? 'dsh-taskm-gantt-head-col is-final' : 'dsh-taskm-gantt-head-col'}>{c.label}</div>
+                    ))}
+                  </div>
+                </div>
+                <div className="dsh-taskm-gantt-rows">
+                  <svg
+                    className="dsh-taskm-gantt-svg"
+                    viewBox={`0 0 1000 ${gantt.totalHeight}`}
+                    preserveAspectRatio="none"
+                    style={{ height: `${gantt.totalHeight}px` }}
+                    aria-hidden="true"
+                  >
+                    {gantt.connectors.map((cn) => (
+                      <path
+                        key={cn.id}
+                        d={cn.pathD}
+                        className={cn.kind === 'rework' ? 'dsh-taskm-gantt-edge is-rework' : 'dsh-taskm-gantt-edge'}
+                        data-edge-kind={cn.kind === 'rework' ? 'rework' : 'normal'}
+                        fill="none"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    ))}
+                  </svg>
+                  {gantt.rows.map((row) => {
+                    if (row.kind === 'goal') {
+                      const g = row.goal
+                      const isLive = g.runningCount > 0
+                      const isTesting = g.activePhase === 'testing'
+                      const devW = g.status === 'draft' || g.status === 'blocked' ? 0 : Math.max(28, Math.min(54, Math.round(g.progressPct * 0.54)))
+                      const testW = isTesting || g.status === 'paused' ? 28 : (g.doneCount === g.totalCount && g.totalCount > 0 ? 24 : 0)
+                      const accW = g.status === 'accepted' || g.status === 'rejected' ? 22 : 0
+                      const remW = Math.max(0, 100 - devW - testW - accW)
+                      return (
+                        <div
+                          key={`gg-${g.goal.id}`}
+                          className="dsh-taskm-gantt-row is-goal"
+                          data-gantt-goal={g.goal.id}
+                          data-goal-circle={g.goal.id}
+                          data-goal-status={g.status}
+                          data-goal-phase={g.activePhase}
+                          style={{ height: `${GANTT_ROW_H}px` }}
+                          onClick={() => setActiveGoalId(g.goal.id)}
+                        >
+                          <div className="dsh-taskm-gantt-left">
+                            <button
+                              type="button"
+                              className="dsh-taskm-gantt-toggle"
+                              data-gantt-toggle={g.goal.id}
+                              aria-expanded={row.expanded}
+                              onClick={(ev) => {
+                                ev.stopPropagation()
+                                setGanttExpanded((prev) => ({ ...prev, [g.goal.id]: !row.expanded }))
+                              }}
+                            >{row.expanded ? '▾' : '▸'}</button>
+                            {g.goal.batch ? <span className="dsh-taskm-pill">{g.goal.batch}</span> : null}
+                            <span className="dsh-taskm-gantt-name" title={g.goal.title}>{g.goal.title}</span>
+                            <span className="dsh-taskm-goal-badge" data-goal-status={g.status} data-goal-phase={isLive && isTesting ? 'testing' : undefined}>
+                              {isLive && isTesting ? `${t('phaseTesting')}${g.testRound > 0 ? ` #${g.testRound}` : ''}` : goalStatusLabel(t, g.status)}
+                            </span>
+                          </div>
+                          <div className="dsh-taskm-gantt-track">
+                            <div className="dsh-taskm-gantt-guides" style={{ gridTemplateColumns: `repeat(${gantt.columns.length}, minmax(0, 1fr))` }}>
+                              {gantt.columns.map((c) => <div key={c.index} className="dsh-taskm-gantt-guide" />)}
+                            </div>
+                            {gantt.gateLines.map((gl) => (
+                              <div key={gl.id} className={`dsh-taskm-gantt-vline${gl.blocking ? ' is-hard' : ''}${gl.rejected ? ' is-rejected' : ''}`} style={{ left: `${gl.xPct.toFixed(2)}%` }} />
+                            ))}
+                            <div className="dsh-taskm-gantt-bar" style={{ left: `${row.leftPct.toFixed(2)}%`, width: `${row.widthPct.toFixed(2)}%` }} title={g.stageText}>
+                              {devW > 0 ? <span className="dsh-taskm-gantt-seg is-dev" style={{ width: `${devW}%` }}>{`${t('pillDev')} ${g.doneCount}/${g.totalCount}`}</span> : null}
+                              {testW > 0 ? <span className="dsh-taskm-gantt-seg is-test" style={{ width: `${testW}%` }}>{`${t('pillTest')}${g.testRound > 0 ? ` #${g.testRound}` : ''}`}</span> : null}
+                              {g.status === 'accepted' ? <span className="dsh-taskm-gantt-seg is-done" style={{ width: `${accW}%` }}>{`✓`}</span> : null}
+                              {g.status === 'rejected' ? <span className="dsh-taskm-gantt-seg is-rework" style={{ width: `${accW}%` }}>{`↩ ${t('pillRework')}`}</span> : null}
+                              {remW > 0 ? <span className="dsh-taskm-gantt-seg is-idle" style={{ width: `${remW}%` }}>{devW === 0 ? goalStatusLabel(t, g.status) : ''}</span> : null}
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    }
+                    if (row.kind === 'task') {
+                      const task = row.task
+                      const tl = task.phase === 'testing' && task.testSessionId ? timeline[task.testSessionId] : (task.execSessionId ? timeline[task.execSessionId] : undefined)
+                      const segKind = task.status === 'done' ? 'is-done' : (task.status === 'paused' || task.status === 'failed' ? 'is-rework' : (task.phase === 'testing' ? 'is-test' : (task.status === 'running' ? 'is-dev' : 'is-idle')))
+                      const taskBarText = tl?.currentStep ?? (task.status === 'done' ? `✓ ${statusLabel(t, task.status)}` : (task.phase === 'testing' ? `${t('phaseTesting')}${task.testRound ? ` #${task.testRound}` : ''}` : statusLabel(t, task.status)))
+                      return (
+                        <div
+                          key={`gt-${task.id}`}
+                          className="dsh-taskm-gantt-row is-task"
+                          data-gantt-task={task.id}
+                          style={{ height: `${GANTT_ROW_H}px` }}
+                          onClick={() => onSelectTask(task.id)}
+                        >
+                          <div className="dsh-taskm-gantt-left is-child">
+                            <span className="dsh-taskm-gantt-dot" data-status={task.phase === 'testing' && task.status === 'running' ? 'testing' : task.status} />
+                            <span className="dsh-taskm-gantt-name" title={task.title}>{task.title}</span>
+                            {task.model ? <span className="dsh-taskm-pill" title={task.model}>{shortModelName(task.model)}</span> : null}
+                            {task.testSessionId && task.phase === 'testing' ? (
+                              <button type="button" className="dsh-taskm-btn dsh-taskm-btn-xs" onClick={(ev) => { ev.stopPropagation(); onOpenSession(task.testSessionId!) }}>{t('openTest')}</button>
+                            ) : task.execSessionId ? (
+                              <button type="button" className="dsh-taskm-btn dsh-taskm-btn-xs" onClick={(ev) => { ev.stopPropagation(); onOpenSession(task.execSessionId!) }}>{t('openExec')}</button>
+                            ) : null}
+                          </div>
+                          <div className="dsh-taskm-gantt-track">
+                            <div className="dsh-taskm-gantt-guides" style={{ gridTemplateColumns: `repeat(${gantt.columns.length}, minmax(0, 1fr))` }}>
+                              {gantt.columns.map((c) => <div key={c.index} className="dsh-taskm-gantt-guide" />)}
+                            </div>
+                            {gantt.gateLines.map((gl) => (
+                              <div key={gl.id} className={`dsh-taskm-gantt-vline${gl.blocking ? ' is-hard' : ''}${gl.rejected ? ' is-rejected' : ''}`} style={{ left: `${gl.xPct.toFixed(2)}%` }} />
+                            ))}
+                            <div className="dsh-taskm-gantt-bar is-task" style={{ left: `${row.leftPct.toFixed(2)}%`, width: `${row.widthPct.toFixed(2)}%` }} title={taskBarText}>
+                              <span className={`dsh-taskm-gantt-seg ${segKind}`} style={{ width: '100%' }}>{truncate(taskBarText, 24)}</span>
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    }
+                    const gt = row.gate
+                    const gState = gateVisualState(gt)
+                    return (
+                      <div
+                        key={`gm-${gt.gate.id}`}
+                        className="dsh-taskm-gantt-row is-gate"
+                        data-gantt-gate={gt.gate.id}
+                        data-gate-circle={gt.gate.id}
+                        data-gate-state={gState}
+                        data-acceptance-state={gt.acceptanceState}
+                        data-gate-ready={gt.readyGoalIds.length}
+                        style={{ height: `${GANTT_ROW_H}px` }}
+                        onClick={() => { setActiveGateId(gt.gate.id); setRejectTargetGoal(null) }}
+                      >
+                        <div className="dsh-taskm-gantt-left">
+                          <span className="dsh-taskm-pill" data-gate-kind={gt.gate.blocking ? 'hard' : 'soft'}>{gt.gate.blocking ? t('gateHard') : t('gateSoft')}</span>
+                          <span className="dsh-taskm-gantt-name" title={gt.gate.title}>{gt.gate.title}</span>
+                          <span className="dsh-taskm-goal-badge" data-gate-state={gState}>{gateStateBadgeLabel(gt, gState)}</span>
+                          {gt.acceptanceSessionId ? (
+                            <button type="button" className="dsh-taskm-btn dsh-taskm-btn-xs" onClick={(ev) => { ev.stopPropagation(); onOpenSession(gt.acceptanceSessionId!) }}>{t('openAcceptance')}</button>
+                          ) : null}
+                        </div>
+                        <div className="dsh-taskm-gantt-track">
+                          <div className="dsh-taskm-gantt-guides" style={{ gridTemplateColumns: `repeat(${gantt.columns.length}, minmax(0, 1fr))` }}>
+                            {gantt.columns.map((c) => <div key={c.index} className="dsh-taskm-gantt-guide" />)}
+                          </div>
+                          {gantt.gateLines.map((gl) => (
+                            <div key={gl.id} className={`dsh-taskm-gantt-vline${gl.blocking ? ' is-hard' : ''}${gl.rejected ? ' is-rejected' : ''}`} style={{ left: `${gl.xPct.toFixed(2)}%` }} />
+                          ))}
+                          <div className="dsh-taskm-gantt-milestone" style={{ left: `${row.xPct.toFixed(2)}%` }} title={gt.acceptanceStageText}>
+                            <span className={`dsh-taskm-gantt-diamond${gt.gate.blocking ? ' is-hard' : ''}`} data-gate-state={gState} />
+                            <span className="dsh-taskm-gantt-milestone-lbl">{truncate(gt.acceptanceStageText, 24)}</span>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </section>
-
+      {graphMode === 'metro' ? (
       <section className="dsh-taskm-chart-panel" data-progress-chart="" aria-label={t('progressChartTitle')}>
         <div className="dsh-taskm-chart-head">
           <h3 className="dsh-taskm-section-title">{t('progressChartTitle')}</h3>
@@ -625,6 +912,7 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
           </div>
         ) : null}
       </section>
+      ) : null}
 
       {activeGoal ? (
         <div className="dsh-taskm-scrim" onClick={(e) => { if (e.target === e.currentTarget) setActiveGoalId(null) }}>

@@ -47,7 +47,7 @@ import {
   type ProjectGraph,
   type TaskRecord,
 } from '../src/client/model.ts'
-import { computeProjectGraphLayout } from '../src/client/graph-layout.ts'
+import { computeGanttPlan, computeMetroLayout, computeProjectGraphLayout } from '../src/client/graph-layout.ts'
 
 function makeSummary(id: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -577,5 +577,43 @@ describe('Project DAG layout, official Timeline projection, and model escalation
     const present = layout.goals.find((g) => g.goal.id === 'g-present')!
     expect(present.status).toBe('empty')
     expect(present.stageText).toBe('stageEmpty')
+  })
+
+  it('computes deterministic Metro Circuit tracks (chaining deps on same rail, parallel roots on new rails, rework bypass) and Gantt plan', () => {
+    const graph: ProjectGraph = {
+      project: '/p/mg',
+      goals: [
+        { id: 'g-base', title: '工程基座', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'g-branch', title: '并行支线', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
+        { id: 'g-slice', title: '核心切片', batch: '第2批', dependsOn: ['g-base'], finalized: true, paused: false, order: 3, createdAt: 1, updatedAt: 1 },
+      ],
+      gates: [
+        { id: 'gate-soft', title: '阶段1软验收', goalIds: ['g-base'], blocking: false, decisions: { 'g-base': { verdict: 'rejected', at: 20, note: '补单测' } }, acceptanceState: 'rejected', acceptanceRound: 2, order: 1, createdAt: 1, updatedAt: 20 },
+        { id: 'gate-final', title: '终验硬门控', goalIds: ['g-base', 'g-slice'], blocking: true, decisions: {}, order: 2, createdAt: 1, updatedAt: 1 },
+      ],
+      updatedAt: 20,
+    }
+    const tasks = [
+      makeTask({ id: 't-1', goalId: 'g-base', status: 'running', phase: 'testing', testRound: 2, project: '/p/mg', directory: '/p/mg' }),
+      makeTask({ id: 't-2', goalId: 'g-branch', status: 'done', project: '/p/mg', directory: '/p/mg' }),
+      makeTask({ id: 't-3', goalId: 'g-slice', status: 'queued', project: '/p/mg', directory: '/p/mg' }),
+    ]
+    const layout = computeProjectGraphLayout(graph, tasks, {})
+    const metro = computeMetroLayout(layout)
+    expect(metro.trackCount).toBe(2)
+    expect(metro.goalPos.get('g-base')?.track).toBe(0)
+    expect(metro.goalPos.get('g-slice')?.track).toBe(0)
+    expect(metro.goalPos.get('g-branch')?.track).toBe(1)
+    const rw = metro.edges.find((e) => e.kind === 'rework')
+    expect(rw).toBeDefined()
+    expect(rw?.labelY).toBeGreaterThan(metro.goalPos.get('g-branch')!.y)
+
+    const gantt = computeGanttPlan(layout, { 'g-base': true, 'g-branch': false })
+    expect(gantt.columns).toHaveLength(3)
+    expect(gantt.rows.some((r) => r.kind === 'task' && r.task.id === 't-1')).toBe(true)
+    expect(gantt.rows.some((r) => r.kind === 'task' && r.task.id === 't-2')).toBe(false)
+    expect(gantt.gateLines).toHaveLength(2)
+    expect(gantt.connectors.some((c) => c.kind === 'dep')).toBe(true)
+    expect(gantt.connectors.some((c) => c.kind === 'rework')).toBe(true)
   })
 })

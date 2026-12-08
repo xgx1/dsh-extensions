@@ -222,6 +222,10 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     pillAccepting: '验收中', pillGuideReady: '文档就绪', pillAccRejected: '打回测试', pillAccBlocked: '验收阻塞',
     stageTestingNoTl: '独立测试会话运行中', stageAcceptingNoTl: '验收会话逐模块冒烟中', stageGuideReady: '人工测试文档已就绪 · 待你验收',
     chartGatesTitle: '验收会话与门控实时进度', openManualGuide: '查看文档 / 验收',
+    graphModeMetro: '地铁轨道', graphModeGantt: '依赖甘特',
+    ganttTreeCol: '目标 / 子任务 / 门控', ganttStageFinal: '终验门控',
+    ganttExpandAll: '全展开', ganttCollapseAll: '全收起', ganttStagePrefix: '阶段',
+    metroRailMain: '主干轨', metroRailBranch: '支线',
   },
   en: {
     sideLabel: 'Task Manager', navLabel: 'Session Task Bar', groupWaiting: 'Waiting', groupRunning: 'Running',
@@ -300,6 +304,10 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     pillAccepting: 'Accepting', pillGuideReady: 'Guide Ready', pillAccRejected: 'To Test', pillAccBlocked: 'Blocked',
     stageTestingNoTl: 'Test session verifying', stageAcceptingNoTl: 'Acceptance session smoke-checking', stageGuideReady: 'Manual guide ready · Awaiting review',
     chartGatesTitle: 'Live Acceptance Sessions & Gates', openManualGuide: 'Guide / Accept',
+    graphModeMetro: 'Metro Map', graphModeGantt: 'Pipeline Gantt',
+    ganttTreeCol: 'Goals / Tasks / Gates', ganttStageFinal: 'Final Gate',
+    ganttExpandAll: 'Expand All', ganttCollapseAll: 'Collapse All', ganttStagePrefix: 'Stage',
+    metroRailMain: 'Main Rail', metroRailBranch: 'Branch',
   },
 }
 
