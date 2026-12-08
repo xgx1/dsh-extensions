@@ -34,9 +34,6 @@
 [submodule "skills/dietrichgebert-ponytail"]
 	path = skills/dietrichgebert-ponytail
 	url = https://github.com/xgx1/ponytail.git
-[submodule "vendor/billion-context"]
-	path = vendor/billion-context
-	url = https://github.com/xgx1/billion-context.git
 [submodule "vendor/OpenViking"]
 	path = vendor/OpenViking
 	url = https://github.com/xgx1/OpenViking.git
