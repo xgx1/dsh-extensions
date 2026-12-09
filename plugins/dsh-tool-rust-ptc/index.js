@@ -52,6 +52,9 @@ function describe(step, result) {
 }
 
 export function apply(ctx) {
+  // 预设是"加"不是"减"：宿主在 root scope 注册的全部工具都会继承到本会话。
+  // allow: [] 把继承工具全关掉，只留本 scope 自己的 run_rust（includeScoped 默认关）。
+  ctx.tools.restrict({ allow: [] })
   ctx.tools.register({
     name: TOOL_NAME,
     description:
