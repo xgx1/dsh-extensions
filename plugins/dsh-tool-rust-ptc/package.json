@@ -1,0 +1,16 @@
+{
+  "name": "dsh-tool-rust-ptc",
+  "version": "0.1.0",
+  "description": "空白预设的唯一工具：编译并运行一段模型编写的 Rust 程序（文件批量操作 + 跑程序都在这一段里），不含任何其它工具、技能或提示词",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md"
+  ],
+  "license": "Apache-2.0"
+}
