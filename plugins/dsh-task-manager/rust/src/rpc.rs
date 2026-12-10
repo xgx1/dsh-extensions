@@ -379,6 +379,15 @@ struct ModelCatalogResponse {
     models: Vec<crate::models::ModelCatalogEntry>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectModelResponse {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
 impl HostBridge for RpcHostBridge {
     fn create_session(&self, req: CreateSessionRequest) -> BoxFuture<'_, Result<CreateSessionResponse>> {
         Box::pin(async move { self.client.call_host("createSession", &req).await })
@@ -457,7 +466,7 @@ impl HostBridge for RpcHostBridge {
         model: String,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let _: IgnoredAny = self
+            let res: SelectModelResponse = self
                 .client
                 .call_host(
                     "selectModel",
@@ -468,6 +477,12 @@ impl HostBridge for RpcHostBridge {
                     },
                 )
                 .await?;
+            if !res.ok {
+                return Err(OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    res.error.unwrap_or_else(|| "the host refused to apply the model".into()),
+                ));
+            }
             Ok(())
         })
     }

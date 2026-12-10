@@ -407,7 +407,8 @@ describe('host-bridge (8 frozen callbacks)', () => {
         's-exec': { treeTitle: 'Build VR', done: 1, total: 2, currentStep: 'Wire camera', currentStatus: 'active' },
       },
     })
-    await bridge('selectModel', { sessionId: 's-exec', provider: 'nvidia-nim', model: 'moonshotai/kimi-k3.1-pro' })
+    await expect(bridge('selectModel', { sessionId: 's-exec', provider: 'nvidia-nim', model: 'moonshotai/kimi-k3.1-pro' }))
+      .resolves.toEqual({ ok: true })
     expect(selectedCalls).toEqual([{ sessionId: 's-exec', provider: 'nvidia-nim', model: 'moonshotai/kimi-k3.1-pro' }])
     await expect(bridge('listModelCatalog', {})).resolves.toEqual({
       models: [

@@ -329,13 +329,15 @@ export function createHostBridge(services: HostServices): (method: string, param
         const sessionId = nonEmpty(p['sessionId'])
         const provider = nonEmpty(p['provider'])
         const model = nonEmpty(p['model'])
-        if (controller?.selectModel === undefined || !sessionId || !provider || !model) return {}
+        if (controller?.selectModel === undefined) return { ok: false, error: 'this host cannot select a session model' }
+        if (!sessionId || !provider || !model) return { ok: false, error: 'sessionId, provider and model are required' }
         try {
           await controller.selectModel({ sessionId, provider, model })
-        } catch {
-          // Non-fatal: keep task running with host default model if selection fails.
+          return { ok: true }
+        } catch (error) {
+          // The task keeps running on the host default; the caller records that in model_history.
+          return { ok: false, error: error instanceof Error ? error.message : String(error) }
         }
-        return {}
       }
       case 'listModelCatalog': {
         const controller = services.modelController?.()

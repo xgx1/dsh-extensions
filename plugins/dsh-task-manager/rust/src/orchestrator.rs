@@ -507,14 +507,45 @@ impl TaskManagerEngine {
         Ok(normalized)
     }
 
-    async fn apply_session_model(&self, session_id: &str, route: &str) -> bool {
-        let Some((provider, model)) = split_model_route(route) else {
-            return false;
-        };
+    async fn apply_session_model(&self, session_id: &str, route: &str) -> Result<()> {
+        let (provider, model) = split_model_route(route).ok_or_else(|| {
+            OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid model route {route:?}; expected provider/model"),
+            )
+        })?;
         self.bridge
             .select_model(session_id.to_string(), provider.to_string(), model.to_string())
             .await
-            .is_ok()
+    }
+
+    /// Apply a route to a live session and fold the outcome into the model_history reason,
+    /// so a model that never took effect shows up instead of silently running on the default.
+    async fn apply_model_reason(&self, session_id: &str, route: &str, reason: String) -> String {
+        match self.apply_session_model(session_id, route).await {
+            Ok(()) => reason,
+            Err(err) => format!("{reason}（模型未生效：{}）", err.message),
+        }
+    }
+
+    /// Canonicalize a provider/model route and reject one the host no longer offers.
+    /// An empty catalog means the host cannot answer, which never blocks the caller.
+    async fn check_model_route(&self, raw: &str) -> Result<String> {
+        let (provider, model) = split_model_route(raw).ok_or_else(|| {
+            OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid model route {raw:?}; expected provider/model"),
+            )
+        })?;
+        let route = format!("{provider}/{model}");
+        let catalog = self.bridge.list_model_catalog().await.unwrap_or_default();
+        if !catalog.is_empty() && !catalog.iter().any(|entry| entry.route == route) {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("model route {route:?} is not offered by this host; pick one from availableModels"),
+            ));
+        }
+        Ok(route)
     }
 
     fn resolve_initial_model(&self, task: &TaskRecord) -> (Option<String>, u32) {
@@ -869,6 +900,14 @@ impl TaskManagerEngine {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| auto_title(content));
+        // Only an explicit model under AI auto-select is honored, and never one the host no longer
+        // offers: a dead route silently falls back to the host default.
+        let model = match input.model {
+            Some(raw) if self.store.load_routing().unwrap_or_default().ai_auto_select => {
+                Some(self.check_model_route(&raw).await?)
+            }
+            _ => None,
+        };
         let task = TaskRecord {
             id: uuid::Uuid::new_v4().to_string(),
             title,
@@ -896,14 +935,7 @@ impl TaskManagerEngine {
                 .filter_map(trim_opt)
                 .collect(),
             pause_reason: None,
-            model: {
-                let routing = self.store.load_routing().unwrap_or_default();
-                if routing.ai_auto_select {
-                    input.model.and_then(|m| split_model_route(&m).map(|(p, id)| format!("{p}/{id}")))
-                } else {
-                    None
-                }
-            },
+            model,
             escalation_index: 0,
             model_history: Vec::new(),
             needs_review: input.needs_review.unwrap_or(false),
@@ -1016,9 +1048,10 @@ impl TaskManagerEngine {
         };
 
         let (chosen_model, chosen_idx) = self.resolve_initial_model(&task);
-        if let Some(route) = chosen_model.as_deref() {
-            let _ = self.apply_session_model(&created.session_id, route).await;
-        }
+        let model_reason = match chosen_model.as_deref() {
+            Some(route) => self.apply_model_reason(&created.session_id, route, "首次执行".into()).await,
+            None => "首次执行".to_string(),
+        };
 
         let mut prospective = task.clone();
         prospective.run_mode = run_mode;
@@ -1059,7 +1092,7 @@ impl TaskManagerEngine {
                 if t.model_history.is_empty() {
                     t.model_history.push(ModelAttempt {
                         model: m.clone(),
-                        reason: "首次执行".into(),
+                        reason: model_reason.clone(),
                         at: now_ms(),
                     });
                 }
@@ -1474,8 +1507,9 @@ impl TaskManagerEngine {
                 let escalated_route = next.as_ref().map(|(m, _)| m.clone());
                 let next_idx = next.as_ref().map(|(_, i)| *i).unwrap_or(task.escalation_index);
                 if let Some(exec_sid) = task.exec_session_id.as_deref() {
+                    let mut rework_reason = format!("检查打回升级返工：{feedback}");
                     if let Some(route) = escalated_route.as_deref() {
-                        let _ = self.apply_session_model(exec_sid, route).await;
+                        rework_reason = self.apply_model_reason(exec_sid, route, rework_reason).await;
                     }
                     let brief = briefs::rejection_rework_brief(
                         &task,
@@ -1500,7 +1534,7 @@ impl TaskManagerEngine {
                             t.model = Some(m.clone());
                             t.model_history.push(ModelAttempt {
                                 model: m.clone(),
-                                reason: format!("检查打回升级返工：{feedback}"),
+                                reason: rework_reason.clone(),
                                 at: now_ms(),
                             });
                         }
@@ -1975,6 +2009,13 @@ impl TaskManagerEngine {
                     for t in proj_tasks.values_mut() {
                         t.depends_on.retain(|d| d != &rm_id);
                     }
+                }
+            }
+
+            // 6.5 Reject per-task model routes the host does not offer before any mutation.
+            for t_in in &input.upsert_tasks {
+                if let Some(raw) = t_in.model.as_deref() {
+                    self.check_model_route(raw).await?;
                 }
             }
 
@@ -2547,8 +2588,9 @@ impl TaskManagerEngine {
                     escalated_model = next.as_ref().map(|(m, _)| m.clone());
                     let next_idx = next.as_ref().map(|(_, i)| *i).unwrap_or(task.escalation_index);
                     if let Some(exec_sid) = task.exec_session_id.as_deref() {
+                        let mut gate_reason = format!("验收圈「{gate_title}」打回升级：{note}");
                         if let Some(route) = escalated_model.as_deref() {
-                            let _ = self.apply_session_model(exec_sid, route).await;
+                            gate_reason = self.apply_model_reason(exec_sid, route, gate_reason).await;
                         }
                         let brief = briefs::rejection_rework_brief(
                             &task,
@@ -2574,7 +2616,7 @@ impl TaskManagerEngine {
                                 t.model = Some(m.clone());
                                 t.model_history.push(ModelAttempt {
                                     model: m.clone(),
-                                    reason: format!("验收圈「{gate_title}」打回升级：{note}"),
+                                    reason: gate_reason.clone(),
                                     at: now_ms(),
                                 });
                             }
@@ -3223,6 +3265,8 @@ mod tests {
         fail_deliver: Mutex<Option<ErrorCode>>,
         probe_map: Mutex<HashMap<String, ProbeSessionResponse>>,
         goal_map: Mutex<HashMap<String, Option<String>>>,
+        catalog: Mutex<Vec<ModelCatalogEntry>>,
+        fail_select_model: Mutex<Option<ErrorCode>>,
     }
 
     impl Default for MockBridge {
@@ -3238,6 +3282,8 @@ mod tests {
                 fail_deliver: Mutex::new(None),
                 probe_map: Mutex::new(HashMap::new()),
                 goal_map: Mutex::new(HashMap::new()),
+                catalog: Mutex::new(Vec::new()),
+                fail_select_model: Mutex::new(None),
             }
         }
     }
@@ -3302,6 +3348,19 @@ mod tests {
 
         fn list_archived_sessions(&self) -> BoxFuture<'_, Result<Vec<String>>> {
             Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn select_model(&self, _session_id: String, _provider: String, _model: String) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                match *self.fail_select_model.lock().unwrap() {
+                    Some(code) => Err(OrchestratorError::new(code, "host refused the model")),
+                    None => Ok(()),
+                }
+            })
+        }
+
+        fn list_model_catalog(&self) -> BoxFuture<'_, Result<Vec<ModelCatalogEntry>>> {
+            Box::pin(async move { Ok(self.catalog.lock().unwrap().clone()) })
         }
 
         fn get_goal_phase(&self, session_id: String) -> BoxFuture<'_, Result<Option<String>>> {
@@ -3430,6 +3489,91 @@ mod tests {
         let again = engine.start_execution(&task.id, None).await.unwrap();
         assert!(again.reused);
         assert_eq!(again.session_id, started.session_id);
+    }
+
+    fn model_entry(route: &str) -> ModelCatalogEntry {
+        let (provider, model) = split_model_route(route).unwrap();
+        ModelCatalogEntry {
+            route: route.to_string(),
+            provider: provider.to_string(),
+            model: model.to_string(),
+            name: model.to_string(),
+            provider_name: provider.to_string(),
+        }
+    }
+
+    fn per_task_input(project: &str, model: Option<&str>) -> CreateTaskInput {
+        CreateTaskInput {
+            title: None,
+            content: "实现接口".into(),
+            project: project.to_string(),
+            run_mode: Some(RunMode::Cwd),
+            needs_review: None,
+            goal_id: None,
+            batch: None,
+            depends_on: Vec::new(),
+            model: model.map(ToString::to_string),
+            start_now: false,
+            source: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn per_task_model_route_must_be_in_the_host_catalog() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("catalog");
+        let path = proj.to_string_lossy().to_string();
+
+        // An empty catalog means the host cannot answer, so the write is allowed.
+        let unknown = engine
+            .create_task(per_task_input(&path, Some("ghost/some-model")), None)
+            .await
+            .unwrap();
+        assert_eq!(unknown.model.as_deref(), Some("ghost/some-model"));
+
+        // With a real catalog a route it does not list is rejected instead of stored.
+        *bridge.catalog.lock().unwrap() = vec![model_entry("sensenova/deepseek-flash")];
+        let err = engine
+            .create_task(per_task_input(&path, Some("ghost/some-model")), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+
+        let ok = engine
+            .create_task(per_task_input(&path, Some(" sensenova/deepseek-flash ")), None)
+            .await
+            .unwrap();
+        assert_eq!(ok.model.as_deref(), Some("sensenova/deepseek-flash"));
+    }
+
+    #[tokio::test]
+    async fn refused_model_is_recorded_in_the_task_history() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("refused");
+        *bridge.catalog.lock().unwrap() = vec![model_entry("sensenova/deepseek-flash")];
+        let task = engine
+            .create_task(
+            per_task_input(&proj.to_string_lossy(), Some("sensenova/deepseek-flash")),
+            None,
+        )
+        .await
+        .unwrap();
+
+        *bridge.fail_select_model.lock().unwrap() = Some(ErrorCode::InternalError);
+        let started = engine.start_execution(&task.id, None).await.unwrap();
+        let reason = started.task.model_history.first().unwrap().reason.clone();
+        assert!(reason.contains("模型未生效"), "reason: {reason}");
+
+        *bridge.fail_select_model.lock().unwrap() = None;
+        let clean = engine
+            .create_task(
+            per_task_input(&proj.to_string_lossy(), Some("sensenova/deepseek-flash")),
+            None,
+        )
+        .await
+        .unwrap();
+        let started = engine.start_execution(&clean.id, None).await.unwrap();
+        assert_eq!(started.task.model_history.first().unwrap().reason, "首次执行");
     }
 
     #[tokio::test]
