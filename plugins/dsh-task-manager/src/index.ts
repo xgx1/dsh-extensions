@@ -490,31 +490,10 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
   ctx.effect(() => () => lease.release(), 'task-manager: core lease')
 
   let routes: string[] = []
-  try {
-    const res = await core.call<{ routes?: string[] } | string[]>('http.routes', {})
-    routes = Array.isArray(res) ? res : (Array.isArray(res?.routes) ? res.routes : [])
-  } catch {
-    routes = []
-  }
-
   let registered = false
-  const registerRoutes = (): void => {
-    if (registered) return
-    const webServer = (ctx.get('webServer') ?? ctx.get('httpServer')) as
-      | { register(route: { kind: 'exact'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }): () => void }
-      | undefined
-    if (webServer === undefined) return
-    registered = true
-    const handle = forwarder(core, (detail) => logError(ctx, detail))
-    for (const path of routes) {
-      ctx.effect(() => webServer.register({ kind: 'exact', path, handler: handle }), `task-manager: ${path}`)
-    }
-  }
-  registerRoutes()
-  ctx.inject(['webServer'], registerRoutes)
-
-  const reconcilePath = routes.find((path) => path.endsWith('/reconcile'))
-  if (reconcilePath !== undefined) {
+  const startReconcile = (): void => {
+    const reconcilePath = routes.find((path) => path.endsWith('/reconcile'))
+    if (reconcilePath === undefined) return
     ctx.effect(() => {
       const timer = setInterval(() => {
         void core
@@ -532,6 +511,32 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
       return () => clearInterval(timer)
     }, 'task-manager: reconcile timer')
   }
+  const registerRoutes = (): void => {
+    if (registered || routes.length === 0) return
+    const webServer = (ctx.get('webServer') ?? ctx.get('httpServer')) as
+      | { register(route: { kind: 'exact'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }): () => void }
+      | undefined
+    if (webServer === undefined) return
+    registered = true
+    const handle = forwarder(core, (detail) => logError(ctx, detail))
+    for (const path of routes) {
+      ctx.effect(() => webServer.register({ kind: 'exact', path, handler: handle }), `task-manager: ${path}`)
+    }
+    startReconcile()
+  }
+  ctx.inject(['webServer'], registerRoutes)
+  // The core shares one state db with the other instances and can answer http.routes well past the 5s RPC timeout; without a retry the routes never land and the panel 404s.
+  const loadRoutes = async (attempt: number): Promise<void> => {
+    try {
+      const res = await core.call<{ routes?: string[] } | string[]>('http.routes', {})
+      routes = Array.isArray(res) ? res : (Array.isArray(res?.routes) ? res.routes : [])
+    } catch {
+      routes = []
+    }
+    registerRoutes()
+    if (!registered && attempt < 30) setTimeout(() => { void loadRoutes(attempt + 1) }, 1_000)
+  }
+  void loadRoutes(0)
 
   // Interrupted-session resume hooks (turn tracking + appReady serial cold-resume sweep).
   ctx.effect(() => {
