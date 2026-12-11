@@ -1,0 +1,6 @@
+# dsh-key-pool bundle patch: 把插件行插进 web profile 的 roster。
+# host 半边（exports "."）是空载入壳；package.json 的 dsh.client 声明让浏览器半边
+# （exports "./client"）在 Web GUI 里加载，注册侧边栏「API 池」入口与主面板。
+- insert:
+    - id: dsh-key-pool
+      name: 'dsh-key-pool'

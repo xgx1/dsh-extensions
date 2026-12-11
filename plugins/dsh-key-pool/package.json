@@ -1,0 +1,28 @@
+{
+  "name": "dsh-key-pool",
+  "version": "0.1.0",
+  "description": "DSH 侧边栏「API 池」面板：显示本地 auto-router（127.0.0.1:5099）里每个账号池的并发占用、冷却、思考档与上游额度读数",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": { "default": "./lib/index.js" },
+    "./client": { "default": "./lib/client.js" },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-sidebar"] }
+  },
+  "files": ["lib", "src", "cordis.patch.yml", "README.md"],
+  "license": "Apache-2.0",
+  "scripts": { "build": "tsdown", "typecheck": "tsc --noEmit --pretty false" },
+  "peerDependencies": { "react": "~18.3.1" },
+  "devDependencies": {
+    "@types/node": "~22.20.0",
+    "@types/react": "~18.3.1",
+    "react": "~18.3.1",
+    "react-dom": "~18.3.1",
+    "tsdown": "0.22.2",
+    "typescript": "~5.7.2"
+  }
+}
