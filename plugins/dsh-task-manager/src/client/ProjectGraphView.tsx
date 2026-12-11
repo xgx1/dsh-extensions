@@ -672,16 +672,17 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
   }, [onClose])
 
   const applyRecommended = (): void => {
-    const allowedProviders = new Set(['sensenova', 'nvidia-nim', 'agy-acp'])
+    const allowedProviders = new Set(['auto-router', 'sensenova', 'nvidia-nim', 'agy-acp'])
     const working = availableModels.filter((m) => allowedProviders.has(m.provider))
     const has = (route: string): boolean => working.some((m) => m.route === route)
+    const auto = working.find((m) => m.provider === 'auto-router')?.route
     const ds = has('sensenova/deepseek-flash') ? 'sensenova/deepseek-flash' : (working.find((m) => m.provider === 'sensenova')?.route ?? 'sensenova/deepseek-flash')
     const kimi = working.find((m) => m.provider === 'nvidia-nim')?.route ?? 'nvidia-nim/moonshotai/kimi-k3.1-pro'
     const preferredAgy = ['agy-acp/claude-sonnet-5-5', 'agy-acp/gemini-4-neon', 'agy-acp/claude-opus-5-5']
     const agyPicked = preferredAgy.filter(has)
     const agyFallback = agyPicked.length > 0 ? agyPicked : working.filter((m) => m.provider === 'agy-acp').slice(0, 3).map((m) => m.route)
-    const next = Array.from(new Set([ds, kimi, ...agyFallback]))
-    setManagerModel(ds)
+    const next = Array.from(new Set([auto, ds, kimi, ...agyFallback].filter((r): r is string => typeof r === 'string')))
+    setManagerModel(auto ?? ds)
     setAiAutoSelect(true)
     setLadder(next)
   }
