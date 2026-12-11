@@ -117,6 +117,16 @@ export function apply(ctx) {
   // prepend 让本监听排在这个事件的最外层，先跑完其它监听（它们把上下文拼进 messages），再统一过滤；
   // 运行时上下文由服务自己按 scope 收口，否则它由 step() 在 messages 之外单独写入，过滤不掉。
   ctx.systemPrompt.suppressRuntimeContext()
+  // 可选上下文 suppression 能收掉，但 working-directory:current 标了 required（宿主那份），抑制不掉；
+  // 用同名 scoped 提供者影子覆盖它、返回空文本（空文本在 renderContextSections 里直接丢弃），
+  // 否则它会在 step() 里绕开 messages 单独写进会话。
+  // shortcut: 只挡这一个 required 上下文，宿主再加别的 required 上下文要同步加一条。
+  ctx.systemPrompt.context({
+    name: 'working-directory:current',
+    order: ctx.systemPrompt.getContextOrder('WORKING_DIRECTORY'),
+    required: true,
+    text: () => '',
+  })
   ctx.on('agent/pre-step', async (_payload, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
