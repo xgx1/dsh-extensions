@@ -52,9 +52,6 @@ function describe(step, result) {
 }
 
 export function apply(ctx) {
-  // 预设是"加"不是"减"：宿主在 root scope 注册的全部工具都会继承到本会话。
-  // allow: [] 把继承工具全关掉，只留本 scope 自己的 run_rust（includeScoped 默认关）。
-  ctx.tools.restrict({ allow: [] })
   ctx.tools.register({
     name: TOOL_NAME,
     description:
@@ -106,4 +103,7 @@ export function apply(ctx) {
       return { text: `${describe('run', run)}\n${run.text}` }
     },
   })
+  // 预设是"加"不是"减"：宿主 root scope 的工具全部继承进本会话，本 scope 的 run_rust 从子 scope 看也算"继承"，
+  // 所以只能按名字 deny 掉除它以外的全部工具（allow 白名单会把自己也挡掉，实测 0 工具）。
+  ctx.tools.restrict({ deny: ctx.tools.getAll().map(tool => tool.name).filter(name => name !== TOOL_NAME) })
 }
