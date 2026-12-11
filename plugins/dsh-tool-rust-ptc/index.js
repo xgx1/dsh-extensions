@@ -11,7 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 export const name = 'tool-rust-ptc'
-export const inject = ['tools', 'workingDirectory']
+export const inject = ['tools', 'workingDirectory', 'systemPrompt']
 
 const TOOL_NAME = 'run_rust'
 const BUILD_TIMEOUT_MS = 180_000
@@ -112,4 +112,14 @@ export function apply(ctx) {
   }
   restrictToRunRust()
   ctx.on('agent/created', restrictToRunRust)
+  // 空白 = 模型只看到人打的那句话。宿主 root scope 注入的上下文（AGENTS.md 指令、openviking 记忆、
+  // hooks、动态运行时上下文）在预设层关不掉它们本身，只能在进模型前丢掉：
+  // prepend 让本监听排在这个事件的最外层，先跑完其它监听（它们把上下文拼进 messages），再统一过滤；
+  // 运行时上下文由服务自己按 scope 收口，否则它由 step() 在 messages 之外单独写入，过滤不掉。
+  ctx.systemPrompt.suppressRuntimeContext()
+  ctx.on('agent/pre-step', async (_payload, next) => {
+    const decision = await next()
+    if (decision.kind !== 'enter') return decision
+    return { ...decision, messages: decision.messages.filter(message => message.source.kind === 'user') }
+  }, { prepend: true })
 }
