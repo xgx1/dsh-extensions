@@ -104,6 +104,12 @@ export function apply(ctx) {
     },
   })
   // 预设是"加"不是"减"：宿主 root scope 的工具全部继承进本会话，本 scope 的 run_rust 从子 scope 看也算"继承"，
-  // 所以只能按名字 deny 掉除它以外的全部工具（allow 白名单会把自己也挡掉，实测 0 工具）。
-  ctx.tools.restrict({ deny: ctx.tools.getAll().map(tool => tool.name).filter(name => name !== TOOL_NAME) })
+  // 只能按名字 deny 掉除它以外的全部工具（allow 白名单会把自己也挡掉，实测 0 工具）。
+  // 挂载时 MCP 客户端还没注册完（实测 60 枚 vs 期望 1），所以在每个会话建立时再算一次。
+  // shortcut: 只在这两个时刻取名字快照，之后才冒出来的工具名字挡不住；需要时改成监听 tools/change。
+  const restrictToRunRust = () => {
+    ctx.tools.restrict({ deny: ctx.tools.getAll().map(tool => tool.name).filter(name => name !== TOOL_NAME) })
+  }
+  restrictToRunRust()
+  ctx.on('agent/created', restrictToRunRust)
 }
