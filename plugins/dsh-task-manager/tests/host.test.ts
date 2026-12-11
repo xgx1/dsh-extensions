@@ -392,7 +392,9 @@ describe('host-bridge (8 frozen callbacks)', () => {
       }),
       sessionController: () => ({
         selectModel: async (req) => { selectedCalls.push(req) },
-        modelCatalog: async () => ({
+      }),
+      modelController: () => ({
+        catalog: async () => ({
           groups: [
             { id: 'sensenova', name: 'SenseNova', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }] },
             { id: 'nvidia-nim', name: 'NVIDIA NIM', models: [{ id: 'moonshotai/kimi-k3.1-pro', name: 'Kimi K3.1 Pro' }] },

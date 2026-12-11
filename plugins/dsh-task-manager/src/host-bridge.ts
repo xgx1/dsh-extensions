@@ -64,7 +64,11 @@ interface SessionControllerLike {
   create?(request: { sessionId?: string; cwd: string; agentPreset: string }): Promise<{ sessionId?: string }>
   resolveAgent?(sessionId: string): Promise<{ agent?: AgentLike }>
   selectModel?(request: { sessionId: string; provider: string; model: string }): Promise<unknown>
-  modelCatalog?(): Promise<{ readonly groups?: readonly ModelCatalogGroupLike[] }>
+}
+
+/** Host service backing the `models/catalog` Remote (`ctx.modelController`). */
+interface ModelControllerLike {
+  catalog?(): Promise<{ readonly groups?: readonly ModelCatalogGroupLike[] }>
 }
 
 interface GoalsLike {
@@ -93,6 +97,7 @@ export interface HostServices {
   sessionQuery?(): SessionQueryLike | undefined
   sessionPersistence?(): SessionPersistenceLike | undefined
   sessionController?(): SessionControllerLike | undefined
+  modelController?(): ModelControllerLike | undefined
   workspaces?(): WorkspaceRegistryLike | undefined
   goals?(): GoalsLike | undefined
   timeline?(): TimelineStorageLike | undefined
@@ -106,6 +111,7 @@ export function hostServicesFromContext(ctx: { get(key: string): unknown }): Hos
     sessionQuery: () => ctx.get('sessionQuery') as never,
     sessionPersistence: () => ctx.get('sessionPersistence') as never,
     sessionController: () => ctx.get('sessionController') as never,
+    modelController: () => ctx.get('modelController') as never,
     workspaces: () => (ctx.get('workspaceRegistry') ?? ctx.get('workspace')) as never,
     goals: () => ctx.get('goals') as never,
     timeline: () => ctx.get('timeline') as never,
@@ -332,10 +338,10 @@ export function createHostBridge(services: HostServices): (method: string, param
         return {}
       }
       case 'listModelCatalog': {
-        const controller = services.sessionController?.()
-        if (controller?.modelCatalog === undefined) return { models: [] }
+        const controller = services.modelController?.()
+        if (controller?.catalog === undefined) return { models: [] }
         try {
-          const catalog = await controller.modelCatalog()
+          const catalog = await controller.catalog()
           const groups = Array.isArray(catalog?.groups) ? catalog.groups : []
           const models: Array<{ route: string; provider: string; model: string; name: string; providerName: string }> = []
           for (const g of groups) {
