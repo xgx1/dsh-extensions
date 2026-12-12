@@ -127,6 +127,14 @@ export function apply(ctx) {
     required: true,
     text: () => '',
   })
+  // 宿主注册的 section（Timeline 计划纪律、每个 MCP 服务的说明、CUA 用法…）restrict 挡不住：
+  // 它只管工具，文本照样进系统提示。complete 段让装配只保留它自己，空白会话的系统提示就只剩这一句。
+  ctx.systemPrompt.section({
+    name: 'blank:prompt',
+    order: 0,
+    complete: true,
+    text: 'You are a coding agent. run_rust is your only tool: it builds and runs one Rust program you write, and that program does the whole job — listing, reading, writing, deleting files and running other commands with std::fs and std::process.',
+  })
   ctx.on('agent/pre-step', async (_payload, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
