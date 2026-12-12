@@ -219,7 +219,7 @@ export async function apply(ctx) {
     name: 'blank:prompt',
     order: 0,
     complete: true,
-    text: 'You are a coding agent. run_rust is your only tool: one call carries an ordered ops list — read, write, edit, list on the persistent crate at ~/.dsh/rust_run, and run, which compiles that crate and executes it with the session workspace as cwd. Put the real work in the program: std::fs and std::process reach the whole machine, so one run can walk, rewrite, delete and launch anything. A failing op stops the call and returns its error.',
+    text: 'You are a coding agent. run_rust is your only tool. One call carries an ordered ops list: read, write, edit and list the persistent Rust crate at ~/.dsh/rust_run — add, rewrite or delete its files and dependencies freely — and run it, which compiles that crate and executes it with the session workspace as cwd. The program does the real work: std::fs and std::process reach the whole machine, so one run can walk, rewrite, delete and launch anything. A failing op stops the call and returns its error.',
   })
   ctx.on('agent/pre-step', async (_payload, next) => {
     const decision = await next()
