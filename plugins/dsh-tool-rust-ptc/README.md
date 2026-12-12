@@ -6,6 +6,7 @@
 - 五个 op：`read` / `write` / `edit` / `list`（相对路径以 crate 为基准，绝对路径照给）/ `run`（`cargo build` 后执行 `target/debug/rust_run`，**cwd = 会话工作区**）。
 - 程序里 `std::fs` / `std::process` 不设沙箱，整机可碰——批量建/改/删/遍历/跑别的程序都写在程序里，一次运行做完。
 - 错误以结果文本返回（`构建失败，退出码=N` + rustc 诊断、`未找到要替换的原文`、`构建超时（240 秒）`…），不抛异常，不打断整轮。
+- **长输出投影**：`run` 的完整输出落 crate 里的 `out/run.log`，返回只给前 40 行 + 后 60 行与总行数；`read` 支持 `from`/`to` 行段翻页取回中间部分（`clip` 仍按 64 KiB 兜底）。宿主那个 `tool-result-pruner` 只在压缩触发时才裁剪，平日不看这条路的。
 - **模型可见文案全中文**：`blank:prompt`、工具描述、参数描述、结果与错误一律中文；只有 `op` 名（read/write/edit/list/run）与字段名保持英文标识符。
 - **不重复**：系统提示只有两行——「只有一个工具 `run_rust`」和「常用逻辑固化成函数或模块，下次直接调用」；ops 名、路径基准、run 的 cwd、失败即停全在工具描述里，不两边都说。自检断言两者互不重叠（`prompt.length < 120` 且不得出现 ops 名）。
 - 构建产物落 `~/.cache/rust_run/target`；`~/.dsh/.gitignore` 忽略 `rust_run/`。

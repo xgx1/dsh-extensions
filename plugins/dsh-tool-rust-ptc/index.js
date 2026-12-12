@@ -24,6 +24,9 @@ const MANIFEST_TEXT = '[package]\nname = "rust_run"\nversion = "0.1.0"\nedition 
 const BUILD_TIMEOUT_MS = 240_000
 const RUN_TIMEOUT_MS = 600_000
 const MAX_OUTPUT_BYTES = 64 * 1024
+const RUN_LOG = path.join(CRATE_DIR, 'out', 'run.log')
+const HEAD_LINES = 40
+const TAIL_LINES = 60
 
 const ignoreExist = error => { if (error.code !== 'EEXIST') throw error }
 
@@ -69,6 +72,18 @@ const clip = text => text.length > MAX_OUTPUT_BYTES
   ? `${text.slice(0, MAX_OUTPUT_BYTES)}\n[内容超过 ${MAX_OUTPUT_BYTES} 字节，已截断]`
   : text
 
+/** 只回前 40 行 + 后 60 行：大输出留在文件里，模型要细节再用 read 的行段翻页。 */
+function project(text) {
+  const lines = text.split('\n')
+  if (lines.length <= HEAD_LINES + TAIL_LINES) return { body: text, total: lines.length, omitted: 0 }
+  const omitted = lines.length - HEAD_LINES - TAIL_LINES
+  return {
+    body: [...lines.slice(0, HEAD_LINES), `…（已省略 ${omitted} 行）…`, ...lines.slice(-TAIL_LINES)].join('\n'),
+    total: lines.length,
+    omitted,
+  }
+}
+
 const fail = (label, text) => ({ label, failed: true, text })
 const ok = (label, text) => ({ label, failed: false, text })
 
@@ -92,8 +107,13 @@ async function perform(op, context) {
       const file = inside(op.path)
       const info = await fs.stat(file)
       if (info.isDirectory()) return fail(`读取 ${op.path}`, '这是一个目录，请改用 list 操作')
-      const body = await fs.readFile(file, 'utf8')
-      return ok(`读取 ${op.path}`, `${info.size} 字节\n${clip(body)}`)
+      const text = await fs.readFile(file, 'utf8')
+      const lines = text.split('\n')
+      const from = Math.max(Number(op.from ?? 1) || 1, 1)
+      const to = Math.min(Number(op.to ?? lines.length) || lines.length, lines.length)
+      if (from > to) return fail(`读取 ${op.path}`, `行段不成立：from=${from} 大于 to=${to}，共 ${lines.length} 行`)
+      const body = clip(lines.slice(from - 1, to).join('\n'))
+      return ok(`读取 ${op.path} ${from}-${to}`, `${info.size} 字节，共 ${lines.length} 行\n${body}`)
     }
     if (kind === 'write') {
       if (typeof op.content !== 'string') return fail('写入', 'content 必须是字符串')
@@ -126,8 +146,12 @@ async function perform(op, context) {
       if (build.timedOut) return fail('运行', `构建超时（${BUILD_TIMEOUT_MS / 1000} 秒）\n${build.text}`)
       if (build.code !== 0) return fail('运行', `构建失败，退出码=${String(build.code)}\n${build.text}`)
       const execution = await runProcess(BINARY, [], { cwd: context.cwd, env, timeoutMs: RUN_TIMEOUT_MS, signal: context.signal })
-      if (execution.timedOut) return fail('运行', `执行超时（${RUN_TIMEOUT_MS / 1000} 秒）\n${execution.text}`)
-      return ok('运行', `退出码=${String(execution.code)}\n${execution.text}`)
+      await fs.mkdir(path.dirname(RUN_LOG), { recursive: true })
+      await fs.writeFile(RUN_LOG, execution.text, 'utf8')
+      const projected = project(execution.text)
+      const head = `退出码=${String(execution.code)}，共 ${projected.total} 行（全文在 out/run.log，用 read 的 from/to 翻页）`
+      if (execution.timedOut) return fail('运行', `执行超时（${RUN_TIMEOUT_MS / 1000} 秒）\n${head}\n${projected.body}`)
+      return ok('运行', `${head}\n${projected.body}`)
     }
     return fail(`未知操作 ${JSON.stringify(kind)}`, '可用：read、write、edit、list、run')
   } catch (error) {
@@ -140,7 +164,7 @@ export async function apply(ctx) {
   ctx.tools.register({
     name: TOOL_NAME,
     description:
-      '在常驻程序 ~/.dsh/rust_run 上工作。一次调用给它一串有序的 ops：read / write / edit / list 读写这个程序的文件（可自由增删改、加依赖），run 把它编译并以会话工作区为工作目录运行。任何一步失败都会停下来并返回该步的错误。',
+      '在常驻程序 ~/.dsh/rust_run 上工作。一次调用给它一串有序的 ops：read / write / edit / list 读写这个程序的文件（可自由增删改、加依赖），run 把它编译并以会话工作区为工作目录运行。任何一步失败都会停下来并返回该步的错误。run 的完整输出在 out/run.log，返回只给前 40 行与后 60 行，需要中间用 read 的 from/to。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -162,6 +186,8 @@ export async function apply(ctx) {
               new: { type: 'string', description: '替换后的文本（edit）。' },
               depth: { type: 'integer', description: 'list 的递归深度，1–4，默认 1。' },
               source: { type: 'string', description: '构建前先写入 src/main.rs 的完整源码（run）；省略则编译现有内容。' },
+              from: { type: 'integer', description: '起始行号，1 起（read）；省略从第 1 行开始。' },
+              to: { type: 'integer', description: '结束行号（read）；省略读到末行。' },
             },
           },
         },

@@ -79,7 +79,19 @@ assert.match(ran, /退出码=0/), ran
 assert.match(ran, new RegExp(`cwd=${process.cwd().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`)), ran
 assert.match(ran, /readback=ok/), ran
 
-// 4. crate 就在决策定的位置
+// 4. 大输出只回投影（前 40 + 后 60 行），中间行用 read 的行段取回
+const many = await run([{ op: 'run', source: 'fn main() { for i in 1..=200 { println!("行 {i}"); } }' }])
+assert.match(many, /共 201 行/), many
+assert.match(many, /已省略/), many
+assert.match(many, /行 1\n/), many
+assert.match(many, /行 200/), many
+assert.doesNotMatch(many, /行 100\n/), many
+const middle = await run([{ op: 'read', path: 'out/run.log', from: 100, to: 102 }])
+assert.match(middle, /读取 out\/run\.log 100-102/), middle
+assert.match(middle, /行 100/), middle
+assert.match(middle, /行 101/), middle
+
+// 5. crate 就在决策定的位置
 assert.ok((await fs.stat(path.join(CRATE, 'Cargo.toml'))).isFile())
 assert.ok((await fs.stat(path.join(CRATE, 'src', 'main.rs'))).isFile())
 
