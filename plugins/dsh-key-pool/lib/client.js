@@ -63,7 +63,7 @@ function memberRow(m) {
       h('div', { style: Object.assign({}, S.dim, { fontSize: 11.5 }) }, m.label || '')),
     h('td', { style: S.td }, h(Bar, { value: m.inflight, max: m.maxConcurrent }), m.inflight + '/' + m.maxConcurrent),
     h('td', { style: S.td }, stateOf(m)),
-    h('td', { style: S.td }, m.reasoning || '—'),
+    h('td', { style: S.td }, m.served == null ? '—' : m.served),
     h('td', { style: Object.assign({}, S.td, S.dim) }, fmtTime(m.lastOkAt)),
     h('td', { style: Object.assign({}, S.td, S.dim) }, quotaOf(m)),
     h('td', {
@@ -80,7 +80,7 @@ function PoolCard({ p }) {
     h('table', { style: S.table },
       h('thead', null,
         h('tr', null,
-          ['账号', '并发', '状态', '思考档', '最近成功', '上游额度读数', '最近错误']
+          ['账号', '并发', '状态', '请求数', '最近成功', '上游额度读数', '最近错误']
             .map((t) => h('th', { key: t, style: S.th }, t)))),
       h('tbody', null, p.members.map(memberRow))))
 }

@@ -1,7 +1,7 @@
 {
   "name": "dsh-key-pool",
   "version": "0.1.0",
-  "description": "DSH 侧边栏「API 池」面板：显示本地 auto-router（127.0.0.1:5099）里每个账号池的并发占用、冷却、思考档与上游额度读数",
+  "description": "DSH 侧边栏「API 池」面板：显示本地 auto-router（127.0.0.1:5099）里每个账号池的并发占用、冷却、已转发请求数与上游额度读数",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
