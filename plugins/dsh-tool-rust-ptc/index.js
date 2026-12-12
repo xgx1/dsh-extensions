@@ -173,7 +173,7 @@ export async function apply(ctx) {
         ops: {
           type: 'array',
           minItems: 1,
-          description: '按顺序执行的操作，任一失败即停止。',
+          description: '按顺序执行的操作，任一失败即停止。写 Rust 时每个双引号都要转义成 \"。',
           items: {
             type: 'object',
             additionalProperties: false,
@@ -183,7 +183,7 @@ export async function apply(ctx) {
               path: { type: 'string', description: '文件或目录；相对路径以 ~/.dsh/rust_run 为基准，绝对路径照原样使用。用于 read/write/edit/list。' },
               content: { type: 'string', description: '完整文件内容（write）。' },
               old: { type: 'string', description: '要被替换的原文，必须唯一匹配（edit）。' },
-              new: { type: 'string', description: '替换后的文本（edit）。' },
+              new: { type: 'string', description: '替换后的文本（edit）。一次 edit 别塞一大段：引号多容易写坏 JSON，整段重写改用 write。' },
               depth: { type: 'integer', description: 'list 的递归深度，1–4，默认 1。' },
               source: { type: 'string', description: '构建前先写入 src/main.rs 的完整源码（run）；省略则编译现有内容。' },
               from: { type: 'integer', description: '起始行号，1 起（read）；省略从第 1 行开始。' },
