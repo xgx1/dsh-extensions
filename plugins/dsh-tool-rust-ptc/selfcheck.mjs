@@ -23,15 +23,18 @@ const ctx = {
 await apply(ctx)
 const tool = registered.tool
 assert.equal(tool.name, 'run_rust')
-// 系统提示就是这一整段中文：讲清两个 op 族、可复用逻辑、失败即停，且不再宣称"触达整台机器"。
+// 系统提示只说 schema 说不出的两件事；ops 细节只留在工具描述里，不许两边重复。
 const prompt = registered.section.text
 assert.equal(registered.section.complete, true)
 assert.match(prompt, /只有一个工具 run_rust/)
-assert.match(prompt, /read \/ write \/ edit \/ list/)
-assert.match(prompt, /会话工作区/)
 assert.match(prompt, /不要每次重写一遍/)
+assert.doesNotMatch(prompt, /read \/ write \/ edit \/ list/)
+assert.doesNotMatch(prompt, /会话工作区/)
 assert.doesNotMatch(prompt, /触达整台机器/)
-assert.match(tool.description, /ops/)
+assert.ok(prompt.length < 120, `系统提示应短：${prompt.length} 字符`)
+assert.match(tool.description, /read \/ write \/ edit \/ list/)
+assert.match(tool.description, /会话工作区/)
+assert.match(tool.description, /失败/)
 const run = async ops => (await tool.execute({ ops }, { agent: {}, signal: undefined })).text
 
 await fs.rm(path.join(CRATE, 'scratch'), { recursive: true, force: true })

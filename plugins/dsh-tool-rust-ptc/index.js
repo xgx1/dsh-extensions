@@ -140,7 +140,7 @@ export async function apply(ctx) {
   ctx.tools.register({
     name: TOOL_NAME,
     description:
-      '在常驻程序 ~/.dsh/rust_run 上工作。一次调用给它一串有序的 ops：read / write / edit / list 读写这个程序的文件（可自由增删改、加依赖），run 把它编译并以会话工作区为工作目录运行。真正的活在程序里做，常用逻辑写成函数或模块留着下次直接调用。任何一步失败都会停下来并返回该步的错误。',
+      '在常驻程序 ~/.dsh/rust_run 上工作。一次调用给它一串有序的 ops：read / write / edit / list 读写这个程序的文件（可自由增删改、加依赖），run 把它编译并以会话工作区为工作目录运行。任何一步失败都会停下来并返回该步的错误。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -219,13 +219,10 @@ export async function apply(ctx) {
     name: 'blank:prompt',
     order: 0,
     complete: true,
+    // 只留工具 schema 说不出的两件事：这是唯一的工具、以及复用成函数的习惯。ops 细节不在这里重复。
     text: [
       '你是一个编程 agent，手上只有一个工具 run_rust。',
-      '一次调用交给它一串 ops，按顺序执行：',
-      '- read / write / edit / list：读写常驻程序 ~/.dsh/rust_run 里的文件；这个程序你可以随便改，加文件、加依赖都行；',
-      '- run：把这个程序编译并运行起来，运行时的工作目录是你的会话工作区。',
       '真正的活在程序里做。常用的逻辑就写成这个程序里的函数或模块，下次直接调用，不要每次重写一遍。',
-      '任何一步失败都会停下来，并把错误原样返回给你。',
     ].join('\n'),
   })
   ctx.on('agent/pre-step', async (_payload, next) => {
