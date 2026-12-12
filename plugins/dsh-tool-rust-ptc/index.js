@@ -1,9 +1,9 @@
 /**
- * dsh-tool-rust-ptc — the blank preset's only tool.
+ * dsh-tool-rust-ptc — 空白模式唯一的一枚工具。
  *
- * One persistent crate lives at ~/.dsh/rust_run; one call carries a list of ops that read,
- * write, edit, list and run it in order, stopping at the first failure. The program itself
- * does the bulk work (std::fs / std::process) with the session workspace as its cwd.
+ * 常驻 crate 在 ~/.dsh/rust_run；一次调用带一串 ops，顺序执行、失败即停。
+ * 真正的活在程序里做（std::fs / std::process），工作目录是会话工作区。
+ * 模型可见的文案一律中文：本文件的字符串就是提示词。
  * @module dsh-tool-rust-ptc
  */
 import { spawn } from 'node:child_process'
@@ -27,14 +27,14 @@ const MAX_OUTPUT_BYTES = 64 * 1024
 
 const ignoreExist = error => { if (error.code !== 'EEXIST') throw error }
 
-/** Fill in what is missing; never touch a crate the model has already edited. */
+/** 只补缺：已经存在的东西一个字节都不动，模型改过的程序不会被重启重置。 */
 async function ensureCrate() {
   await fs.mkdir(path.dirname(MAIN), { recursive: true })
   await fs.writeFile(MANIFEST, MANIFEST_TEXT, { flag: 'wx' }).catch(ignoreExist)
   await fs.writeFile(MAIN, 'fn main() {}\n', { flag: 'wx' }).catch(ignoreExist)
 }
 
-/** Spawn one process, merge stdout+stderr, cap the captured text, and enforce a deadline. */
+/** 起一个进程，合并 stdout/stderr，超长截断，到点强杀。 */
 function runProcess(command, args, options) {
   return new Promise(resolve => {
     const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -52,21 +52,21 @@ function runProcess(command, args, options) {
     const settle = value => {
       clearTimeout(timer)
       options.signal?.removeEventListener('abort', onAbort)
-      const capped = truncated ? `${value.text}\n[output truncated at ${MAX_OUTPUT_BYTES} bytes]` : value.text
+      const capped = truncated ? `${value.text}\n[输出超过 ${MAX_OUTPUT_BYTES} 字节，已截断]` : value.text
       resolve({ ...value, text: capped })
     }
     child.stdout.on('data', append)
     child.stderr.on('data', append)
-    child.on('error', error => settle({ code: null, text: `${text}\n[spawn failed] ${error.message}`, timedOut: false }))
+    child.on('error', error => settle({ code: null, text: `${text}\n[进程启动失败] ${error.message}`, timedOut: false }))
     child.on('close', code => settle({ code, text, timedOut }))
   })
 }
 
-/** Relative paths resolve inside the crate; absolute paths are taken as given. */
+/** 相对路径以 crate 为基准；绝对路径照原样使用。 */
 const inside = value => path.resolve(CRATE_DIR, value ?? '.')
 
 const clip = text => text.length > MAX_OUTPUT_BYTES
-  ? `${text.slice(0, MAX_OUTPUT_BYTES)}\n[content truncated at ${MAX_OUTPUT_BYTES} bytes]`
+  ? `${text.slice(0, MAX_OUTPUT_BYTES)}\n[内容超过 ${MAX_OUTPUT_BYTES} 字节，已截断]`
   : text
 
 const fail = (label, text) => ({ label, failed: true, text })
@@ -84,63 +84,63 @@ async function listTree(dir, depth, prefix) {
   return rows
 }
 
-/** Run one op. Never throws: every failure is text the model can read and react to. */
+/** 执行一个 op。任何失败都只是文字，不抛异常。 */
 async function perform(op, context) {
   const kind = op?.op
   try {
     if (kind === 'read') {
       const file = inside(op.path)
       const info = await fs.stat(file)
-      if (info.isDirectory()) return fail(`read ${op.path}`, 'is a directory; use op list')
+      if (info.isDirectory()) return fail(`读取 ${op.path}`, '这是一个目录，请改用 list 操作')
       const body = await fs.readFile(file, 'utf8')
-      return ok(`read ${op.path}`, `${info.size} B\n${clip(body)}`)
+      return ok(`读取 ${op.path}`, `${info.size} 字节\n${clip(body)}`)
     }
     if (kind === 'write') {
-      if (typeof op.content !== 'string') return fail('write', 'content must be a string')
+      if (typeof op.content !== 'string') return fail('写入', 'content 必须是字符串')
       const file = inside(op.path)
       await fs.mkdir(path.dirname(file), { recursive: true })
       await fs.writeFile(file, op.content)
-      return ok(`write ${op.path}`, `${Buffer.byteLength(op.content)} B`)
+      return ok(`写入 ${op.path}`, `${Buffer.byteLength(op.content)} 字节`)
     }
     if (kind === 'edit') {
-      if (typeof op.old !== 'string' || op.old === '') return fail('edit', 'old must be a non-empty string')
-      if (typeof op.new !== 'string') return fail('edit', 'new must be a string')
+      if (typeof op.old !== 'string' || op.old === '') return fail('编辑', 'old 必须是非空字符串')
+      if (typeof op.new !== 'string') return fail('编辑', 'new 必须是字符串')
       const file = inside(op.path)
       const body = await fs.readFile(file, 'utf8')
       const parts = body.split(op.old)
-      if (parts.length === 1) return fail(`edit ${op.path}`, 'old not found')
-      if (parts.length > 2) return fail(`edit ${op.path}`, `old matched ${parts.length - 1} times; make it unique`)
+      if (parts.length === 1) return fail(`编辑 ${op.path}`, '未找到要替换的原文')
+      if (parts.length > 2) return fail(`编辑 ${op.path}`, `原文出现 ${parts.length - 1} 处，请让 old 唯一匹配`)
       await fs.writeFile(file, parts.join(op.new))
-      return ok(`edit ${op.path}`, '1 replacement')
+      return ok(`编辑 ${op.path}`, '已替换 1 处')
     }
     if (kind === 'list') {
       const dir = inside(op.path)
       const depth = Math.min(Math.max(Number(op.depth ?? 1) || 1, 1), 4)
       const rows = await listTree(dir, depth, '')
-      return ok(`list ${op.path ?? '.'}`, rows.length === 0 ? '(empty)' : rows.join('\n'))
+      return ok(`列出 ${op.path ?? '.'}`, rows.length === 0 ? '（空目录）' : rows.join('\n'))
     }
     if (kind === 'run') {
       if (typeof op.source === 'string' && op.source.trim() !== '') await fs.writeFile(MAIN, op.source, 'utf8')
       const env = { ...process.env, CARGO_TARGET_DIR: TARGET_DIR }
       const build = await runProcess('cargo', ['build', '--quiet', '--manifest-path', MANIFEST], { cwd: CRATE_DIR, env, timeoutMs: BUILD_TIMEOUT_MS, signal: context.signal })
-      if (build.timedOut) return fail('run', `build timed out after ${BUILD_TIMEOUT_MS} ms\n${build.text}`)
-      if (build.code !== 0) return fail('run', `build exit=${String(build.code)}\n${build.text}`)
+      if (build.timedOut) return fail('运行', `构建超时（${BUILD_TIMEOUT_MS / 1000} 秒）\n${build.text}`)
+      if (build.code !== 0) return fail('运行', `构建失败，退出码=${String(build.code)}\n${build.text}`)
       const execution = await runProcess(BINARY, [], { cwd: context.cwd, env, timeoutMs: RUN_TIMEOUT_MS, signal: context.signal })
-      const reason = execution.timedOut ? `run timed out after ${RUN_TIMEOUT_MS} ms` : `run exit=${String(execution.code)}`
-      return execution.timedOut ? fail('run', `${reason}\n${execution.text}`) : ok('run', `${reason}\n${execution.text}`)
+      if (execution.timedOut) return fail('运行', `执行超时（${RUN_TIMEOUT_MS / 1000} 秒）\n${execution.text}`)
+      return ok('运行', `退出码=${String(execution.code)}\n${execution.text}`)
     }
-    return fail(`unknown op ${JSON.stringify(kind)}`, 'expected one of read, write, edit, list, run')
+    return fail(`未知操作 ${JSON.stringify(kind)}`, '可用：read、write、edit、list、run')
   } catch (error) {
-    return fail(`${kind ?? 'op'} ${op?.path ?? ''}`.trim(), error.message)
+    return fail(`${kind ?? '操作'} ${op?.path ?? ''}`.trim(), error.message)
   }
 }
 
 export async function apply(ctx) {
-  await ensureCrate().catch(error => ctx.logger?.warn?.('rust_run crate could not be prepared: %o', error))
+  await ensureCrate().catch(error => ctx.logger?.warn?.('rust_run crate 准备失败：%o', error))
   ctx.tools.register({
     name: TOOL_NAME,
     description:
-      'Work on the one persistent Rust crate at ~/.dsh/rust_run: a single call carries an ordered ops list of read/write/edit/list (paths relative to the crate) and run (compiles the crate and executes its binary with the session workspace as cwd). The program does the bulk work — std::fs and std::process may touch any path on the machine. Execution stops at the first failing op and returns its error text.',
+      '在常驻的 Rust crate（~/.dsh/rust_run）上工作：一次调用带一串有序的 ops——read / write / edit / list 处理这个 crate 的文件与依赖（可自由增删改），run 则编译这个 crate 并以会话工作区为工作目录执行它。真正的活在程序里做：std::fs 与 std::process 可以触达整台机器。任何一步失败都会停止本次调用并返回该步的错误。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -149,19 +149,19 @@ export async function apply(ctx) {
         ops: {
           type: 'array',
           minItems: 1,
-          description: 'Operations run in order until one fails.',
+          description: '按顺序执行的操作，任一失败即停止。',
           items: {
             type: 'object',
             additionalProperties: false,
             required: ['op'],
             properties: {
               op: { type: 'string', enum: ['read', 'write', 'edit', 'list', 'run'] },
-              path: { type: 'string', description: 'File or directory; relative paths resolve inside ~/.dsh/rust_run, absolute paths are taken as given. read/write/edit/list.' },
-              content: { type: 'string', description: 'Full file contents (write).' },
-              old: { type: 'string', description: 'Exact text to replace, must match once (edit).' },
-              new: { type: 'string', description: 'Replacement text (edit).' },
-              depth: { type: 'integer', description: 'list recursion depth, 1-4, default 1.' },
-              source: { type: 'string', description: 'Full src/main.rs written before building (run); omit to build what is there.' },
+              path: { type: 'string', description: '文件或目录；相对路径以 ~/.dsh/rust_run 为基准，绝对路径照原样使用。用于 read/write/edit/list。' },
+              content: { type: 'string', description: '完整文件内容（write）。' },
+              old: { type: 'string', description: '要被替换的原文，必须唯一匹配（edit）。' },
+              new: { type: 'string', description: '替换后的文本（edit）。' },
+              depth: { type: 'integer', description: 'list 的递归深度，1–4，默认 1。' },
+              source: { type: 'string', description: '构建前先写入 src/main.rs 的完整源码（run）；省略则编译现有内容。' },
             },
           },
         },
@@ -178,12 +178,12 @@ export async function apply(ctx) {
     },
     async execute(args, exec) {
       const ops = args?.ops
-      if (!Array.isArray(ops) || ops.length === 0) return { text: `${TOOL_NAME} needs ops: [] holding at least one operation` }
+      if (!Array.isArray(ops) || ops.length === 0) return { text: 'run_rust 需要 ops: []，且至少包含一个操作' }
       const root = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
       const blocks = []
       for (const [index, op] of ops.entries()) {
         const outcome = await perform(op, { cwd: root, signal: exec.signal })
-        blocks.push(`[${index + 1} ${outcome.label}]${outcome.failed ? ' FAILED' : ''}${outcome.text === '' ? '' : `\n${outcome.text}`}`)
+        blocks.push(`[${index + 1} ${outcome.label}]${outcome.failed ? ' 失败' : ''}${outcome.text === '' ? '' : `\n${outcome.text}`}`)
         if (outcome.failed) break
       }
       return { text: blocks.join('\n') }
@@ -214,12 +214,12 @@ export async function apply(ctx) {
     text: () => '',
   })
   // 宿主注册的 section（Timeline 计划纪律、每个 MCP 服务的说明、CUA 用法…）restrict 挡不住：
-  // 它只管工具，文本照样进系统提示。complete 段让装配只保留它自己，空白会话的系统提示就只剩这一句。
+  // 它只管工具，文本照样进系统提示。complete 段让装配只保留它自己，空白会话的系统提示就只剩这一段。
   ctx.systemPrompt.section({
     name: 'blank:prompt',
     order: 0,
     complete: true,
-    text: 'You are a coding agent. run_rust is your only tool. One call carries an ordered ops list: read, write, edit and list the persistent Rust crate at ~/.dsh/rust_run — add, rewrite or delete its files and dependencies freely — and run it, which compiles that crate and executes it with the session workspace as cwd. The program does the real work: std::fs and std::process reach the whole machine, so one run can walk, rewrite, delete and launch anything. A failing op stops the call and returns its error.',
+    text: '你是一个编程 agent。run_rust 是你唯一的工具。一次调用带一串有序的 ops：对常驻在 ~/.dsh/rust_run 的 Rust crate 做 read、write、edit、list——可以自由增删改它的文件与依赖——以及 run，编译这个 crate 并以会话工作区为工作目录执行它。真正的活在程序里做：std::fs 与 std::process 可以触达整台机器，一次运行就能遍历、重写、删除并启动任何东西。任何一步失败都会停止本次调用并返回该步的错误。',
   })
   ctx.on('agent/pre-step', async (_payload, next) => {
     const decision = await next()
