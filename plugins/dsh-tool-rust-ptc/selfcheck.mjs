@@ -10,7 +10,12 @@ const registered = {}
 const ctx = {
   logger: { warn: () => {} },
   tools: { register: definition => { registered.tool = definition }, getAll: () => [], restrict: () => {} },
-  systemPrompt: { suppressRuntimeContext: () => {}, context: () => {}, section: () => {}, getContextOrder: () => 0 },
+  systemPrompt: {
+    suppressRuntimeContext: () => {},
+    context: () => {},
+    section: definition => { registered.section = definition },
+    getContextOrder: () => 0,
+  },
   workingDirectory: { ensure: async () => process.cwd() },
   on: () => {},
 }
@@ -18,7 +23,15 @@ const ctx = {
 await apply(ctx)
 const tool = registered.tool
 assert.equal(tool.name, 'run_rust')
-assert.match(tool.description, /中文|rust_run|ops/)
+// 系统提示就是这一整段中文：讲清两个 op 族、可复用逻辑、失败即停，且不再宣称"触达整台机器"。
+const prompt = registered.section.text
+assert.equal(registered.section.complete, true)
+assert.match(prompt, /只有一个工具 run_rust/)
+assert.match(prompt, /read \/ write \/ edit \/ list/)
+assert.match(prompt, /会话工作区/)
+assert.match(prompt, /不要每次重写一遍/)
+assert.doesNotMatch(prompt, /触达整台机器/)
+assert.match(tool.description, /ops/)
 const run = async ops => (await tool.execute({ ops }, { agent: {}, signal: undefined })).text
 
 await fs.rm(path.join(CRATE, 'scratch'), { recursive: true, force: true })
