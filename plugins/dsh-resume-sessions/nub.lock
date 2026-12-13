@@ -9,11 +9,11 @@ importers:
   .:
     devDependencies:
       '@deepseek-ai/cordis':
-        specifier: link:../../../deepseek-harness-dev/vendor/cordis
-        version: link:../../../deepseek-harness-dev/vendor/cordis
+        specifier: link:../../../deepseek-harness/vendor/cordis
+        version: link:../../../deepseek-harness/vendor/cordis
       '@deepseek-ai/dsh-session':
-        specifier: link:../../../deepseek-harness-dev/packages/core/session
-        version: link:../../../deepseek-harness-dev/packages/core/session
+        specifier: link:../../../deepseek-harness/packages/core/session
+        version: link:../../../deepseek-harness/packages/core/session
       '@types/node':
         specifier: ^22.20.0
         version: 22.20.6

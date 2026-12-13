@@ -9,32 +9,32 @@ importers:
   .:
     devDependencies:
       '@deepseek-ai/cordis':
-        specifier: link:../../../deepseek-harness-dev/vendor/cordis
-        version: link:../../../deepseek-harness-dev/vendor/cordis
+        specifier: link:../../../deepseek-harness/vendor/cordis
+        version: link:../../../deepseek-harness/vendor/cordis
       '@deepseek-ai/dsh-agent':
-        specifier: link:../../../deepseek-harness-dev/packages/core/agent
-        version: link:../../../deepseek-harness-dev/packages/core/agent
+        specifier: link:../../../deepseek-harness/packages/core/agent
+        version: link:../../../deepseek-harness/packages/core/agent
       '@deepseek-ai/dsh-agent-loop':
-        specifier: link:../../../deepseek-harness-dev/packages/core/agent-loop
-        version: link:../../../deepseek-harness-dev/packages/core/agent-loop
+        specifier: link:../../../deepseek-harness/packages/core/agent-loop
+        version: link:../../../deepseek-harness/packages/core/agent-loop
       '@deepseek-ai/dsh-llm':
-        specifier: link:../../../deepseek-harness-dev/packages/llm/llm
-        version: link:../../../deepseek-harness-dev/packages/llm/llm
+        specifier: link:../../../deepseek-harness/packages/llm/llm
+        version: link:../../../deepseek-harness/packages/llm/llm
       '@deepseek-ai/dsh-session':
-        specifier: link:../../../deepseek-harness-dev/packages/core/session
-        version: link:../../../deepseek-harness-dev/packages/core/session
+        specifier: link:../../../deepseek-harness/packages/core/session
+        version: link:../../../deepseek-harness/packages/core/session
       '@deepseek-ai/dsh-session-projection':
-        specifier: link:../../../deepseek-harness-dev/packages/session/session-projection
-        version: link:../../../deepseek-harness-dev/packages/session/session-projection
+        specifier: link:../../../deepseek-harness/packages/session/session-projection
+        version: link:../../../deepseek-harness/packages/session/session-projection
       '@deepseek-ai/dsh-system-prompt':
-        specifier: link:../../../deepseek-harness-dev/packages/core/system-prompt
-        version: link:../../../deepseek-harness-dev/packages/core/system-prompt
+        specifier: link:../../../deepseek-harness/packages/core/system-prompt
+        version: link:../../../deepseek-harness/packages/core/system-prompt
       '@deepseek-ai/dsh-tool-registry-native':
-        specifier: link:../../../deepseek-harness-dev/packages/core/tool-registry-native
-        version: link:../../../deepseek-harness-dev/packages/core/tool-registry-native
+        specifier: link:../../../deepseek-harness/packages/core/tool-registry-native
+        version: link:../../../deepseek-harness/packages/core/tool-registry-native
       '@deepseek-ai/dsh-tools':
-        specifier: link:../../../deepseek-harness-dev/packages/core/tools
-        version: link:../../../deepseek-harness-dev/packages/core/tools
+        specifier: link:../../../deepseek-harness/packages/core/tools
+        version: link:../../../deepseek-harness/packages/core/tools
       '@types/node':
         specifier: ^22.20.0
         version: 22.20.7
