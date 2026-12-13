@@ -61,7 +61,7 @@ install -m 755 <target>/release/hoja ~/.local/bin/.hoja.new && mv -f ~/.local/bi
 | 程序 | gpui 来源 | 改哪里 |
 |---|---|---|
 | hoja | git checkout（上面那条） | 改 checkout，注意 pin |
-| `/mnt/Video2/ps-tool/rust/crates/pstool-gpui` | crates.io `gpui = "0.2.2"` | `~/.cargo/registry/src/…` 就地改，或 `[patch.crates-io]` 指本地 fork |
+| `/mnt/Video2/ps-tool/rust/crates/pstool-gpui` | crates.io `gpui = "0.2.2"`，已 `[patch.crates-io]` 到 `rust/vendor/gpui` | 改 `rust/vendor/gpui/…/wayland/client.rs`（已是首枚 seat 胜出），别去改 registry 副本 |
 | `/home/sx/projects/skwir` | vendor/zed（path 依赖，应用已卸载） | `vendor/zed/crates/gpui_linux` |
 
 非 GPUI 的 toolkit 多数首枚 seat 胜出或按 seat 分发——先做第一步判定，别盲改。
