@@ -370,8 +370,11 @@ export const CLIENT_CSS = [
 
   // --- Responsive single-column stack (zero overflow from 2560x1440 down to 667x375) ---
   '.dsh-taskm-guide{display:flex;flex-direction:column;gap:10px;border:1px solid var(--tm-border);border-radius:var(--tm-r-md);padding:12px;background:var(--tm-bg-recessed);}',
-  '.dsh-taskm-guide-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;}',
   '.dsh-taskm-guide-card{display:flex;flex-direction:column;gap:4px;padding:10px;border:1px solid var(--tm-border);border-radius:var(--tm-r-sm);background:var(--tm-bg-card);}',
+  '.dsh-taskm-guide-list{display:flex;flex-direction:column;gap:10px;}',
+  '.dsh-taskm-guide-label{font-size:11px;font-weight:600;color:var(--tm-fg-2);margin-inline-end:6px;}',
+  '.dsh-taskm-guide-cmds{margin:0;padding-inline-start:20px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;overflow-wrap:anywhere;}',
+  '.dsh-taskm-guide-output{margin:0;padding:10px;border-radius:var(--tm-r-sm);background:var(--tm-bg-recessed);max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;line-height:18px;}',
   '@container (max-width: 720px){',
   '.dsh-taskm-split{grid-template-columns:minmax(0,1fr);}',
   '.dsh-taskm-list-pane{border-right:none;}',

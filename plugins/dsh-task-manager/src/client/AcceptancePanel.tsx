@@ -7,6 +7,7 @@
 import { useState } from 'react'
 import type { ReactNode } from 'react'
 import {
+  apiJson,
   formatRelativeTime,
   lookupTranslation,
   nextEscalatedModel,
@@ -15,7 +16,9 @@ import {
   statusLabel,
   type AcceptanceState,
   type GateGoalState,
+  type GuideLaunchResult,
   type LocaleId,
+  type ManualAcceptanceGuide,
   type ModelRoutingConfig,
   type PendingAcceptanceGate,
   type TaskGateLink,
@@ -48,6 +51,93 @@ function acceptanceStatePillClass(state: AcceptanceState | undefined): string {
   if (state === 'ready-for-human') return 'dsh-taskm-pill is-await-accept'
   if (state === 'blocked' || state === 'rejected') return 'dsh-taskm-pill is-warn'
   return 'dsh-taskm-pill'
+}
+
+export interface ManualGuideViewProps {
+  readonly guide: ManualAcceptanceGuide
+  readonly project: string
+  readonly gateId: string
+  readonly t: Translate
+  readonly renderMarkdown: (text: string) => ReactNode
+}
+
+/** 人工测试文档：一键启动 → 设备连接说明 → 功能点清单（怎么测 / 应该看到）。 */
+export function ManualGuideView({ guide, project, gateId, t, renderMarkdown }: ManualGuideViewProps) {
+  const [launching, setLaunching] = useState(false)
+  const [launchResult, setLaunchResult] = useState<GuideLaunchResult | null>(null)
+  const [launchError, setLaunchError] = useState<string | null>(null)
+
+  const runLaunch = async (): Promise<void> => {
+    setLaunching(true); setLaunchError(null); setLaunchResult(null)
+    try {
+      setLaunchResult(await apiJson<GuideLaunchResult>('/guide/launch', { method: 'POST', body: JSON.stringify({ project, gateId }) }))
+    } catch (err) {
+      setLaunchError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLaunching(false)
+    }
+  }
+
+  const features = guide.features ?? []
+  const launch = guide.launch ?? []
+  const isLegacy = features.length === 0
+
+  return (
+    <div className="dsh-taskm-guide-list">
+      <div className="dsh-taskm-guide-card" data-guide-field="launch">
+        <div className="dsh-taskm-actions">
+          <button
+            type="button"
+            data-guide-launch=""
+            className="dsh-taskm-btn dsh-taskm-btn-primary"
+            disabled={launching || launch.length === 0}
+            onClick={() => { void runLaunch() }}
+          >
+            {launching ? t('guideLaunching') : t('guideLaunch')}
+          </button>
+          {launch.length === 0 ? (
+            <span className="dsh-taskm-hint-inline" data-guide-legacy={isLegacy ? '' : undefined}>
+              {isLegacy ? t('guideLegacyHint') : t('guideLaunchNone')}
+            </span>
+          ) : null}
+        </div>
+        {launch.length > 0 ? (
+          <ol className="dsh-taskm-guide-cmds">
+            {launch.map((cmd, i) => <li key={i}><code>{cmd}</code></li>)}
+          </ol>
+        ) : null}
+        {launchError ? <div className="dsh-taskm-banner is-error" role="alert">{launchError}</div> : null}
+        {launchResult ? <pre className="dsh-taskm-guide-output" data-guide-launch-output={launchResult.ok ? 'ok' : 'failed'}>{launchResult.output}</pre> : null}
+      </div>
+      {guide.deviceNotes ? (
+        <div className="dsh-taskm-guide-card" data-guide-field="deviceNotes">
+          <h4 className="dsh-taskm-section-title">{t('guideDeviceNotes')}</h4>
+          {renderMarkdown(guide.deviceNotes)}
+        </div>
+      ) : null}
+      {features.map((f, i) => (
+        <div key={i} className="dsh-taskm-guide-card" data-guide-feature={i}>
+          <strong>{f.name}</strong>
+          <div data-guide-field="howToTest"><span className="dsh-taskm-guide-label">{t('guideHowToTest')}</span>{renderMarkdown(f.howToTest)}</div>
+          <div data-guide-field="expected"><span className="dsh-taskm-guide-label">{t('guideExpected')}</span>{renderMarkdown(f.expected)}</div>
+        </div>
+      ))}
+      {isLegacy && guide.userSteps ? (
+        <div className="dsh-taskm-guide-card" data-guide-field="userSteps">
+          <h4 className="dsh-taskm-section-title">{t('guideFeatures')}</h4>
+          {renderMarkdown(guide.userSteps)}
+        </div>
+      ) : null}
+      <details className="dsh-taskm-report-history" data-guide-extra="">
+        <summary>{t('guideExtraToggle')}</summary>
+        {isLegacy && guide.startup ? <div className="dsh-taskm-guide-card" data-guide-field="startup"><h4 className="dsh-taskm-section-title">{t('guideStartup')}</h4>{renderMarkdown(guide.startup)}</div> : null}
+        {isLegacy && guide.runningServices ? <div className="dsh-taskm-guide-card" data-guide-field="runningServices"><h4 className="dsh-taskm-section-title">{t('guideRunningServices')}</h4>{renderMarkdown(guide.runningServices)}</div> : null}
+        {isLegacy && guide.restartGuide ? <div className="dsh-taskm-guide-card" data-guide-field="restartGuide"><h4 className="dsh-taskm-section-title">{t('guideRestartGuide')}</h4>{renderMarkdown(guide.restartGuide)}</div> : null}
+        <div className="dsh-taskm-guide-card" data-guide-field="changedFiles"><h4 className="dsh-taskm-section-title">{t('guideChangedFiles')}</h4>{renderMarkdown(guide.changedFiles)}</div>
+        <div className="dsh-taskm-guide-card" data-guide-field="notDone"><h4 className="dsh-taskm-section-title">{t('guideNotDone')}</h4>{renderMarkdown(guide.notDone)}</div>
+      </details>
+    </div>
+  )
 }
 
 export interface GateAcceptanceDetailProps {
@@ -172,32 +262,7 @@ export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
             <h3 className="dsh-taskm-section-title">{t('manualGuideTitle')}</h3>
             <span className="dsh-taskm-meta">{formatRelativeTime(item.gate.manualGuide.updatedAt, localeId)}</span>
           </div>
-          <div className="dsh-taskm-guide-grid">
-            <div className="dsh-taskm-guide-card" data-guide-field="startup">
-              <h4 className="dsh-taskm-section-title">{t('guideStartup')}</h4>
-              {renderMarkdown(item.gate.manualGuide.startup)}
-            </div>
-            <div className="dsh-taskm-guide-card" data-guide-field="runningServices">
-              <h4 className="dsh-taskm-section-title">{t('guideRunningServices')}</h4>
-              {renderMarkdown(item.gate.manualGuide.runningServices)}
-            </div>
-            <div className="dsh-taskm-guide-card" data-guide-field="restartGuide">
-              <h4 className="dsh-taskm-section-title">{t('guideRestartGuide')}</h4>
-              {renderMarkdown(item.gate.manualGuide.restartGuide)}
-            </div>
-            <div className="dsh-taskm-guide-card" data-guide-field="userSteps">
-              <h4 className="dsh-taskm-section-title">{t('guideUserSteps')}</h4>
-              {renderMarkdown(item.gate.manualGuide.userSteps)}
-            </div>
-            <div className="dsh-taskm-guide-card" data-guide-field="changedFiles">
-              <h4 className="dsh-taskm-section-title">{t('guideChangedFiles')}</h4>
-              {renderMarkdown(item.gate.manualGuide.changedFiles)}
-            </div>
-            <div className="dsh-taskm-guide-card" data-guide-field="notDone">
-              <h4 className="dsh-taskm-section-title">{t('guideNotDone')}</h4>
-              {renderMarkdown(item.gate.manualGuide.notDone)}
-            </div>
-          </div>
+          <ManualGuideView guide={item.gate.manualGuide} project={item.project} gateId={item.gate.id} t={t} renderMarkdown={renderMarkdown} />
         </section>
       ) : null}
 

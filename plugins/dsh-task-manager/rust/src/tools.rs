@@ -263,7 +263,7 @@ fn all_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_acceptance_submit".into(),
-            description: "验收会话提交逐模块冒烟裁决：pass 时必须提交完整 6 项面向用户的人工测试文档（含已预启动程序、重启方式、纯用户操作步骤、改动文件、未做项），reject 时指定打回目标与原因（自动转回测试会话补复现用例并返工开发）。".into(),
+            description: "验收会话提交逐模块冒烟裁决：pass 时必须提交完整的人工测试文档（启动命令、设备说明、功能点清单、改动文件、未做项），reject 时指定打回目标与原因（自动转回测试会话补复现用例并返工开发）。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -286,16 +286,28 @@ fn all_specs() -> Vec<ToolSpec> {
                     },
                     "manualGuide": {
                         "type": "object",
-                        "description": "verdict=pass 时必填：面向用户的 6 项人工测试文档，缺一不可",
+                        "description": "verdict=pass 时必填：面向用户的人工测试文档",
                         "properties": {
-                            "startup": { "type": "string", "description": "如何启动本次验收、要运行哪几个东西" },
-                            "runningServices": { "type": "string", "description": "已提前在用户桌面运行好的程序/服务/窗口/地址" },
-                            "restartGuide": { "type": "string", "description": "意外关闭或异常后的手动重启步骤" },
-                            "userSteps": { "type": "string", "description": "纯用户视角的验收操作步骤（严禁包含编译/单测等 AI 内部操作）" },
+                            "launch": { "type": "array", "items": { "type": "string" }, "description": "用户点「一键启动」时逐条执行的命令（必须可重复执行）" },
+                            "deviceNotes": { "type": "string", "description": "需要用户亲手连接/操作的设备说明；不需要填空串" },
+                            "features": {
+                                "type": "array",
+                                "description": "要用户验收的功能点清单，至少 1 项",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": { "type": "string", "description": "功能点名称" },
+                                        "howToTest": { "type": "string", "description": "用户怎么操作（纯用户视角，严禁编译/单测等 AI 内部操作）" },
+                                        "expected": { "type": "string", "description": "操作后应该看到什么效果" }
+                                    },
+                                    "required": ["name", "howToTest", "expected"],
+                                    "additionalProperties": false
+                                }
+                            },
                             "changedFiles": { "type": "string", "description": "本次改动的文件清单" },
                             "notDone": { "type": "string", "description": "本次未做项或遗留项清单（无则明确写「无」）" }
                         },
-                        "required": ["startup", "runningServices", "restartGuide", "userSteps", "changedFiles", "notDone"],
+                        "required": ["launch", "features", "changedFiles", "notDone"],
                         "additionalProperties": false
                     }
                 },

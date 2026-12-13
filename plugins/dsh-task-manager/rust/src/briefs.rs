@@ -375,15 +375,13 @@ pub fn acceptance_session_brief(
         1. **不跑单元测试**：前置测试会话已完成单测与补测，本会话专注按真实用户路径逐模块冒烟。\n\
         2. **逐模块简单点一遍**：针对上面每个新增/改动模块，在隔离的 **agent 桌面**（网页优先 `ego-browser`，原生窗口用 `agent-seat-probe`/`scoped-shot`；纯后端/CLI 做黑盒命令冒烟）把核心用户入口简单点一遍、跑一遍，确认无报错、无明显断链即可，不必重复做细粒度全覆盖测试。\n\
         3. **若发现任何问题**：立即调用 `task_acceptance_submit`（`project: \"{project}\"`, `gateId: \"{}\"`, `verdict: \"reject\"`, `rejectGoals: [{{ \"goalId\": \"...\", \"reason\": \"清晰的问题描述与复现操作\" }}]`），系统会自动打回对应测试会话补复现用例并返工开发。\n\
-        4. **若全部模块冒烟通过**：\n\
-           - **提前在用户生产桌面静默运行好**：把需要用户亲手验收的程序/服务提前在用户的**生产桌面后台**启动好（`env -u AGENT_DESKTOP WAYLAND_DISPLAY=$PROD_WAYLAND_DISPLAY DISPLAY=$PROD_DISPLAY NIRI_SOCKET=$PROD_NIRI_SOCKET setsid nohup <命令> >/tmp/<日志> 2>&1 &`，切勿抢占用户当前聚焦窗口；若交付属于已有 dev 服务如 `:3081`，仅确认它在运行即可，**严禁重启生产 `:3080`**）。\n\
-           - 调用 `task_acceptance_submit`（`project: \"{project}\"`, `gateId: \"{}\"`, `verdict: \"pass\"`, `manualGuide: {{ ... }}`）提交**人工测试文档**，以下 6 项全部必填且不得留空：\n\
-             - `startup`：这次验收要如何启动、需要运行哪几个东西。\n\
-             - `runningServices`：已经提前在用户桌面运行好的程序/服务/窗口/访问地址（若无需新开进程，写明现有已运行服务及地址）。\n\
-             - `restartGuide`：如果不小心关掉了或发生异常，用户如何手动重启这些东西。\n\
-             - `userSteps`：**纯用户视角**的验收操作步骤（只写用户怎么点、怎么看、预期看到什么；**严禁**写编译、跑测试等 AI 自己能走的步骤）。\n\
-             - `changedFiles`：本次改动了哪些文件。\n\
-             - `notDone`：本次哪些东西没有做或存在未覆盖范围（若无请明确写「无」）。\n\
+        4. **若全部模块冒烟通过**：调用 `task_acceptance_submit`（`project: \"{project}\"`, `gateId: \"{}\"`, `verdict: \"pass\"`, `manualGuide: {{ ... }}`）提交**人工测试文档**——这是用户验收时唯一会看的东西，只写用户看得懂、用得上的内容：\n\
+           - `launch`（必填，字符串数组）：用户点「一键启动」时逐条执行的命令，写你冒烟时实际跑通的那条启动命令，一条一个程序/服务。**必须可重复执行**（用户可能关掉窗口后再点一次）：后台程序用 `setsid nohup … &`，服务用 `systemctl --user start …`，网页用 `xdg-open <地址>`；不要写会一直占着不退出的命令。按钮由后台服务在用户生产桌面执行，会自动切到生产桌面，命令里不用写桌面环境变量；启动后新出现的窗口会自动切到前台并聚焦，命令里也不要再写聚焦/sleep 等待。\n\
+           - `deviceNotes`（必填字符串，不需要就填空串）：需要用户亲手连接或操作的设备说明（接什么、怎么接、接好怎么确认）。\n\
+           - `features`（必填，数组，至少 1 项）：要用户验收的功能点，每项三个字段都必填：`name` 功能点名称；`howToTest` 用户怎么操作（点哪里、按什么键、输入什么）；`expected` 操作后应该看到什么。\n\
+           - `changedFiles`：本次改动了哪些文件。\n\
+           - `notDone`：本次哪些东西没有做或存在未覆盖范围（若无请明确写「无」）。\n\
+           **不要**提前在用户生产桌面启动待验收程序：用户在验收面板点「一键启动」自己启动（也是意外关闭后的重启方式）。\n\
         5. **严禁**只发文字而不调用 `task_acceptance_submit`。",
         gate.id, gate.id
     );
@@ -396,7 +394,7 @@ pub fn verdict_nudge_brief(is_acceptance: bool, id_desc: &str) -> String {
         format!(
             "# 提醒：请提交正式验收裁决\n\n\
             你刚结束本轮回复，但尚未调用 `task_acceptance_submit`（{id_desc}）。系统不会把纯文本回复当作验收通过。\n\
-            请立即调用 `task_acceptance_submit` 提交 `verdict: \"pass\"`（附完整 6 项 `manualGuide`）或 `verdict: \"reject\"`（附 `rejectGoals`）。"
+            请立即调用 `task_acceptance_submit` 提交 `verdict: \"pass\"`（附完整 `manualGuide`：启动命令 + 功能点清单 + 改动文件 + 未做项）或 `verdict: \"reject\"`（附 `rejectGoals`）。"
         )
     } else {
         format!(
@@ -417,11 +415,13 @@ pub fn acceptance_ready_pm_brief(
         "# 验收会话通过：人工测试文档已就绪\n\n\
         - 项目目录：`{project}`\n\
         - 验收圈：`{}` · {}\n\n\
-        验收会话已完成逐模块冒烟、在用户桌面准备好待验收环境，并提交了人工测试文档。当前验收圈已进入「待人工验收」，无需再打扰开发会话。\n\n\
-        ## 已运行项\n{}\n\n\
-        ## 改动文件\n{}\n\n\
+        验收会话已完成逐模块冒烟并提交了人工测试文档。当前验收圈已进入「待人工验收」，无需再打扰开发会话。\n\n\
+        ## 功能点\n{}\n\n\
         ## 未做项\n{}\n",
-        gate.id, gate.title, guide.running_services, guide.changed_files, guide.not_done
+        gate.id,
+        gate.title,
+        guide.features.iter().map(|f| format!("- {}", f.name)).collect::<Vec<_>>().join("\n"),
+        guide.not_done
     )
 }
 

@@ -23,10 +23,14 @@ export interface TaskQuestion {
 export interface TaskReport { text: string; at: number; evidence?: string[]; status?: string }
 export type TaskPhase = 'dev' | 'testing' | 'done'
 export type AcceptanceState = 'idle' | 'running' | 'ready-for-human' | 'rejected' | 'blocked'
+export interface GuideFeature { name: string; howToTest: string; expected: string }
 export interface ManualAcceptanceGuide {
-  startup: string; runningServices: string; restartGuide: string
-  userSteps: string; changedFiles: string; notDone: string; updatedAt: number
+  launch: string[]; deviceNotes: string; features: GuideFeature[]
+  changedFiles: string; notDone: string; updatedAt: number
+  // 旧版 6 段纯文本字段：升级前写入的文档还会带这些，新文档不再有
+  startup?: string; runningServices?: string; restartGuide?: string; userSteps?: string
 }
+export interface GuideLaunchResult { gateId: string; ok: boolean; output: string }
 export interface TaskRecord {
   id: string; title: string; content: string; status: Status
   project: string; directory: string; runMode: RunMode
@@ -212,8 +216,11 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     continueTest: '继续再跑 1 轮', skipTest: '跳过测试放行',
     rerunAcceptance: '重跑验收', skipAcceptance: '跳过自动验收',
     accStateIdle: '未验收', accStateRunning: '自动验收中', accStateReadyForHuman: '待人工验收', accStateRejected: '验收打回', accStateBlocked: '验收阻塞',
-    manualGuideTitle: '人工测试文档', guideStartup: '如何启动验收', guideRunningServices: '已在桌面预启动的程序/服务',
-    guideRestartGuide: '意外关闭后的重启方式', guideUserSteps: '用户验收操作步骤', guideChangedFiles: '改动文件清单', guideNotDone: '未做项清单',
+    manualGuideTitle: '人工测试文档', guideLaunch: '一键启动全部服务', guideLaunching: '启动中…', guideLaunchNone: '这份文档没有启动命令',
+    guideDeviceNotes: '需要你连接的设备', guideFeatures: '功能点清单', guideHowToTest: '怎么测', guideExpected: '应该看到',
+    guideExtraToggle: '改动文件与未做项', guideChangedFiles: '改动文件清单', guideNotDone: '未做项清单',
+    guideLegacyHint: '这是旧版格式的文档（没有一键启动与功能点清单），点「重跑验收」重新生成。',
+    guideStartup: '如何启动验收', guideRunningServices: '已在桌面预启动的程序/服务', guideRestartGuide: '意外关闭后的重启方式', guideUserSteps: '用户验收操作步骤',
     devTestReportsToggle: '展开开发 / 测试原始执行汇报',
     routingAcceptanceLabel: '验收会话模型（可选）', routingAcceptanceHint: '留空默认自动跟随测试会话最高档（即开发 + 1 档）', routingAcceptanceAuto: '自动跟随测试档位',
     rerunAcceptanceNotice: '已重新拉起验收会话', skipAcceptanceNotice: '已跳过自动验收，可直接人工验收',
@@ -294,8 +301,11 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     continueTest: 'Run 1 More Round', skipTest: 'Skip Test & Release',
     rerunAcceptance: 'Rerun Acceptance', skipAcceptance: 'Skip Auto Acceptance',
     accStateIdle: 'Idle', accStateRunning: 'Auto-Accepting', accStateReadyForHuman: 'Ready for Human', accStateRejected: 'Rejected', accStateBlocked: 'Blocked',
-    manualGuideTitle: 'Manual Acceptance Guide', guideStartup: 'How to Start Acceptance', guideRunningServices: 'Pre-launched Apps / Services',
-    guideRestartGuide: 'How to Restart if Closed', guideUserSteps: 'User Acceptance Steps', guideChangedFiles: 'Changed Files', guideNotDone: 'Not Done / Gaps',
+    manualGuideTitle: 'Manual Acceptance Guide', guideLaunch: 'Launch Everything', guideLaunching: 'Launching…', guideLaunchNone: 'This guide has no launch commands',
+    guideDeviceNotes: 'Devices to Connect', guideFeatures: 'Feature Checklist', guideHowToTest: 'How to Test', guideExpected: 'Expected Result',
+    guideExtraToggle: 'Changed Files & Gaps', guideChangedFiles: 'Changed Files', guideNotDone: 'Not Done / Gaps',
+    guideLegacyHint: 'Legacy guide format (no launch button or feature checklist). Click "Rerun Acceptance" to regenerate.',
+    guideStartup: 'How to Start Acceptance', guideRunningServices: 'Pre-launched Apps / Services', guideRestartGuide: 'How to Restart if Closed', guideUserSteps: 'User Acceptance Steps',
     devTestReportsToggle: 'Show Dev / Test Execution Reports',
     routingAcceptanceLabel: 'Acceptance Session Model (Optional)', routingAcceptanceHint: 'Leave empty to follow the highest test tier (Dev + 1 tier)', routingAcceptanceAuto: 'Auto (follow test tier)',
     rerunAcceptanceNotice: 'Acceptance session restarted', skipAcceptanceNotice: 'Auto acceptance skipped; ready for manual review',

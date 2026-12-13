@@ -14,7 +14,7 @@ use crate::git;
 use crate::graph;
 use crate::models::{
     AcceptanceGate, AcceptanceState, ContextInfo, EXEC_PRESET, ErrorCode, GLOBAL_MANAGER_PRESET,
-    GateDecision, GateVerdict, GoalNode, MAX_ACCEPTANCE_ROUNDS, MAX_AUTO_RETRIES,
+    FeaturePoint, GateDecision, GateVerdict, GoalNode, MAX_ACCEPTANCE_ROUNDS, MAX_AUTO_RETRIES,
     MAX_CONCURRENT_PER_PROJECT, MAX_TEST_ROUNDS, MAX_VERDICT_NUDGES, ManagerEntry,
     ManualAcceptanceGuide, ModelAttempt, ModelCatalogEntry, ModelRoutingConfig, OrchestratorError,
     PROJECT_MANAGER_PRESET, ProjectGraph, QuestionAnswer, Result, RunMode, SidebarDoneState,
@@ -29,13 +29,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 
 const DEFAULT_RECONCILE_IDLE_MS: i64 = 180_000;
 const ERROR_RETRY_COOLDOWN_MS: i64 = 15_000;
 const DEFAULT_RECONCILE_LIMIT: usize = 50;
 const EMPTY_GOAL_NUDGE_COOLDOWN_MS: i64 = 600_000;
 const MAX_EMPTY_GOAL_NUDGES_PER_SNAPSHOT: u32 = 2;
+const GUIDE_LAUNCH_TIMEOUT_SECS: u64 = 120;
+const GUIDE_LAUNCH_OUTPUT_MAX: usize = 4000;
+/// 启动命令的前缀：把显示环境切到用户生产桌面（PROD_* 由 agent 桌面钩子在 AGENT_DESKTOP=0 时导出）。
+const GUIDE_LAUNCH_PRELUDE: &str = "export WAYLAND_DISPLAY=\"${PROD_WAYLAND_DISPLAY:-$WAYLAND_DISPLAY}\" DISPLAY=\"${PROD_DISPLAY:-$DISPLAY}\" NIRI_SOCKET=\"${PROD_NIRI_SOCKET:-$NIRI_SOCKET}\"";
 
 /// Per-key async mutex map using Weak entries so idle keys never leak.
 #[derive(Default)]
@@ -300,10 +308,11 @@ pub struct AcceptanceRejectGoalInput {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualGuideInput {
-    pub startup: String,
-    pub running_services: String,
-    pub restart_guide: String,
-    pub user_steps: String,
+    #[serde(default)]
+    pub launch: Vec<String>,
+    #[serde(default)]
+    pub device_notes: String,
+    pub features: Vec<FeaturePoint>,
     pub changed_files: String,
     pub not_done: String,
 }
@@ -330,6 +339,80 @@ pub struct AcceptanceSubmitResult {
     pub acceptance_state: AcceptanceState,
     pub summary: String,
     pub graph: ProjectGraph,
+}
+
+/// 一键启动的执行结果：`output` 是逐条命令与其输出的拼接文本，`ok` 表示全部成功。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideLaunchResult {
+    pub gate_id: String,
+    pub ok: bool,
+    pub output: String,
+}
+
+fn clip_launch_output(text: &str) -> String {
+    if text.chars().count() <= GUIDE_LAUNCH_OUTPUT_MAX {
+        return text.to_string();
+    }
+    format!("{}…（输出过长已截断）", text.chars().take(GUIDE_LAUNCH_OUTPUT_MAX).collect::<String>())
+}
+
+/// 用户生产桌面上的 niri 窗口 id（与启动命令同一套环境变量，才问得到生产合成器）。
+async fn prod_niri_window_ids() -> Option<Vec<u64>> {
+    let out = Command::new("bash")
+        .arg("-lc")
+        .arg(format!("{GUIDE_LAUNCH_PRELUDE}; niri msg --json windows 2>/dev/null"))
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    parse_niri_window_ids(&out.stdout)
+}
+
+fn parse_niri_window_ids(stdout: &[u8]) -> Option<Vec<u64>> {
+    let windows = serde_json::from_slice::<Value>(stdout).ok()?;
+    Some(windows.as_array()?.iter().filter_map(|w| w.get("id")?.as_u64()).collect())
+}
+
+/// niri 平铺布局下新窗口落在可视区外且不抢焦点，用户会以为「点了没反应」：启动后把新窗口拉到眼前。
+async fn reveal_launched_window(before: Vec<u64>) {
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let Some(ids) = prod_niri_window_ids().await else { continue };
+        let Some(id) = ids.iter().copied().filter(|id| !before.contains(id)).max() else {
+            continue;
+        };
+        let _ = Command::new("bash")
+            .arg("-lc")
+            .arg(format!("{GUIDE_LAUNCH_PRELUDE}; niri msg action focus-window --id {id}"))
+            .output()
+            .await;
+        return;
+    }
+}
+
+fn spawn_pipe_drain(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>,
+) -> (Arc<std::sync::Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>) {
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let buf_c = Arc::clone(&buf);
+    let handle = tokio::spawn(async move {
+        let Some(mut pipe) = pipe else { return };
+        let mut tmp = [0u8; 4096];
+        let cap = GUIDE_LAUNCH_OUTPUT_MAX * 4;
+        while let Ok(n) = pipe.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut g) = buf_c.lock()
+                && g.len() < cap
+            {
+                let take = (cap - g.len()).min(n);
+                g.extend_from_slice(&tmp[..take]);
+            }
+        }
+    });
+    (buf, handle)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -383,6 +466,7 @@ pub struct TaskManagerEngine {
     reconcile_lock: tokio::sync::Mutex<()>,
     empty_goal_nudges: std::sync::Mutex<HashMap<String, EmptyGoalNudgeState>>,
     errored_sessions: std::sync::Mutex<HashMap<String, (i64, String)>>,
+    errored_models: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl TaskManagerEngine {
@@ -398,6 +482,7 @@ impl TaskManagerEngine {
             reconcile_lock: tokio::sync::Mutex::new(()),
             empty_goal_nudges: std::sync::Mutex::new(HashMap::new()),
             errored_sessions: std::sync::Mutex::new(HashMap::new()),
+            errored_models: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -695,34 +780,106 @@ impl TaskManagerEngine {
         Some((routing.escalation_ladder[next_idx].clone(), next_idx as u32))
     }
 
-    /// Return the next strictly higher model in `escalation_ladder`, or `None` if already at top.
-    fn resolve_strictly_higher_model(&self, current_model: Option<&str>) -> Option<(String, u32)> {
+
+    fn model_ladder_rank(&self, route: &str) -> Option<usize> {
+        let routing = self.store.load_routing().unwrap_or_default();
+        routing.escalation_ladder.iter().position(|r| r == route)
+    }
+
+    fn task_error_key(task_id: &str, phase: TaskPhase) -> String {
+        let tag = if phase == TaskPhase::Testing { "testing" } else { "dev" };
+        format!("task:{task_id}:{tag}")
+    }
+
+    fn gate_error_key(project: &str, gate_id: &str) -> String {
+        format!("gate:{project}:{gate_id}")
+    }
+
+    fn record_errored_model(&self, key: &str, model: Option<&str>) {
+        let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Ok(mut map) = self.errored_models.lock() {
+            map.entry(key.to_string()).or_default().insert(m.to_string());
+        }
+    }
+
+    fn clear_errored_models(&self, key: &str) {
+        if let Ok(mut map) = self.errored_models.lock() {
+            map.remove(key);
+        }
+    }
+
+    fn get_errored_models(&self, key: &str) -> HashSet<String> {
+        self.errored_models
+            .lock()
+            .ok()
+            .and_then(|map| map.get(key).cloned())
+            .unwrap_or_default()
+    }
+
+    fn is_quota_error_text(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("quota")
+            || lower.contains("resource_exhausted")
+            || lower.contains("usage limit reached")
+            || lower.contains("insufficient_balance")
+            || lower.contains("insufficient balance")
+            || lower.contains("rate_limit")
+            || lower.contains("rate limit")
+            || msg.contains("余额不足")
+            || msg.contains("402")
+    }
+
+    fn is_in_band_quota_or_error_reply(text: &str) -> bool {
+        let trimmed = text.trim();
+        if !trimmed.starts_with('⚠') {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        lower.contains("quota reached")
+            || lower.contains("usage limit reached")
+            || lower.contains("api error (")
+            || lower.contains("resource_exhausted")
+    }
+
+    /// Pick the next untried model after a session error.
+    /// Prefers strictly higher models first; on quota errors when no higher model is untried,
+    /// falls back to the highest remaining untried model in `escalation_ladder` without ping-ponging.
+    fn resolve_next_model_after_error(
+        &self,
+        current_model: Option<&str>,
+        error_key: &str,
+        allow_downgrade_fallback: bool,
+    ) -> Option<(String, u32)> {
         let routing = self.store.load_routing().unwrap_or_default();
         let ladder = &routing.escalation_ladder;
         if ladder.is_empty() {
             return None;
         }
-        let Some(cur) = current_model.map(str::trim).filter(|s| !s.is_empty()) else {
-            return ladder.get(1).map(|m| (m.clone(), 1)).or_else(|| Some((ladder[0].clone(), 0)));
+        let tried = self.get_errored_models(error_key);
+        let cur = current_model.map(str::trim).filter(|s| !s.is_empty());
+        let is_eligible = |candidate: &str| -> bool {
+            cur != Some(candidate) && !tried.contains(candidate)
         };
-        if let Some(pos) = ladder.iter().position(|r| r == cur) {
-            let next = pos + 1;
-            if next < ladder.len() {
-                return Some((ladder[next].clone(), next as u32));
-            }
-            return None;
-        }
-        let top = ladder.len() - 1;
-        if ladder[top] != cur {
-            Some((ladder[top].clone(), top as u32))
-        } else {
-            None
-        }
-    }
 
-    fn model_ladder_rank(&self, route: &str) -> Option<usize> {
-        let routing = self.store.load_routing().unwrap_or_default();
-        routing.escalation_ladder.iter().position(|r| r == route)
+        let start_idx = match cur.and_then(|c| ladder.iter().position(|r| r == c)) {
+            Some(pos) => pos + 1,
+            None => 0,
+        };
+        for (idx, candidate) in ladder.iter().enumerate().skip(start_idx) {
+            if is_eligible(candidate) {
+                return Some((candidate.clone(), idx as u32));
+            }
+        }
+        if allow_downgrade_fallback {
+            for (idx, candidate) in ladder.iter().enumerate().rev() {
+                if is_eligible(candidate) {
+                    return Some((candidate.clone(), idx as u32));
+                }
+            }
+        }
+        None
     }
 
     pub fn list_graphs(&self, project: Option<&str>) -> Result<Vec<ProjectGraph>> {
@@ -1418,6 +1575,7 @@ impl TaskManagerEngine {
                         ) {
                             t.status = Status::Running;
                             t.pause_reason = None;
+                            t.test_nudge_count = 0;
                             t.acknowledged = false;
                             t.title = strip_done_title_suffix(&t.title);
                             reopened_from_done = was_done;
@@ -1447,33 +1605,45 @@ impl TaskManagerEngine {
                 ));
             };
             let brief = briefs::question_answer_brief(&updated, answered, answer_text);
+            let mut final_updated = updated.clone();
             let mut delivered = "none".to_string();
-            let primary_sid = if updated.phase == TaskPhase::Testing {
-                updated.test_session_id.as_deref().or(updated.exec_session_id.as_deref())
-            } else {
-                updated.exec_session_id.as_deref()
-            };
-            let targets = [
-                primary_sid,
-                updated.exec_session_id.as_deref(),
-                updated.project_session_id.as_deref(),
-                updated.global_session_id.as_deref(),
-            ];
-            for target in targets.into_iter().flatten() {
-                if let Ok(resp) = self
-                    .bridge
-                    .deliver_message(DeliverMessageRequest {
-                        session_id: target.to_string(),
-                        text: brief.clone(),
-                        source: MessageSourceKind::User,
-                    })
-                    .await
-                {
-                    delivered = resp.transport.as_str().to_string();
-                    break;
+            let mut switched_test_session = false;
+            if let Ok(Some(switched)) = self
+                .switch_test_session_if_quota_locked(&updated, "人工回复配额切换", Some(&brief))
+                .await
+            {
+                final_updated = switched;
+                delivered = "new-session".to_string();
+                switched_test_session = true;
+            }
+            if !switched_test_session {
+                let primary_sid = if updated.phase == TaskPhase::Testing {
+                    updated.test_session_id.as_deref().or(updated.exec_session_id.as_deref())
+                } else {
+                    updated.exec_session_id.as_deref()
+                };
+                let targets = [
+                    primary_sid,
+                    updated.exec_session_id.as_deref(),
+                    updated.project_session_id.as_deref(),
+                    updated.global_session_id.as_deref(),
+                ];
+                for target in targets.into_iter().flatten() {
+                    if let Ok(resp) = self
+                        .bridge
+                        .deliver_message(DeliverMessageRequest {
+                            session_id: target.to_string(),
+                            text: brief.clone(),
+                            source: MessageSourceKind::User,
+                        })
+                        .await
+                    {
+                        delivered = resp.transport.as_str().to_string();
+                        break;
+                    }
                 }
             }
-            (updated, delivered, reopened_from_done)
+            (final_updated, delivered, reopened_from_done)
         };
 
         if reopened_from_done
@@ -1578,6 +1748,55 @@ impl TaskManagerEngine {
             .await;
         self.clear_sidebar_shown(Some(&test_sid));
         Ok(updated)
+    }
+
+    /// If a Testing task paused/stopped due to quota exhaustion on `test_model`, switch to
+    /// the next untried model in `escalation_ladder` in a brand-new session. Caller holds `task_locks`.
+    async fn switch_test_session_if_quota_locked(
+        &self,
+        task: &TaskRecord,
+        reason_prefix: &str,
+        extra_brief: Option<&str>,
+    ) -> Result<Option<TaskRecord>> {
+        if task.phase != TaskPhase::Testing {
+            return Ok(None);
+        }
+        let quota_hit = task
+            .report
+            .as_ref()
+            .is_some_and(|r| Self::is_in_band_quota_or_error_reply(&r.text) || Self::is_quota_error_text(&r.text))
+            || task
+                .test_session_id
+                .as_deref()
+                .and_then(|s| self.peek_session_error(s))
+                .is_some_and(|(_, m)| Self::is_quota_error_text(&m));
+        if !quota_hit {
+            return Ok(None);
+        }
+        let phase_key = Self::task_error_key(&task.id, TaskPhase::Testing);
+        self.record_errored_model(&phase_key, task.test_model.as_deref());
+        let Some((next_model, _)) = self.resolve_next_model_after_error(task.test_model.as_deref(), &phase_key, true) else {
+            return Ok(None);
+        };
+        if let Some(old_sid) = task.test_session_id.as_deref() {
+            self.clear_session_error(old_sid);
+        }
+        let mut handoff = format!("【{reason_prefix}】原测试模型已达配额上限，已切换至 `{next_model}` 新开测试会话接力。");
+        if let Some(extra) = extra_brief.map(str::trim).filter(|s| !s.is_empty()) {
+            handoff.push_str("\n\n");
+            handoff.push_str(extra);
+        }
+        let switched = self
+            .launch_or_wake_test_session_inner_locked(
+                &task.id,
+                task.report.as_ref(),
+                task.pending_acceptance_feedback.as_deref(),
+                true,
+                Some(next_model),
+                Some(&handoff),
+            )
+            .await?;
+        Ok(Some(switched))
     }
 
     pub async fn submit_report(
@@ -1920,7 +2139,14 @@ impl TaskManagerEngine {
                     Ok(())
                 })?;
                 let updated = if task.phase == TaskPhase::Testing {
-                    self.launch_or_wake_test_session_locked(tid, task.report.as_ref(), task.pending_acceptance_feedback.as_deref()).await?
+                    if let Some(switched) = self
+                        .switch_test_session_if_quota_locked(&task, "人工继续配额切换", None)
+                        .await?
+                    {
+                        switched
+                    } else {
+                        self.launch_or_wake_test_session_locked(tid, task.report.as_ref(), task.pending_acceptance_feedback.as_deref()).await?
+                    }
                 } else {
                     self.start_execution_locked(tid, None).await?.task
                 };
@@ -1949,6 +2175,8 @@ impl TaskManagerEngine {
                     }
                     Ok(())
                 })?;
+                self.clear_errored_models(&Self::task_error_key(&updated.id, TaskPhase::Dev));
+                self.clear_errored_models(&Self::task_error_key(&updated.id, TaskPhase::Testing));
                 self.clear_sidebar_shown(updated.test_session_id.as_deref());
                 drop(_task_guard);
                 if let Some(gid) = updated.goal_id.as_deref() {
@@ -2018,6 +2246,8 @@ impl TaskManagerEngine {
                 })
             }
             "retry" => {
+                self.clear_errored_models(&Self::task_error_key(tid, TaskPhase::Dev));
+                self.clear_errored_models(&Self::task_error_key(tid, TaskPhase::Testing));
                 self.store.mutate_task(tid, |t| {
                     t.auto_retries = 0;
                     Ok(())
@@ -3024,6 +3254,101 @@ impl TaskManagerEngine {
     }
 
     /// Handle `task_acceptance_submit` from an Acceptance Session (or Project/General).
+    /// 一键启动人工测试文档里的全部命令：在用户生产桌面执行（不进 agent 桌面），逐条收集输出。
+    pub async fn launch_acceptance_guide(&self, project: &str, gate_id: &str) -> Result<GuideLaunchResult> {
+        let project_root = self.resolve_path(project)?;
+        let graph = self
+            .store
+            .get_graph(&project_root.to_string_lossy())?
+            .ok_or_else(|| OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found"))?;
+        let gate_id = gate_id.trim();
+        let guide = graph
+            .gates
+            .iter()
+            .find(|g| g.id == gate_id)
+            .and_then(|g| g.manual_guide.as_ref())
+            .ok_or_else(|| {
+                OrchestratorError::new(ErrorCode::TaskNotFound, format!("验收圈 {gate_id} 没有人工测试文档"))
+            })?;
+        let commands: Vec<&str> = guide.launch.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).collect();
+        if commands.is_empty() {
+            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "人工测试文档里没有启动命令"));
+        }
+
+        let seen_windows = prod_niri_window_ids().await;
+        let mut ok = true;
+        let mut output = String::new();
+        for cmd in commands {
+            output.push_str(&format!("$ {cmd}\n"));
+            // AGENT_DESKTOP=0：钩子只导出 PROD_* 就返回，不会把窗口改投到 agent 桌面（否则用户看不见）。
+            let spawned = Command::new("bash")
+                .arg("-lc")
+                .arg(format!("{GUIDE_LAUNCH_PRELUDE}; {cmd}"))
+                .current_dir(&project_root)
+                .env("AGENT_DESKTOP", "0")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn();
+            let mut child = match spawned {
+                Ok(c) => c,
+                Err(e) => {
+                    ok = false;
+                    output.push_str(&format!("启动失败：{e}\n\n"));
+                    continue;
+                }
+            };
+            let (out_buf, mut out_task) = spawn_pipe_drain(child.stdout.take());
+            let (err_buf, mut err_task) = spawn_pipe_drain(child.stderr.take());
+            // 只等 shell 自身退出，不等后台子进程关管道（setsid/xdg-open 常继承 stdout/stderr）。
+            match tokio::time::timeout(Duration::from_secs(GUIDE_LAUNCH_TIMEOUT_SECS), child.wait()).await {
+                Ok(Ok(status)) => {
+                    let _ = tokio::time::timeout(Duration::from_millis(150), async {
+                        let _ = tokio::join!(&mut out_task, &mut err_task);
+                    })
+                    .await;
+                    out_task.abort();
+                    err_task.abort();
+                    let so = String::from_utf8_lossy(&out_buf.lock().unwrap()).into_owned();
+                    let se = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
+                    let text = format!("{so}{se}");
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        output.push_str(&clip_launch_output(text));
+                        output.push('\n');
+                    }
+                    if !status.success() {
+                        ok = false;
+                        output.push_str(&format!("[退出码 {}]\n", status.code().unwrap_or(-1)));
+                    }
+                }
+                Ok(Err(e)) => {
+                    out_task.abort();
+                    err_task.abort();
+                    ok = false;
+                    output.push_str(&format!("执行失败：{e}\n"));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    out_task.abort();
+                    err_task.abort();
+                    ok = false;
+                    output.push_str(&format!("[超时 {GUIDE_LAUNCH_TIMEOUT_SECS}s，已终止]\n"));
+                }
+            }
+            output.push('\n');
+        }
+        if let Some(before) = seen_windows {
+            tokio::spawn(reveal_launched_window(before));
+        }
+        Ok(GuideLaunchResult {
+            gate_id: gate_id.to_string(),
+            ok,
+            output: output.trim_end().to_string(),
+        })
+    }
+
     pub async fn submit_acceptance(
         &self,
         input: AcceptanceSubmitInput,
@@ -3049,16 +3374,32 @@ impl TaskManagerEngine {
             let raw_guide = input.manual_guide.ok_or_else(|| {
                 OrchestratorError::new(
                     ErrorCode::InvalidInput,
-                    "验收通过（pass）必须提交完整的 manualGuide（包含 6 项人工测试文档）",
+                    "验收通过（pass）必须提交完整的 manualGuide（启动命令 + 功能点清单 + 改动文件 + 未做项）",
                 )
             })?;
             let guide = ManualAcceptanceGuide {
-                startup: raw_guide.startup.trim().to_string(),
-                running_services: raw_guide.running_services.trim().to_string(),
-                restart_guide: raw_guide.restart_guide.trim().to_string(),
-                user_steps: raw_guide.user_steps.trim().to_string(),
+                launch: raw_guide
+                    .launch
+                    .iter()
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect(),
+                device_notes: raw_guide.device_notes.trim().to_string(),
+                features: raw_guide
+                    .features
+                    .into_iter()
+                    .map(|f| FeaturePoint {
+                        name: f.name.trim().to_string(),
+                        how_to_test: f.how_to_test.trim().to_string(),
+                        expected: f.expected.trim().to_string(),
+                    })
+                    .collect(),
                 changed_files: raw_guide.changed_files.trim().to_string(),
                 not_done: raw_guide.not_done.trim().to_string(),
+                startup: None,
+                running_services: None,
+                restart_guide: None,
+                user_steps: None,
                 updated_at: now_ms(),
             };
             guide.validate()?;
@@ -3096,6 +3437,7 @@ impl TaskManagerEngine {
                 let snap = gate.clone();
                 graph.updated_at = stamp;
                 self.store.upsert_graph(&graph)?;
+                self.clear_errored_models(&Self::gate_error_key(&project_root, gate_id));
                 (graph, snap)
             };
 
@@ -3739,7 +4081,8 @@ impl TaskManagerEngine {
                         "gateId is required for rerun_acceptance",
                     ));
                 }
-                let gate_goal_ids = {
+                let gate_key = Self::gate_error_key(&project_root, gate_id);
+                let (gate_goal_ids, prev_model, prev_sid, was_quota) = {
                     let _graph_guard = self.graph_locks.lock(&project_root).await;
                     let mut graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
                         OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found")
@@ -3748,6 +4091,13 @@ impl TaskManagerEngine {
                         OrchestratorError::new(ErrorCode::TaskNotFound, format!("acceptance gate {gate_id} not found"))
                     })?;
                     let gids = gate.goal_ids.clone();
+                    let prev_model = gate.acceptance_model.clone();
+                    let prev_sid = gate.acceptance_session_id.clone();
+                    let was_quota = gate
+                        .acceptance_last_note
+                        .as_deref()
+                        .is_some_and(|n| Self::is_in_band_quota_or_error_reply(n) || Self::is_quota_error_text(n))
+                        || prev_sid.as_deref().and_then(|s| self.peek_session_error(s)).is_some_and(|(_, m)| Self::is_quota_error_text(&m));
                     gate.decisions.clear();
                     gate.manual_guide = None;
                     gate.acceptance_round = gate.acceptance_round.saturating_sub(1);
@@ -3758,10 +4108,24 @@ impl TaskManagerEngine {
                     gate.updated_at = now_ms();
                     graph.updated_at = gate.updated_at;
                     self.store.upsert_graph(&graph)?;
-                    gids
+                    (gids, prev_model, prev_sid, was_quota)
                 };
                 self.clear_acceptance_gate_pauses(&project_root, &gate_goal_ids, "人工触发重跑验收").await;
-                let updated = self.start_gate_acceptance(&project_root, gate_id).await?;
+                let updated = if was_quota {
+                    self.record_errored_model(&gate_key, prev_model.as_deref());
+                    if let Some(old_sid) = prev_sid.as_deref() {
+                        self.clear_session_error(old_sid);
+                    }
+                    if let Some((next_model, _)) = self.resolve_next_model_after_error(prev_model.as_deref(), &gate_key, true) {
+                        let note = format!("【人工重跑配额切换】原验收模型已达配额上限，已切换至 `{next_model}` 新开验收会话。");
+                        self.start_gate_acceptance_inner(&project_root, gate_id, true, Some(next_model), Some(&note), true).await?
+                    } else {
+                        self.start_gate_acceptance(&project_root, gate_id).await?
+                    }
+                } else {
+                    self.clear_errored_models(&gate_key);
+                    self.start_gate_acceptance(&project_root, gate_id).await?
+                };
                 Ok(GraphActionResult {
                     ok: true,
                     graph: Some(updated),
@@ -4073,8 +4437,10 @@ impl TaskManagerEngine {
                 continue;
             }
             let err_note = err_info.as_ref().map(|(_, m)| m.as_str()).unwrap_or("会话中断或长时间无活动");
+            let is_quota = err_info.as_ref().is_some_and(|(_, m)| Self::is_quota_error_text(m));
+            let phase_key = Self::task_error_key(&fresh.id, fresh.phase);
 
-            if fresh.auto_retries < MAX_AUTO_RETRIES {
+            if !is_quota && fresh.auto_retries < MAX_AUTO_RETRIES {
                 let attempt = fresh.auto_retries + 1;
                 if let Some(sid) = active_sid {
                     self.clear_session_error(sid);
@@ -4114,14 +4480,21 @@ impl TaskManagerEngine {
                 } else {
                     fresh.model.as_deref()
                 };
-                if let Some((next_model, next_idx)) = self.resolve_strictly_higher_model(cur_model) {
+                self.record_errored_model(&phase_key, cur_model);
+                if let Some((next_model, next_idx)) = self.resolve_next_model_after_error(cur_model, &phase_key, is_quota) {
                     if let Some(sid) = active_sid {
                         self.clear_session_error(sid);
                     }
                     let prev_label = cur_model.unwrap_or("原模型");
-                    let handoff = format!(
-                        "【异常升级交接】上一模型（{prev_label}）在原会话连续重试 {MAX_AUTO_RETRIES} 次仍未恢复（{err_note}），已自动升级切换至 `{next_model}` 并新开会话接力。请先核查当前工作目录已有进度与改动，避免重复劳动，接着完成剩余工作并调用正式工具回报。"
-                    );
+                    let handoff = if is_quota {
+                        format!(
+                            "【配额切换交接】上一模型（{prev_label}）触发配额/限流上限（{err_note}），已自动切换至 `{next_model}` 并新开会话接力。请先核查当前工作目录已有进度与改动，避免重复劳动，接着完成剩余工作并调用正式工具回报。"
+                        )
+                    } else {
+                        format!(
+                            "【异常升级交接】上一模型（{prev_label}）在原会话连续重试 {MAX_AUTO_RETRIES} 次仍未恢复（{err_note}），已自动升级切换至 `{next_model}` 并新开会话接力。请先核查当前工作目录已有进度与改动，避免重复劳动，接着完成剩余工作并调用正式工具回报。"
+                        )
+                    };
                     let escalated_ok = if fresh.phase == TaskPhase::Testing {
                         self.launch_or_wake_test_session_inner_locked(
                             &fresh.id,
@@ -4230,6 +4603,8 @@ impl TaskManagerEngine {
             let gate_id = gate.id.clone();
             let gate_title = gate.title.clone();
             let cur_model = gate.acceptance_model.clone();
+            let is_quota = err_info.as_ref().is_some_and(|(_, m)| Self::is_quota_error_text(m));
+            let gate_key = Self::gate_error_key(&project_root, &gate_id);
 
             enum GateReconcileAction {
                 Skip,
@@ -4248,7 +4623,7 @@ impl TaskManagerEngine {
                 };
                 if fg.acceptance_state != AcceptanceState::Running {
                     GateReconcileAction::Skip
-                } else if fg.acceptance_auto_retries < MAX_AUTO_RETRIES {
+                } else if !is_quota && fg.acceptance_auto_retries < MAX_AUTO_RETRIES {
                     fg.acceptance_auto_retries += 1;
                     let attempt = fg.acceptance_auto_retries;
                     fg.acceptance_last_note = Some(format!("验收会话异常中断，自动第 {attempt}/{MAX_AUTO_RETRIES} 次重试（{err_note}）"));
@@ -4256,22 +4631,24 @@ impl TaskManagerEngine {
                     fg_graph.updated_at = fg.updated_at;
                     let _ = self.store.upsert_graph(&fg_graph);
                     GateReconcileAction::RetrySame(attempt)
-                } else if let Some((next_model, _)) = self.resolve_strictly_higher_model(fg.acceptance_model.as_deref()) {
-                    GateReconcileAction::EscalateNew(next_model)
                 } else {
-                    let gids = fg.goal_ids.clone();
-                    fg.acceptance_state = AcceptanceState::Blocked;
-                    fg.acceptance_auto_retries = 0;
-                    fg.acceptance_last_note = Some(format!(
-                        "验收会话在最高档模型（{}）连续重试 {} 次仍失败（{}），已暂停等待人工处理",
-                        fg.acceptance_model.as_deref().unwrap_or("默认模型"),
-                        MAX_AUTO_RETRIES,
-                        err_note
-                    ));
-                    fg.updated_at = now_ms();
-                    fg_graph.updated_at = fg.updated_at;
-                    let _ = self.store.upsert_graph(&fg_graph);
-                    GateReconcileAction::BlockAtTop(gids)
+                    self.record_errored_model(&gate_key, fg.acceptance_model.as_deref());
+                    if let Some((next_model, _)) = self.resolve_next_model_after_error(fg.acceptance_model.as_deref(), &gate_key, is_quota) {
+                        GateReconcileAction::EscalateNew(next_model)
+                    } else {
+                        let gids = fg.goal_ids.clone();
+                        fg.acceptance_state = AcceptanceState::Blocked;
+                        fg.acceptance_auto_retries = 0;
+                        fg.acceptance_last_note = Some(format!(
+                            "验收会话在可用模型（{}）失败且无其他备用模型（{}），已暂停等待人工处理",
+                            fg.acceptance_model.as_deref().unwrap_or("默认模型"),
+                            err_note
+                        ));
+                        fg.updated_at = now_ms();
+                        fg_graph.updated_at = fg.updated_at;
+                        let _ = self.store.upsert_graph(&fg_graph);
+                        GateReconcileAction::BlockAtTop(gids)
+                    }
                 }
             };
 
@@ -4281,7 +4658,7 @@ impl TaskManagerEngine {
                     if let Some(sid) = acc_sid {
                         self.clear_session_error(sid);
                     }
-                    let retry_note = format!("【验收自动重试 {attempt}/{MAX_AUTO_RETRIES}】上一轮验收异常中断（{err_note}），请接着已有核查进度继续完成逐模块冒烟，并调用 task_acceptance_submit 提交正式裁决与 6 字段人工测试文档。");
+                    let retry_note = format!("【验收自动重试 {attempt}/{MAX_AUTO_RETRIES}】上一轮验收异常中断（{err_note}），请接着已有核查进度继续完成逐模块冒烟，并调用 task_acceptance_submit 提交正式裁决与人工测试文档。");
                     if self
                         .start_gate_acceptance_inner(&project_root, &gate_id, false, None, Some(&retry_note), false)
                         .await
@@ -4295,9 +4672,15 @@ impl TaskManagerEngine {
                         self.clear_session_error(sid);
                     }
                     let prev_label = cur_model.as_deref().unwrap_or("原验收模型");
-                    let handoff = format!(
-                        "【验收异常升级交接】上一验收模型（{prev_label}）在原会话连续重试 {MAX_AUTO_RETRIES} 次仍未恢复（{err_note}），已自动升级切换至 `{next_model}` 并新开验收会话接力。请检查项目现有改动与服务状态，逐模块完成冒烟验证并调用 task_acceptance_submit 提交正式裁决与 6 字段人工测试文档。"
-                    );
+                    let handoff = if is_quota {
+                        format!(
+                            "【验收配额切换交接】上一验收模型（{prev_label}）触发配额/限流上限（{err_note}），已自动切换至 `{next_model}` 并新开验收会话接力。请检查项目现有改动与服务状态，逐模块完成冒烟验证并调用 task_acceptance_submit 提交正式裁决与人工测试文档。"
+                        )
+                    } else {
+                        format!(
+                            "【验收异常升级交接】上一验收模型（{prev_label}）在原会话连续重试 {MAX_AUTO_RETRIES} 次仍未恢复（{err_note}），已自动升级切换至 `{next_model}` 并新开验收会话接力。请检查项目现有改动与服务状态，逐模块完成冒烟验证并调用 task_acceptance_submit 提交正式裁决与人工测试文档。"
+                        )
+                    };
                     if self
                         .start_gate_acceptance_inner(&project_root, &gate_id, true, Some(next_model), Some(&handoff), true)
                         .await
@@ -4514,6 +4897,16 @@ impl TaskManagerEngine {
                 if fresh.status != Status::Running || fresh.phase != TaskPhase::Testing {
                     continue;
                 }
+                if let Some(raw) = reply_text
+                    && Self::is_in_band_quota_or_error_reply(raw)
+                {
+                    let err_reason = serde_json::json!({
+                        "kind": "error",
+                        "error": { "code": "QUOTA", "message": raw }
+                    });
+                    self.record_session_error(session_id, Some(&err_reason)).await;
+                    continue;
+                }
                 if let Some(raw) = reply_text {
                     let capped: String = raw.chars().take(12_000).collect();
                     let _ = self.store.mutate_task(&fresh.id, |rec| {
@@ -4569,6 +4962,16 @@ impl TaskManagerEngine {
                         continue;
                     }
                     handled = true;
+                    if let Some(raw) = reply_text
+                        && Self::is_in_band_quota_or_error_reply(raw)
+                    {
+                        let err_reason = serde_json::json!({
+                            "kind": "error",
+                            "error": { "code": "QUOTA", "message": raw }
+                        });
+                        self.record_session_error(session_id, Some(&err_reason)).await;
+                        continue;
+                    }
                     let project_root = g.project.clone();
                     let gate_id = gate.id.clone();
                     let gate_title = gate.title.clone();
@@ -4741,13 +5144,16 @@ impl TaskManagerEngine {
         };
         let mut reopened_any = false;
         for t in tasks {
-            if t.exec_session_id.as_deref() == Some(session_id)
+            let matches_exec = t.exec_session_id.as_deref() == Some(session_id);
+            let matches_test = t.phase == TaskPhase::Testing && t.test_session_id.as_deref() == Some(session_id);
+            if (matches_exec || matches_test)
                 && Self::should_reopen_on_active_turn(&t)
                 && self
                     .store
                     .mutate_task(&t.id, |rec| {
                         rec.status = Status::Running;
                         rec.pause_reason = None;
+                        rec.test_nudge_count = 0;
                         rec.acknowledged = false;
                         rec.title = strip_done_title_suffix(&rec.title);
                         Ok(())
@@ -6409,6 +6815,14 @@ mod tests {
         assert!(pass.auto_started.contains(&t2.id));
     }
 
+    #[test]
+    fn parse_niri_window_ids_reads_ids_and_rejects_garbage() {
+        let raw = br#"[{"id":96,"app_id":"UnrealEditor"},{"id":102}]"#;
+        assert_eq!(parse_niri_window_ids(raw), Some(vec![96, 102]));
+        assert_eq!(parse_niri_window_ids(b"[]"), Some(Vec::new()));
+        assert_eq!(parse_niri_window_ids(b"niri: command not found"), None);
+    }
+
     #[tokio::test]
     async fn gate_acceptance_outer_loop_repro_test_handoff_and_manual_guide_validation() {
         let (tmp, bridge, engine) = make_engine();
@@ -6464,8 +6878,9 @@ mod tests {
                     summary: None,
                     reject_goals: vec![],
                     manual_guide: Some(ManualGuideInput {
-                        startup: "a".into(), running_services: "b".into(), restart_guide: "c".into(),
-                        user_steps: "d".into(), changed_files: "e".into(), not_done: "无".into(),
+                        launch: vec!["echo hi".into()], device_notes: String::new(),
+                        features: vec![FeaturePoint { name: "保存".into(), how_to_test: "点保存".into(), expected: "提示成功".into() }],
+                        changed_files: "e".into(), not_done: "无".into(),
                     }),
                 },
                 Some(&dev_sid),
@@ -6475,7 +6890,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(forbid.code, ErrorCode::Forbidden);
 
-        // Incomplete manualGuide (empty notDone & userSteps) must be rejected with InvalidInput.
+        // Incomplete manualGuide (no launch command, blank howToTest/expected) must be rejected with InvalidInput.
         let bad_guide = engine
             .submit_acceptance(
                 AcceptanceSubmitInput {
@@ -6485,8 +6900,9 @@ mod tests {
                     summary: None,
                     reject_goals: vec![],
                     manual_guide: Some(ManualGuideInput {
-                        startup: "打开 3081".into(), running_services: "3081".into(), restart_guide: "systemctl restart".into(),
-                        user_steps: "   ".into(), changed_files: "a.rs".into(), not_done: "".into(),
+                        launch: vec![], device_notes: String::new(),
+                        features: vec![FeaturePoint { name: "保存".into(), how_to_test: "   ".into(), expected: "".into() }],
+                        changed_files: "a.rs".into(), not_done: "无".into(),
                     }),
                 },
                 Some(&acc_sid),
@@ -6495,8 +6911,9 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(bad_guide.code, ErrorCode::InvalidInput);
-        assert!(bad_guide.message.contains("userSteps"));
-        assert!(bad_guide.message.contains("notDone"));
+        assert!(bad_guide.message.contains("launch"));
+        assert!(bad_guide.message.contains("features[0].howToTest"));
+        assert!(bad_guide.message.contains("features[0].expected"));
 
         // Acceptance reject #1 -> routes to TEST session first with acceptance feedback (NOT skipping to Dev)!
         bridge.delivered.lock().unwrap().clear();
@@ -6569,7 +6986,7 @@ mod tests {
         assert_eq!(blocked.acceptance_state, AcceptanceState::Blocked);
         assert!(engine.store.get_task(&tid).unwrap().unwrap().has_open_blocking_questions());
 
-        // Escape hatch `rerun_acceptance` resumes acceptance, then `pass` with full 6-field guide notifies PM (NOT Dev)!
+        // Escape hatch `rerun_acceptance` resumes acceptance, then `pass` with full guide notifies PM (NOT Dev)!
         engine
             .handle_graph_action(GraphActionInput {
                 project: proj.clone(), action: "rerun_acceptance".into(),
@@ -6584,10 +7001,14 @@ mod tests {
                     summary: Some("全部模块冒烟正常".into()),
                     reject_goals: vec![],
                     manual_guide: Some(ManualGuideInput {
-                        startup: "打开 http://127.0.0.1:3081 进入任务台".into(),
-                        running_services: "dsh-web-dev (:3081) 已在后台运行".into(),
-                        restart_guide: "systemctl --user restart dsh-web-dev.service".into(),
-                        user_steps: "1. 点击设置页 2. 修改并保存，观察提示成功".into(),
+                        // 验证后台子进程未重定向 stdout 时也不会把一键启动卡到 120s 超时。
+                        launch: vec!["echo 启动测试".into(), "setsid sh -c 'echo bg-ok; sleep 5' &".into()],
+                        device_notes: "无需连接设备".into(),
+                        features: vec![FeaturePoint {
+                            name: "设置页保存".into(),
+                            how_to_test: "1. 点击设置页 2. 修改并保存".into(),
+                            expected: "提示保存成功".into(),
+                        }],
                         changed_files: "src/settings.tsx".into(),
                         not_done: "无".into(),
                     }),
@@ -6598,6 +7019,12 @@ mod tests {
         assert_eq!(passed.acceptance_state, AcceptanceState::ReadyForHuman);
         let final_gate = passed.graph.gates.iter().find(|g| g.id == gate.id).unwrap();
         assert!(final_gate.manual_guide.is_some());
+        let started_at = std::time::Instant::now();
+        let launched = engine.launch_acceptance_guide(&proj, &gate.id).await.unwrap();
+        assert!(started_at.elapsed() < Duration::from_secs(3), "background command must not block: {:?}", started_at.elapsed());
+        assert!(launched.ok, "launch output: {}", launched.output);
+        assert!(launched.output.contains("启动测试"));
+        assert!(launched.output.contains("bg-ok"));
         let msgs = bridge.delivered.lock().unwrap().clone();
         assert!(msgs.iter().any(|m| m.session_id == pm_sid && m.text.contains("人工测试文档")));
         assert!(!msgs.iter().any(|m| m.session_id == dev_sid), "must not disturb Dev session on acceptance pass");
@@ -6850,5 +7277,177 @@ mod tests {
         let g_blk = engine.store.get_graph(&proj).unwrap().unwrap();
         assert_eq!(g_blk.gates[0].acceptance_state, AcceptanceState::Blocked);
         assert!(engine.store.get_task(&t.id).unwrap().unwrap().has_open_blocking_questions());
+    }
+
+    #[tokio::test]
+    async fn in_band_quota_banner_switches_away_from_top_model_without_pausing_or_pingpong() {
+        let (tmp, bridge, engine) = make_engine();
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some("agy-acp/gemini-4-neon".into()),
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec![
+                    "sensenova/deepseek-flash".into(),
+                    "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
+                    "agy-acp/gemini-4-neon".into(),
+                    "agy-acp/claude-opus-5-5".into(),
+                ],
+            })
+            .unwrap();
+        let proj = tmp.path().join("quota-proj").to_string_lossy().to_string();
+        let t = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("配额切换防死循环".into()),
+                    content: "验证顶档模型配额耗尽后自动切备用模型".into(),
+                    project: proj.clone(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: Some("agy-acp/gemini-4-neon".into()),
+                    skip_test: None,
+                    start_now: true,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let dev_sid = t.exec_session_id.clone().unwrap();
+        let handed = engine
+            .submit_report(&t.id, Status::Done, "开发完成", None, None, Some(&dev_sid))
+            .await
+            .unwrap();
+        let test_sid_1 = handed.task.test_session_id.clone().unwrap();
+        assert_eq!(handed.task.test_model.as_deref(), Some("agy-acp/claude-opus-5-5"));
+
+        // In-band quota banner arrives with completed turn/end -> must NOT nudge or pause!
+        let completed = serde_json::json!({ "kind": "completed" });
+        let quota_banner = "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 49h6m22s.";
+        bridge.delivered.lock().unwrap().clear();
+        engine.record_session_event(&test_sid_1, None, "turn/start", None, None).await.unwrap();
+        engine.record_session_event(&test_sid_1, None, "turn/end", Some(&completed), Some(quota_banner)).await.unwrap();
+        let after_banner = engine.load_task(&t.id).unwrap();
+        assert_eq!(after_banner.status, Status::Running);
+        assert_eq!(after_banner.test_nudge_count, 0);
+        assert!(!after_banner.has_open_blocking_questions());
+        assert!(bridge.delivered.lock().unwrap().is_empty(), "must not nudge quota-exhausted session");
+
+        // Single reconcile switches directly from top-tier claude-opus-5-5 -> gemini-4-neon in a NEW session.
+        let r1 = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r1.scanned, r1.retried, r1.failed), (1, 1, 0));
+        let tk1 = engine.load_task(&t.id).unwrap();
+        let test_sid_2 = tk1.test_session_id.clone().unwrap();
+        assert_ne!(test_sid_2, test_sid_1);
+        assert_eq!(tk1.test_model.as_deref(), Some("agy-acp/gemini-4-neon"));
+        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == test_sid_2 && m.text.contains("配额切换交接")));
+
+        // If gemini-4-neon ALSO hits QUOTA, it steps down to kimi-k3.1-pro (never ping-ponging back to opus).
+        let quota_err = serde_json::json!({ "kind": "error", "error": { "code": "QUOTA", "message": "quota exceeded" } });
+        engine.record_session_event(&test_sid_2, None, "turn/start", None, None).await.unwrap();
+        engine.record_session_event(&test_sid_2, None, "turn/end", Some(&quota_err), None).await.unwrap();
+        let r2 = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r2.scanned, r2.retried, r2.failed), (1, 1, 0));
+        let tk2 = engine.load_task(&t.id).unwrap();
+        assert_eq!(tk2.test_model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+        let test_sid_3 = tk2.test_session_id.clone().unwrap();
+
+        // Exhaust remaining ladder models -> cleanly marks Failed with zero infinite loop.
+        engine.record_session_event(&test_sid_3, None, "turn/start", None, None).await.unwrap();
+        engine.record_session_event(&test_sid_3, None, "turn/end", Some(&quota_err), None).await.unwrap();
+        let r3 = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r3.scanned, r3.retried, r3.failed), (1, 1, 0));
+        let tk3 = engine.load_task(&t.id).unwrap();
+        assert_eq!(tk3.test_model.as_deref(), Some("sensenova/deepseek-flash"));
+        let test_sid_4 = tk3.test_session_id.clone().unwrap();
+
+        engine.record_session_event(&test_sid_4, None, "turn/start", None, None).await.unwrap();
+        engine.record_session_event(&test_sid_4, None, "turn/end", Some(&quota_err), None).await.unwrap();
+        let r4 = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!((r4.scanned, r4.retried, r4.failed), (1, 0, 1));
+        assert_eq!(engine.load_task(&t.id).unwrap().status, Status::Failed);
+    }
+
+    #[tokio::test]
+    async fn paused_quota_task_recovers_via_continue_test_and_answer_question_without_loop() {
+        let (tmp, bridge, engine) = make_engine();
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some("agy-acp/gemini-4-neon".into()),
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec![
+                    "sensenova/deepseek-flash".into(),
+                    "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
+                    "agy-acp/gemini-4-neon".into(),
+                    "agy-acp/claude-opus-5-5".into(),
+                ],
+            })
+            .unwrap();
+        let proj = tmp.path().join("recover-proj").to_string_lossy().to_string();
+        let quota_banner = "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 49h6m22s.";
+
+        for mode in ["continue_test", "answer_question", "manual_turn"] {
+            let t = engine
+                .create_task(
+                    CreateTaskInput {
+                        title: Some(format!("恢复测试-{mode}")),
+                        content: "内容".into(),
+                        project: proj.clone(),
+                        run_mode: Some(RunMode::Cwd),
+                        needs_review: None,
+                        goal_id: None,
+                        batch: None,
+                        depends_on: Vec::new(),
+                        model: Some("agy-acp/gemini-4-neon".into()),
+                        skip_test: None,
+                        start_now: true,
+                        source: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let dev_sid = t.exec_session_id.clone().unwrap();
+            let handed = engine.submit_report(&t.id, Status::Done, "开发完", None, None, Some(&dev_sid)).await.unwrap();
+            let test_sid_old = handed.task.test_session_id.clone().unwrap();
+            let qid = uuid::Uuid::new_v4().to_string();
+            engine.store.mutate_task(&t.id, |rec| {
+                rec.status = Status::Paused;
+                rec.phase = TaskPhase::Testing;
+                rec.test_nudge_count = 1;
+                rec.pause_reason = Some("测试会话结束回复但未提交正式裁决（pass/reject），已暂停等待人工处理".into());
+                rec.push_report(TaskReport { text: quota_banner.into(), at: now_ms(), evidence: None, status: Some("test-reply".into()) });
+                rec.questions.push(TaskQuestion { id: qid.clone(), text: "[测试会话未提交裁决]".into(), recommendation: None, blocking: true, at: now_ms(), answer: None });
+                Ok(())
+            }).unwrap();
+
+            match mode {
+                "continue_test" => {
+                    let res = engine.update_status(&t.id, "continue_test", None).await.unwrap().task.unwrap();
+                    assert_eq!(res.status, Status::Running);
+                    assert_eq!(res.test_nudge_count, 0);
+                    assert_eq!(res.test_model.as_deref(), Some("agy-acp/gemini-4-neon"));
+                    assert_ne!(res.test_session_id.as_deref(), Some(test_sid_old.as_str()));
+                }
+                "answer_question" => {
+                    let res = engine.answer_question(&t.id, &qid, "继续再跑 1 轮").await.unwrap().task;
+                    assert_eq!(res.status, Status::Running);
+                    assert_eq!(res.test_nudge_count, 0);
+                    assert_eq!(res.test_model.as_deref(), Some("agy-acp/gemini-4-neon"));
+                    assert_ne!(res.test_session_id.as_deref(), Some(test_sid_old.as_str()));
+                }
+                _ => {
+                    engine.record_session_event(&test_sid_old, None, "turn/start", None, None).await.unwrap();
+                    let res = engine.load_task(&t.id).unwrap();
+                    assert_eq!(res.status, Status::Running);
+                    assert_eq!(res.test_nudge_count, 0);
+                }
+            }
+            let _ = bridge.delivered.lock().unwrap().len();
+        }
     }
 }

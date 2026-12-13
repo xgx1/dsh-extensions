@@ -304,32 +304,65 @@ pub enum AcceptanceState {
     Blocked,
 }
 
+/// 一个要用户亲手验收的功能点：名称、怎么测、应该看到什么。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeaturePoint {
+    pub name: String,
+    pub how_to_test: String,
+    pub expected: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualAcceptanceGuide {
-    pub startup: String,
-    pub running_services: String,
-    pub restart_guide: String,
-    pub user_steps: String,
+    /// 「一键启动」逐条执行的命令。
+    #[serde(default)]
+    pub launch: Vec<String>,
+    /// 需要用户亲手连接的设备说明；不需要就留空。
+    #[serde(default)]
+    pub device_notes: String,
+    /// 要用户验收的功能点清单。
+    #[serde(default)]
+    pub features: Vec<FeaturePoint>,
     pub changed_files: String,
     pub not_done: String,
     pub updated_at: i64,
+    // 旧版 6 段纯文本字段：只为让升级前写入的文档还能显示，新文档不再写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_services: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_guide: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_steps: Option<String>,
 }
 
 impl ManualAcceptanceGuide {
     pub fn validate(&self) -> Result<()> {
-        let checks = [
-            ("startup（如何启动验收）", self.startup.as_str()),
-            ("runningServices（已在桌面运行好的项）", self.running_services.as_str()),
-            ("restartGuide（意外关闭后的重启方法）", self.restart_guide.as_str()),
-            ("userSteps（纯用户视角验收操作步骤）", self.user_steps.as_str()),
-            ("changedFiles（改动的文件清单）", self.changed_files.as_str()),
-            ("notDone（未做项清单）", self.not_done.as_str()),
-        ];
-        let missing: Vec<&str> = checks
-            .into_iter()
-            .filter_map(|(name, val)| if val.trim().is_empty() { Some(name) } else { None })
-            .collect();
+        let mut missing: Vec<String> = Vec::new();
+        if self.launch.iter().all(|c| c.trim().is_empty()) {
+            missing.push("launch（启动命令）".into());
+        }
+        if self.features.is_empty() {
+            missing.push("features（功能点清单）".into());
+        }
+        for (i, f) in self.features.iter().enumerate() {
+            for (name, val) in [("name", &f.name), ("howToTest", &f.how_to_test), ("expected", &f.expected)] {
+                if val.trim().is_empty() {
+                    missing.push(format!("features[{i}].{name}"));
+                }
+            }
+        }
+        for (name, val) in [
+            ("changedFiles（改动的文件清单）", &self.changed_files),
+            ("notDone（未做项清单）", &self.not_done),
+        ] {
+            if val.trim().is_empty() {
+                missing.push(name.into());
+            }
+        }
         if !missing.is_empty() {
             return Err(OrchestratorError::new(
                 ErrorCode::InvalidInput,

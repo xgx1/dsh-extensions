@@ -31,6 +31,7 @@ import {
   type TaskRecord,
   type TimelineSessionSummary,
 } from './model.ts'
+import { ManualGuideView } from './AcceptancePanel.tsx'
 
 interface GraphActionResponse {
   ok: boolean
@@ -1061,14 +1062,7 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
               {activeGate.gate.manualGuide ? (
                 <div className="dsh-taskm-guide" data-gate-manual-guide="true">
                   <h4 className="dsh-taskm-section-title">{t('manualGuideTitle')}</h4>
-                  <div className="dsh-taskm-guide-grid">
-                    <div className="dsh-taskm-guide-card"><strong>{t('guideStartup')}</strong><div>{activeGate.gate.manualGuide.startup}</div></div>
-                    <div className="dsh-taskm-guide-card"><strong>{t('guideRunningServices')}</strong><div>{activeGate.gate.manualGuide.runningServices}</div></div>
-                    <div className="dsh-taskm-guide-card"><strong>{t('guideRestartGuide')}</strong><div>{activeGate.gate.manualGuide.restartGuide}</div></div>
-                    <div className="dsh-taskm-guide-card"><strong>{t('guideUserSteps')}</strong><div>{activeGate.gate.manualGuide.userSteps}</div></div>
-                    <div className="dsh-taskm-guide-card"><strong>{t('guideChangedFiles')}</strong><div>{activeGate.gate.manualGuide.changedFiles}</div></div>
-                    <div className="dsh-taskm-guide-card"><strong>{t('guideNotDone')}</strong><div>{activeGate.gate.manualGuide.notDone}</div></div>
-                  </div>
+                  <ManualGuideView guide={activeGate.gate.manualGuide} project={project} gateId={activeGate.gate.id} t={t} renderMarkdown={(md) => <div className="dsh-taskm-content">{md}</div>} />
                 </div>
               ) : null}
 

@@ -1063,10 +1063,11 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     expect(graphActions[1]).toEqual({ project: '/p/ss', action: 'reject', gateId: 'gate-final', goalId: 'g-flow', note: '补齐 VR 双端录屏证据' })
   })
 
-  it('renders 6-section Manual Acceptance Guide, acceptance escape hatches, and testing-phase controls (ADR-0018)', async () => {
+  it('renders launch-button Manual Acceptance Guide (launch + device notes + feature checklist), acceptance escape hatches, and testing-phase controls', async () => {
     const env = installDomEnv(); cleanups.push(env.restore)
     const statusActions: Array<Record<string, unknown>> = []
     const graphActions: Array<Record<string, unknown>> = []
+    const launchCalls: Array<Record<string, unknown>> = []
     const openedSessions: string[] = []
     const tasks: TaskRecord[] = [
       makeTask({
@@ -1090,10 +1091,12 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
         acceptanceSessionId: 'acc-1', acceptanceModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro',
         acceptanceState: 'ready-for-human' as const, acceptanceRound: 1,
         manualGuide: {
-          startup: '打开 http://127.0.0.1:3081 进入任务台',
-          runningServices: 'dsh-web-dev (:3081) 已在桌面后台运行',
-          restartGuide: 'systemctl --user restart dsh-web-dev.service',
-          userSteps: '1. 点开设置页 2. 修改并保存',
+          launch: ['systemctl --user start demo.service', 'xdg-open http://127.0.0.1:3081'],
+          deviceNotes: '无需连接任何设备',
+          features: [
+            { name: '设置页保存', howToTest: '1. 点开设置页 2. 修改并保存', expected: '右上角提示保存成功' },
+            { name: '支付接口', howToTest: '点击「立即支付」', expected: '跳转到收银台' },
+          ],
           changedFiles: 'src/settings.tsx',
           notDone: '无',
           updatedAt: 310,
@@ -1113,6 +1116,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
       if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/demo', workspaces: [] })
       if (url.endsWith('/status')) { statusActions.push(body); return jsonResp({ ok: true, task: tasks[1] }) }
       if (url.endsWith('/graph/action')) { graphActions.push(body); return jsonResp({ ok: true, graph: graphs[0] }) }
+      if (url.endsWith('/guide/launch')) { launchCalls.push(body); return jsonResp({ gateId: 'gate-1', ok: true, output: '$ systemctl --user start demo.service\nstarted' }) }
       return jsonResp({}, 404)
     })
 
@@ -1123,16 +1127,21 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={(sid) => openedSessions.push(sid)} />) })
     await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
 
-    // 1. Open 等待验收 -> 6-section Manual Acceptance Guide is rendered prominently + openAcceptance + rerunAcceptance work.
+    // 1. Open 等待验收 -> Manual Acceptance Guide shows launch button + device notes + feature checklist; launch runs POST /guide/launch.
     await clickNode(container.querySelector('button[data-filter-tab="awaitingAcceptance"]')!)
     const guide = container.querySelector('[data-manual-guide="true"]')
     expect(guide).not.toBeNull()
-    expect(guide?.querySelector('[data-guide-field="startup"]')?.textContent).toContain('3081')
-    expect(guide?.querySelector('[data-guide-field="runningServices"]')?.textContent).toContain('dsh-web-dev')
-    expect(guide?.querySelector('[data-guide-field="restartGuide"]')?.textContent).toContain('systemctl')
-    expect(guide?.querySelector('[data-guide-field="userSteps"]')?.textContent).toContain('点开设置页')
-    expect(guide?.querySelector('[data-guide-field="changedFiles"]')?.textContent).toContain('src/settings.tsx')
+    expect(guide?.querySelector('[data-guide-field="launch"]')?.textContent).toContain('systemctl --user start demo.service')
+    expect(guide?.querySelector('[data-guide-field="deviceNotes"]')?.textContent).toContain('无需连接任何设备')
+    const features = guide?.querySelectorAll('[data-guide-feature]') ?? []
+    expect(features.length).toBe(2)
+    expect(features[0]?.textContent).toContain('设置页保存')
+    expect(features[0]?.querySelector('[data-guide-field="howToTest"]')?.textContent).toContain('点开设置页')
+    expect(features[0]?.querySelector('[data-guide-field="expected"]')?.textContent).toContain('提示保存成功')
     expect(guide?.querySelector('[data-guide-field="notDone"]')?.textContent).toContain('无')
+    await clickNode(container.querySelector('button[data-guide-launch]')!)
+    expect(launchCalls[0]).toEqual({ project: '/p/demo', gateId: 'gate-1' })
+    expect(container.querySelector('[data-guide-launch-output]')?.textContent).toContain('started')
     expect(container.querySelector('details[data-acceptance-dev-reports]')).not.toBeNull()
     await clickNode(container.querySelector('button[data-acceptance-open-session="acc-1"]')!)
     expect(openedSessions).toContain('acc-1')
@@ -1188,6 +1197,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
             decisions: { 'g-test': { verdict: 'rejected', note: '碰撞穿透', decidedAt: 2 } },
             acceptanceState: 'ready-for-human', acceptanceSessionId: 'acc-2', acceptanceModel: 'agy-acp/gemini-3-pro',
             manualGuide: {
+              launch: [], deviceNotes: '', features: [], updatedAt: 5,
               startup: 'open app', runningServices: 'svc ok', restartGuide: 'restart',
               userSteps: 'play audio', changedFiles: 'audio.ts', notDone: 'none',
             },
@@ -1261,6 +1271,9 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
     await clickNode(container.querySelector('[data-gantt-gate="gate-guide"]')!)
     expect(container.querySelector('[data-gate-dialog="gate-guide"]')).not.toBeNull()
+    const legacyGuide = container.querySelector('[data-gate-dialog="gate-guide"] [data-gate-manual-guide="true"]')
+    expect(legacyGuide?.querySelector('[data-guide-legacy]')).not.toBeNull()
+    expect(legacyGuide?.querySelector('[data-guide-field="startup"]')?.textContent).toContain('open app')
     await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
     await clickNode(container.querySelector('button[data-graph-mode-btn="metro"]')!)
     expect(container.querySelector('[data-progress-chart]')).not.toBeNull()
