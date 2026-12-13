@@ -7,14 +7,18 @@
 import { useState } from 'react'
 import type { ReactNode } from 'react'
 import {
+  apiJson,
   formatRelativeTime,
   lookupTranslation,
   nextEscalatedModel,
   shortModelName,
   shortPath,
   statusLabel,
+  type AcceptanceState,
   type GateGoalState,
+  type GuideLaunchResult,
   type LocaleId,
+  type ManualAcceptanceGuide,
   type ModelRoutingConfig,
   type PendingAcceptanceGate,
   type TaskGateLink,
@@ -35,6 +39,107 @@ function gateStatePillClass(state: GateGoalState): string {
   return 'dsh-taskm-pill'
 }
 
+function acceptanceStateLabel(t: Translate, state: AcceptanceState | undefined): string {
+  if (state === 'running') return t('accStateRunning')
+  if (state === 'ready-for-human') return t('accStateReadyForHuman')
+  if (state === 'rejected') return t('accStateRejected')
+  if (state === 'blocked') return t('accStateBlocked')
+  return t('accStateIdle')
+}
+
+function acceptanceStatePillClass(state: AcceptanceState | undefined): string {
+  if (state === 'ready-for-human') return 'dsh-taskm-pill is-await-accept'
+  if (state === 'blocked' || state === 'rejected') return 'dsh-taskm-pill is-warn'
+  return 'dsh-taskm-pill'
+}
+
+export interface ManualGuideViewProps {
+  readonly guide: ManualAcceptanceGuide
+  readonly project: string
+  readonly gateId: string
+  readonly t: Translate
+  readonly renderMarkdown: (text: string) => ReactNode
+}
+
+/** 人工测试文档：一键启动 → 设备连接说明 → 功能点清单（怎么测 / 应该看到）。 */
+export function ManualGuideView({ guide, project, gateId, t, renderMarkdown }: ManualGuideViewProps) {
+  const [launching, setLaunching] = useState(false)
+  const [launchResult, setLaunchResult] = useState<GuideLaunchResult | null>(null)
+  const [launchError, setLaunchError] = useState<string | null>(null)
+
+  const runLaunch = async (): Promise<void> => {
+    setLaunching(true); setLaunchError(null); setLaunchResult(null)
+    try {
+      setLaunchResult(await apiJson<GuideLaunchResult>('/guide/launch', { method: 'POST', body: JSON.stringify({ project, gateId }) }))
+    } catch (err) {
+      setLaunchError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLaunching(false)
+    }
+  }
+
+  const features = guide.features ?? []
+  const launch = guide.launch ?? []
+  const isLegacy = features.length === 0
+
+  return (
+    <div className="dsh-taskm-guide-list">
+      <div className="dsh-taskm-guide-card" data-guide-field="launch">
+        <div className="dsh-taskm-actions">
+          <button
+            type="button"
+            data-guide-launch=""
+            className="dsh-taskm-btn dsh-taskm-btn-primary"
+            disabled={launching || launch.length === 0}
+            onClick={() => { void runLaunch() }}
+          >
+            {launching ? t('guideLaunching') : t('guideLaunch')}
+          </button>
+          {launch.length === 0 ? (
+            <span className="dsh-taskm-hint-inline" data-guide-legacy={isLegacy ? '' : undefined}>
+              {isLegacy ? t('guideLegacyHint') : t('guideLaunchNone')}
+            </span>
+          ) : null}
+        </div>
+        {launch.length > 0 ? (
+          <ol className="dsh-taskm-guide-cmds">
+            {launch.map((cmd, i) => <li key={i}><code>{cmd}</code></li>)}
+          </ol>
+        ) : null}
+        {launchError ? <div className="dsh-taskm-banner is-error" role="alert">{launchError}</div> : null}
+        {launchResult ? <pre className="dsh-taskm-guide-output" data-guide-launch-output={launchResult.ok ? 'ok' : 'failed'}>{launchResult.output}</pre> : null}
+      </div>
+      {guide.deviceNotes ? (
+        <div className="dsh-taskm-guide-card" data-guide-field="deviceNotes">
+          <h4 className="dsh-taskm-section-title">{t('guideDeviceNotes')}</h4>
+          {renderMarkdown(guide.deviceNotes)}
+        </div>
+      ) : null}
+      {features.map((f, i) => (
+        <div key={i} className="dsh-taskm-guide-card" data-guide-feature={i}>
+          <strong>{f.name}</strong>
+          <div data-guide-field="howToTest"><span className="dsh-taskm-guide-label">{t('guideHowToTest')}</span>{renderMarkdown(f.howToTest)}</div>
+          <div data-guide-field="expected"><span className="dsh-taskm-guide-label">{t('guideExpected')}</span>{renderMarkdown(f.expected)}</div>
+        </div>
+      ))}
+      {isLegacy && guide.userSteps ? (
+        <div className="dsh-taskm-guide-card" data-guide-field="userSteps">
+          <h4 className="dsh-taskm-section-title">{t('guideFeatures')}</h4>
+          {renderMarkdown(guide.userSteps)}
+        </div>
+      ) : null}
+      <details className="dsh-taskm-report-history" data-guide-extra="">
+        <summary>{t('guideExtraToggle')}</summary>
+        {isLegacy && guide.startup ? <div className="dsh-taskm-guide-card" data-guide-field="startup"><h4 className="dsh-taskm-section-title">{t('guideStartup')}</h4>{renderMarkdown(guide.startup)}</div> : null}
+        {isLegacy && guide.runningServices ? <div className="dsh-taskm-guide-card" data-guide-field="runningServices"><h4 className="dsh-taskm-section-title">{t('guideRunningServices')}</h4>{renderMarkdown(guide.runningServices)}</div> : null}
+        {isLegacy && guide.restartGuide ? <div className="dsh-taskm-guide-card" data-guide-field="restartGuide"><h4 className="dsh-taskm-section-title">{t('guideRestartGuide')}</h4>{renderMarkdown(guide.restartGuide)}</div> : null}
+        <div className="dsh-taskm-guide-card" data-guide-field="changedFiles"><h4 className="dsh-taskm-section-title">{t('guideChangedFiles')}</h4>{renderMarkdown(guide.changedFiles)}</div>
+        <div className="dsh-taskm-guide-card" data-guide-field="notDone"><h4 className="dsh-taskm-section-title">{t('guideNotDone')}</h4>{renderMarkdown(guide.notDone)}</div>
+      </details>
+    </div>
+  )
+}
+
 export interface GateAcceptanceDetailProps {
   readonly item: PendingAcceptanceGate
   readonly routing: ModelRoutingConfig
@@ -45,6 +150,8 @@ export interface GateAcceptanceDetailProps {
   readonly onDismissNotice: () => void
   readonly onAcceptGate: (project: string, gateId: string, goalId?: string) => Promise<boolean>
   readonly onRejectGoal: (project: string, gateId: string, goalId: string, note: string) => Promise<boolean>
+  readonly onRerunAcceptance?: (project: string, gateId: string) => Promise<boolean>
+  readonly onSkipAcceptance?: (project: string, gateId: string) => Promise<boolean>
   readonly onSelectTask: (taskId: string) => void
   readonly onOpenSession: (sessionId: string) => void
   readonly onOpenGraph: (project: string) => void
@@ -54,7 +161,7 @@ export interface GateAcceptanceDetailProps {
 export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
   const {
     item, routing, localeId, busy, error, notice, onDismissNotice,
-    onAcceptGate, onRejectGoal, onSelectTask, onOpenSession, onOpenGraph, renderMarkdown,
+    onAcceptGate, onRejectGoal, onRerunAcceptance, onSkipAcceptance, onSelectTask, onOpenSession, onOpenGraph, renderMarkdown,
   } = props
   const t: Translate = (k) => lookupTranslation(localeId, k)
   const [rejectGoalId, setRejectGoalId] = useState<string | null>(null)
@@ -72,9 +179,20 @@ export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
           <span className="dsh-taskm-pill is-await-accept" data-acceptance-ready-count={item.readyGoalIds.length}>
             {`${t('gateReadyPrefix')} ${item.readyGoalIds.length}/${item.gate.goalIds.length}`}
           </span>
+          {item.gate.acceptanceState && item.gate.acceptanceState !== 'idle' ? (
+            <span className={acceptanceStatePillClass(item.gate.acceptanceState)} data-acceptance-phase={item.gate.acceptanceState}>
+              {acceptanceStateLabel(t, item.gate.acceptanceState)}
+            </span>
+          ) : null}
+          {item.gate.acceptanceModel ? (
+            <span className="dsh-taskm-pill" title={item.gate.acceptanceModel}>{shortModelName(item.gate.acceptanceModel)}</span>
+          ) : null}
           <span className="dsh-taskm-pill">{shortPath(item.project)}</span>
         </div>
         <h2 className="dsh-taskm-detail-title">{item.gate.title}</h2>
+        {item.gate.acceptanceLastNote ? (
+          <div className="dsh-taskm-hint-inline" data-acceptance-note="">{item.gate.acceptanceLastNote}</div>
+        ) : null}
         <div className="dsh-taskm-actions">
           {item.readyGoalIds.length > 0 ? (
             <button
@@ -85,6 +203,38 @@ export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
               onClick={() => { void onAcceptGate(item.project, item.gate.id) }}
             >
               {`${t('acceptAllReady')} (${item.readyGoalIds.length})`}
+            </button>
+          ) : null}
+          {item.gate.acceptanceSessionId ? (
+            <button
+              type="button"
+              data-acceptance-open-session={item.gate.acceptanceSessionId}
+              className="dsh-taskm-btn"
+              onClick={() => onOpenSession(item.gate.acceptanceSessionId!)}
+            >
+              {t('openAcceptance')}
+            </button>
+          ) : null}
+          {onRerunAcceptance ? (
+            <button
+              type="button"
+              data-acceptance-rerun=""
+              className="dsh-taskm-btn"
+              disabled={busy !== null}
+              onClick={() => { void onRerunAcceptance(item.project, item.gate.id) }}
+            >
+              {t('rerunAcceptance')}
+            </button>
+          ) : null}
+          {onSkipAcceptance && (item.gate.acceptanceState === 'running' || item.gate.acceptanceState === 'blocked') ? (
+            <button
+              type="button"
+              data-acceptance-skip=""
+              className="dsh-taskm-btn"
+              disabled={busy !== null}
+              onClick={() => { void onSkipAcceptance(item.project, item.gate.id) }}
+            >
+              {t('skipAcceptance')}
             </button>
           ) : null}
           <button
@@ -104,6 +254,16 @@ export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
           <span className="dsh-taskm-banner-text">{notice}</span>
           <button type="button" className="dsh-taskm-btn" onClick={onDismissNotice}>{t('close')}</button>
         </div>
+      ) : null}
+
+      {item.gate.manualGuide ? (
+        <section className="dsh-taskm-section dsh-taskm-guide" data-manual-guide="true">
+          <div className="dsh-taskm-meta-row">
+            <h3 className="dsh-taskm-section-title">{t('manualGuideTitle')}</h3>
+            <span className="dsh-taskm-meta">{formatRelativeTime(item.gate.manualGuide.updatedAt, localeId)}</span>
+          </div>
+          <ManualGuideView guide={item.gate.manualGuide} project={item.project} gateId={item.gate.id} t={t} renderMarkdown={renderMarkdown} />
+        </section>
       ) : null}
 
       <div className="dsh-taskm-acceptance-goals">
@@ -211,9 +371,14 @@ export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
                                 {t('openExec')}
                               </button>
                             ) : null}
+                            {tk.testSessionId ? (
+                              <button type="button" className="dsh-taskm-btn" onClick={() => onOpenSession(tk.testSessionId!)}>
+                                {t('openTest')}
+                              </button>
+                            ) : null}
                           </div>
                           {latest ? (
-                            isReady ? (
+                            isReady && !item.gate.manualGuide ? (
                               <div className="dsh-taskm-acceptance-report" data-acceptance-report={tk.id}>
                                 {renderMarkdown(latest.text)}
                                 {latest.evidence && latest.evidence.length > 0 ? (
@@ -223,8 +388,8 @@ export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
                                 ) : null}
                               </div>
                             ) : (
-                              <details className="dsh-taskm-report-history">
-                                <summary>{t('reportTitle')}</summary>
+                              <details className="dsh-taskm-report-history" data-acceptance-dev-reports="">
+                                <summary>{item.gate.manualGuide ? t('devTestReportsToggle') : t('reportTitle')}</summary>
                                 <div className="dsh-taskm-acceptance-report" data-acceptance-report={tk.id}>{renderMarkdown(latest.text)}</div>
                               </details>
                             )
@@ -283,6 +448,11 @@ export function TaskGateAcceptanceSection(props: TaskGateAcceptanceSectionProps)
                 {link.gate.blocking ? t('gateHard') : t('gateSoft')}
               </span>
               <span className={gateStatePillClass(link.state)}>{gateStateLabel(t, link.state)}</span>
+              {link.gate.acceptanceState && link.gate.acceptanceState !== 'idle' ? (
+                <span className={acceptanceStatePillClass(link.gate.acceptanceState)} data-task-gate-acc-state={link.gate.acceptanceState}>
+                  {acceptanceStateLabel(t, link.gate.acceptanceState)}
+                </span>
+              ) : null}
             </div>
             {link.decisionNote ? <div className="dsh-taskm-hint-inline">{link.decisionNote}</div> : null}
             <div className="dsh-taskm-actions">

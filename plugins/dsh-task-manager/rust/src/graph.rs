@@ -2,8 +2,8 @@
 //! evaluation, and bounded-concurrency ready-task scheduling.
 
 use crate::models::{
-    AcceptanceGate, ErrorCode, GateVerdict, GoalNode, OrchestratorError, ProjectGraph, Result,
-    Status, TaskRecord,
+    AcceptanceGate, AcceptanceState, ErrorCode, GateVerdict, GoalNode, OrchestratorError,
+    ProjectGraph, Result, Status, TaskRecord,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -171,6 +171,15 @@ pub fn sync_graph_with_tasks(
             blocking: false,
             decisions: BTreeMap::new(),
             order: 1000,
+            acceptance_session_id: None,
+            acceptance_model: None,
+            acceptance_state: AcceptanceState::Idle,
+            acceptance_round: 0,
+            acceptance_nudge_count: 0,
+            acceptance_auto_retries: 0,
+            acceptance_last_note: None,
+            manual_guide: None,
+            skip_acceptance: false,
             created_at: now,
             updated_at: now,
         });
@@ -463,9 +472,14 @@ pub fn is_gate_satisfied(gate: &AcceptanceGate, tasks: &[TaskRecord]) -> bool {
     }
 }
 
-/// Return true if a goal is ready to be accepted inside a gate (all its tasks are done and not yet accepted).
+/// Return true when a gate is eligible for human acceptance (AI acceptance passed or explicitly skipped).
+pub fn is_gate_ready_for_human(gate: &AcceptanceGate) -> bool {
+    gate.skip_acceptance || gate.acceptance_state == AcceptanceState::ReadyForHuman
+}
+
+/// Return true if a goal is ready to be accepted by a human inside a gate.
 pub fn is_goal_ready_for_gate(gate: &AcceptanceGate, goal_id: &str, tasks: &[TaskRecord]) -> bool {
-    if !is_goal_done(goal_id, tasks) {
+    if !is_gate_ready_for_human(gate) || !is_goal_done(goal_id, tasks) {
         return false;
     }
     !matches!(
@@ -675,6 +689,13 @@ mod tests {
             global_session_id: None,
             project_session_id: None,
             exec_session_id: None,
+            phase: crate::models::TaskPhase::Dev,
+            test_session_id: None,
+            test_model: None,
+            test_round: 0,
+            test_nudge_count: 0,
+            skip_test: false,
+            pending_acceptance_feedback: None,
             source: None,
             goal_id: goal_id.map(ToString::to_string),
             batch: Some("B1".into()),
@@ -714,6 +735,15 @@ mod tests {
                 blocking: true,
                 decisions: BTreeMap::new(),
                 order: 2,
+                acceptance_session_id: None,
+                acceptance_model: None,
+                acceptance_state: AcceptanceState::Idle,
+                acceptance_round: 0,
+                acceptance_nudge_count: 0,
+                acceptance_auto_retries: 0,
+                acceptance_last_note: None,
+                manual_guide: None,
+                skip_acceptance: false,
                 created_at: 1,
                 updated_at: 1,
             }],
@@ -771,6 +801,15 @@ mod tests {
             blocking: true,
             decisions: BTreeMap::new(),
             order: 1,
+            acceptance_session_id: None,
+            acceptance_model: None,
+            acceptance_state: AcceptanceState::Idle,
+            acceptance_round: 0,
+            acceptance_nudge_count: 0,
+            acceptance_auto_retries: 0,
+            acceptance_last_note: None,
+            manual_guide: None,
+            skip_acceptance: false,
             created_at: 1,
             updated_at: 1,
         };

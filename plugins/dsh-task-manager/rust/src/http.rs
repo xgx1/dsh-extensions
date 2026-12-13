@@ -1,4 +1,4 @@
-//! Exact 10 HTTP routes under `/plugins/dsh-task-manager` with strict method,
+//! Exact 13 HTTP routes under `/plugins/dsh-task-manager` with strict method,
 //! body-size (413), content-type (415), JSON validation (400), and `Cache-Control: no-store`.
 
 use crate::models::{ErrorCode, ModelRoutingConfig, OrchestratorError, RunMode, SidebarDoneState};
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 pub const MAX_BODY_BYTES: usize = 512 * 1024;
 
-const ROUTES: [&str; 12] = [
+const ROUTES: [&str; 13] = [
     "/plugins/dsh-task-manager/state",
     "/plugins/dsh-task-manager/context",
     "/plugins/dsh-task-manager/dispatch",
@@ -22,6 +22,7 @@ const ROUTES: [&str; 12] = [
     "/plugins/dsh-task-manager/sidebar-done",
     "/plugins/dsh-task-manager/trigger",
     "/plugins/dsh-task-manager/reconcile",
+    "/plugins/dsh-task-manager/guide/launch",
 ];
 
 pub fn route_paths() -> Vec<String> {
@@ -158,6 +159,8 @@ struct CreateTaskBody {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    skip_test: Option<bool>,
+    #[serde(default)]
     start_now: bool,
 }
 
@@ -202,6 +205,13 @@ struct ReconcileBody {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GuideLaunchBody {
+    project: String,
+    gate_id: String,
+}
+
 /// Route and handle one HTTP request forwarded from the TS boundary.
 pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpResponse {
     let path = normalize_path(&req.path);
@@ -216,6 +226,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
         | "/plugins/dsh-task-manager/answer"
         | "/plugins/dsh-task-manager/status"
         | "/plugins/dsh-task-manager/graph/action"
+        | "/plugins/dsh-task-manager/guide/launch"
         | "/plugins/dsh-task-manager/trigger"
         | "/plugins/dsh-task-manager/reconcile" => "POST",
         "/plugins/dsh-task-manager/sidebar-done" | "/plugins/dsh-task-manager/routing" => "GET, PUT",
@@ -284,6 +295,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                         batch: body.batch,
                         depends_on: body.depends_on,
                         model: body.model,
+                        skip_test: body.skip_test,
                         start_now: body.start_now,
                         source: None,
                     },
@@ -395,6 +407,16 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 Err(e) => orch_error_response(e),
             }
         }
+        ("POST", "/plugins/dsh-task-manager/guide/launch") => {
+            let body: GuideLaunchBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.launch_acceptance_guide(&body.project, &body.gate_id).await {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
         _ => orch_error_response(OrchestratorError::new(
             ErrorCode::InternalError,
             "unhandled route dispatch",
@@ -475,7 +497,11 @@ mod tests {
             },
         );
 
-        assert_eq!(route_paths().len(), 12);
+        assert_eq!(route_paths().len(), 13);
+
+        // guide/launch on a project without a manual guide -> 404
+        let r_launch = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/guide/launch", r#"{"project":"/nope","gateId":"g"}"#)).await;
+        assert_eq!(r_launch.status, 404);
 
         // 404 unknown
         let r404 = handle_http(&engine, req("GET", "/plugins/dsh-task-manager/nope", "")).await;

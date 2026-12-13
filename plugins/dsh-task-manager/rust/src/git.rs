@@ -132,6 +132,38 @@ pub async fn remove_worktree(repo_root: &Path, worktree_dir: &Path, branch: Opti
     }
 }
 
+/// Compact git status + diff stat summary for handoff briefs (best-effort, capped).
+pub async fn diff_summary(dir: &Path) -> Option<String> {
+    if !is_git_repo(dir).await {
+        return None;
+    }
+    let status = git_output(dir, &["status", "--short"], 10).await.unwrap_or_default();
+    let diff = match git_output(dir, &["diff", "--stat", "HEAD"], 10).await {
+        Ok(s) => s,
+        Err(_) => git_output(dir, &["diff", "--stat"], 10).await.unwrap_or_default(),
+    };
+    let mut parts = Vec::new();
+    if !status.trim().is_empty() {
+        let capped: String = status.lines().take(40).collect::<Vec<_>>().join("
+");
+        parts.push(format!("git status:
+{capped}"));
+    }
+    if !diff.trim().is_empty() {
+        let capped: String = diff.lines().take(40).collect::<Vec<_>>().join("
+");
+        parts.push(format!("git diff --stat:
+{capped}"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("
+
+");
+    Some(joined.chars().take(3500).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

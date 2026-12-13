@@ -21,11 +21,23 @@ export interface TaskQuestion {
   answer?: { text: string; at: number }
 }
 export interface TaskReport { text: string; at: number; evidence?: string[]; status?: string }
+export type TaskPhase = 'dev' | 'testing' | 'done'
+export type AcceptanceState = 'idle' | 'running' | 'ready-for-human' | 'rejected' | 'blocked'
+export interface GuideFeature { name: string; howToTest: string; expected: string }
+export interface ManualAcceptanceGuide {
+  launch: string[]; deviceNotes: string; features: GuideFeature[]
+  changedFiles: string; notDone: string; updatedAt: number
+  // 旧版 6 段纯文本字段：升级前写入的文档还会带这些，新文档不再有
+  startup?: string; runningServices?: string; restartGuide?: string; userSteps?: string
+}
+export interface GuideLaunchResult { gateId: string; ok: boolean; output: string }
 export interface TaskRecord {
   id: string; title: string; content: string; status: Status
   project: string; directory: string; runMode: RunMode
   worktreeBranch?: string; worktreePath?: string
   globalSessionId?: string; projectSessionId?: string; execSessionId?: string
+  phase?: TaskPhase; testSessionId?: string; testModel?: string
+  testRound?: number; skipTest?: boolean; pendingAcceptanceFeedback?: string
   source?: string; goalId?: string; batch?: string; dependsOn?: string[]; pauseReason?: string
   model?: string; escalationIndex?: number; modelHistory?: ModelAttempt[]
   needsReview: boolean; acknowledged: boolean
@@ -42,7 +54,11 @@ export type GateVerdict = 'accepted' | 'rejected'
 export interface GateDecision { verdict: GateVerdict; note?: string; at: number }
 export interface AcceptanceGate {
   id: string; title: string; goalIds: string[]; blocking: boolean
-  decisions: Record<string, GateDecision>; order: number; createdAt: number; updatedAt: number
+  decisions: Record<string, GateDecision>; order: number
+  acceptanceSessionId?: string; acceptanceModel?: string
+  acceptanceState?: AcceptanceState; acceptanceRound?: number
+  acceptanceLastNote?: string; manualGuide?: ManualAcceptanceGuide; skipAcceptance?: boolean
+  createdAt: number; updatedAt: number
 }
 export interface ProjectGraph {
   project: string; goals: GoalNode[]; gates: AcceptanceGate[]; updatedAt: number
@@ -70,7 +86,7 @@ export interface TimelineSessionSummary {
 }
 export interface ModelAttempt { model: string; reason: string; at: number }
 export interface ModelCatalogEntry { route: string; provider: string; model: string; name: string; providerName?: string }
-export interface ModelRoutingConfig { managerModel?: string; aiAutoSelect: boolean; escalationLadder: string[] }
+export interface ModelRoutingConfig { managerModel?: string; acceptanceModel?: string; aiAutoSelect: boolean; escalationLadder: string[] }
 export interface ManagerEntry { sessionId: string; cwd: string; preset: string; createdAt: number; updatedAt: number }
 export interface ConsoleState { global?: ManagerEntry; projects: Record<string, ManagerEntry> }
 export interface ProjectSummary { project: string; total: number; running: number; waiting: number; unreadDone: number }
@@ -195,6 +211,28 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     acceptanceEmpty: '当前没有待验收的门控或任务。', taskGatesSectionTitle: '门控验收', gateReadyCountLabel: '待验收门控',
     openInGraph: '在编排图中查看', viewTaskDetail: '查看任务详情',
     acceptanceDoneNotice: '已验收通过', rejectionSentNotice: '已打回修改并交接返工',
+    phaseDev: '开发中', phaseTesting: '测试中', testRoundLabel: '测试返工',
+    openTest: '测试会话', openAcceptance: '验收会话',
+    continueTest: '继续再跑 1 轮', skipTest: '跳过测试放行',
+    rerunAcceptance: '重跑验收', skipAcceptance: '跳过自动验收',
+    accStateIdle: '未验收', accStateRunning: '自动验收中', accStateReadyForHuman: '待人工验收', accStateRejected: '验收打回', accStateBlocked: '验收阻塞',
+    manualGuideTitle: '人工测试文档', guideLaunch: '一键启动全部服务', guideLaunching: '启动中…', guideLaunchNone: '这份文档没有启动命令',
+    guideDeviceNotes: '需要你连接的设备', guideFeatures: '功能点清单', guideHowToTest: '怎么测', guideExpected: '应该看到',
+    guideExtraToggle: '改动文件与未做项', guideChangedFiles: '改动文件清单', guideNotDone: '未做项清单',
+    guideLegacyHint: '这是旧版格式的文档（没有一键启动与功能点清单），点「重跑验收」重新生成。',
+    guideStartup: '如何启动验收', guideRunningServices: '已在桌面预启动的程序/服务', guideRestartGuide: '意外关闭后的重启方式', guideUserSteps: '用户验收操作步骤',
+    devTestReportsToggle: '展开开发 / 测试原始执行汇报',
+    routingAcceptanceLabel: '验收会话模型（可选）', routingAcceptanceHint: '留空默认自动跟随测试会话最高档（即开发 + 1 档）', routingAcceptanceAuto: '自动跟随测试档位',
+    rerunAcceptanceNotice: '已重新拉起验收会话', skipAcceptanceNotice: '已跳过自动验收，可直接人工验收',
+    graphLegendDev: '开发运行', graphLegendTest: '独立测试', graphLegendAccepting: '自动验收中', graphLegendRework: '打回返工',
+    pillDev: '开发', pillTest: '测试', pillRework: '返工', pillBreaker: '熔断',
+    pillAccepting: '验收中', pillGuideReady: '文档就绪', pillAccRejected: '打回测试', pillAccBlocked: '验收阻塞',
+    stageTestingNoTl: '独立测试会话运行中', stageAcceptingNoTl: '验收会话逐模块冒烟中', stageGuideReady: '人工测试文档已就绪 · 待你验收',
+    chartGatesTitle: '验收会话与门控实时进度', openManualGuide: '查看文档 / 验收',
+    graphModeMetro: '地铁轨道', graphModeGantt: '依赖甘特',
+    ganttTreeCol: '目标 / 子任务 / 门控', ganttStageFinal: '终验门控',
+    ganttExpandAll: '全展开', ganttCollapseAll: '全收起', ganttStagePrefix: '阶段',
+    metroRailMain: '主干轨', metroRailBranch: '支线',
   },
   en: {
     sideLabel: 'Task Manager', navLabel: 'Session Task Bar', groupWaiting: 'Waiting', groupRunning: 'Running',
@@ -258,6 +296,28 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     acceptanceEmpty: 'No gates or tasks awaiting acceptance.', taskGatesSectionTitle: 'Gate Acceptance', gateReadyCountLabel: 'Ready Gates',
     openInGraph: 'View in Graph', viewTaskDetail: 'View Task',
     acceptanceDoneNotice: 'Accepted', rejectionSentNotice: 'Rejected and handed off for rework',
+    phaseDev: 'Developing', phaseTesting: 'Testing', testRoundLabel: 'Test Round',
+    openTest: 'Test Session', openAcceptance: 'Acceptance Session',
+    continueTest: 'Run 1 More Round', skipTest: 'Skip Test & Release',
+    rerunAcceptance: 'Rerun Acceptance', skipAcceptance: 'Skip Auto Acceptance',
+    accStateIdle: 'Idle', accStateRunning: 'Auto-Accepting', accStateReadyForHuman: 'Ready for Human', accStateRejected: 'Rejected', accStateBlocked: 'Blocked',
+    manualGuideTitle: 'Manual Acceptance Guide', guideLaunch: 'Launch Everything', guideLaunching: 'Launching…', guideLaunchNone: 'This guide has no launch commands',
+    guideDeviceNotes: 'Devices to Connect', guideFeatures: 'Feature Checklist', guideHowToTest: 'How to Test', guideExpected: 'Expected Result',
+    guideExtraToggle: 'Changed Files & Gaps', guideChangedFiles: 'Changed Files', guideNotDone: 'Not Done / Gaps',
+    guideLegacyHint: 'Legacy guide format (no launch button or feature checklist). Click "Rerun Acceptance" to regenerate.',
+    guideStartup: 'How to Start Acceptance', guideRunningServices: 'Pre-launched Apps / Services', guideRestartGuide: 'How to Restart if Closed', guideUserSteps: 'User Acceptance Steps',
+    devTestReportsToggle: 'Show Dev / Test Execution Reports',
+    routingAcceptanceLabel: 'Acceptance Session Model (Optional)', routingAcceptanceHint: 'Leave empty to follow the highest test tier (Dev + 1 tier)', routingAcceptanceAuto: 'Auto (follow test tier)',
+    rerunAcceptanceNotice: 'Acceptance session restarted', skipAcceptanceNotice: 'Auto acceptance skipped; ready for manual review',
+    graphLegendDev: 'Dev Running', graphLegendTest: 'Test Session', graphLegendAccepting: 'Auto-Accepting', graphLegendRework: 'Rework Loop',
+    pillDev: 'Dev', pillTest: 'Test', pillRework: 'Rework', pillBreaker: 'Paused',
+    pillAccepting: 'Accepting', pillGuideReady: 'Guide Ready', pillAccRejected: 'To Test', pillAccBlocked: 'Blocked',
+    stageTestingNoTl: 'Test session verifying', stageAcceptingNoTl: 'Acceptance session smoke-checking', stageGuideReady: 'Manual guide ready · Awaiting review',
+    chartGatesTitle: 'Live Acceptance Sessions & Gates', openManualGuide: 'Guide / Accept',
+    graphModeMetro: 'Metro Map', graphModeGantt: 'Pipeline Gantt',
+    ganttTreeCol: 'Goals / Tasks / Gates', ganttStageFinal: 'Final Gate',
+    ganttExpandAll: 'Expand All', ganttCollapseAll: 'Collapse All', ganttStagePrefix: 'Stage',
+    metroRailMain: 'Main Rail', metroRailBranch: 'Branch',
   },
 }
 
@@ -316,6 +376,7 @@ export function buildSessionTaskMap(tasks: readonly TaskRecord[]): Map<SessionId
   const sorted = [...tasks].sort((a, b) => b.updatedAt - a.updatedAt)
   const map = new Map<SessionId, string>()
   for (const t of sorted) { if (t.execSessionId && !map.has(t.execSessionId)) map.set(t.execSessionId, t.title) }
+  for (const t of sorted) { if (t.testSessionId && !map.has(t.testSessionId)) map.set(t.testSessionId, `测试 · ${t.title}`) }
   for (const t of sorted) { if (t.projectSessionId && !map.has(t.projectSessionId)) map.set(t.projectSessionId, t.title) }
   for (const t of sorted) { if (t.globalSessionId && !map.has(t.globalSessionId)) map.set(t.globalSessionId, t.title) }
   return map
@@ -471,6 +532,11 @@ function readyGoalKey(project: string, goalId: string): string {
   return `${project}\0${goalId}`
 }
 
+/** True only after AI acceptance passes (ready-for-human) or gate explicitly skips AI acceptance. */
+export function isGateReadyForHuman(gate: Pick<AcceptanceGate, 'acceptanceState' | 'skipAcceptance'>): boolean {
+  return gate.skipAcceptance === true || gate.acceptanceState === 'ready-for-human'
+}
+
 function evaluateGateGoalState(
   gate: AcceptanceGate, goalId: string, goalTasks: readonly TaskRecord[],
 ): { state: GateGoalState; decisionNote?: string } {
@@ -478,7 +544,7 @@ function evaluateGateGoalState(
   const done = goalTasks.length > 0 && goalTasks.every((t) => t.status === 'done')
   if (dec?.verdict === 'accepted' && done) return { state: 'accepted', ...(dec.note ? { decisionNote: dec.note } : {}) }
   if (dec?.verdict === 'rejected') return { state: 'rejected', ...(dec.note ? { decisionNote: dec.note } : {}) }
-  if (done) return { state: 'ready' }
+  if (done && isGateReadyForHuman(gate)) return { state: 'ready' }
   return { state: 'pending' }
 }
 
@@ -545,6 +611,17 @@ export function readyGoalKeysFromGraphs(
   return keys
 }
 
+export function gatedGoalKeysFromGraphs(graphs: readonly ProjectGraph[] = []): ReadonlySet<string> {
+  if (graphs.length === 0) return EMPTY_READY_GOALS
+  const keys = new Set<string>()
+  for (const graph of graphs) {
+    for (const gate of graph.gates) {
+      for (const gid of gate.goalIds) keys.add(readyGoalKey(graph.project, gid))
+    }
+  }
+  return keys
+}
+
 export function linkedGatesForTask(
   task: TaskRecord, tasks: readonly TaskRecord[], graphs: readonly ProjectGraph[] = [],
 ): TaskGateLink[] {
@@ -574,27 +651,34 @@ export function linkedGatesForTask(
 export function isAwaitingAcceptance(
   task: Pick<TaskRecord, 'status' | 'acknowledged'> & Partial<Pick<TaskRecord, 'project' | 'directory' | 'goalId'>>,
   readyGoalKeys?: ReadonlySet<string>,
+  gatedGoalKeys?: ReadonlySet<string>,
 ): boolean {
   if (task.status !== 'done') return false
+  const proj = task.project || task.directory || ''
+  // Tasks governed by an acceptance gate wait for AI acceptance to finish (ready-for-human) instead of raw !acknowledged.
+  if (task.goalId && gatedGoalKeys && gatedGoalKeys.size > 0) {
+    const key = readyGoalKey(proj, task.goalId)
+    if (gatedGoalKeys.has(key)) return Boolean(readyGoalKeys && readyGoalKeys.has(key))
+  }
   if (!task.acknowledged) return true
   if (!readyGoalKeys || readyGoalKeys.size === 0 || !task.goalId) return false
-  const proj = task.project || task.directory || ''
   return readyGoalKeys.has(readyGoalKey(proj, task.goalId))
 }
 export function filterTasks(
   tasks: readonly TaskRecord[], opts: { status?: FilterTab; project?: string; graphs?: readonly ProjectGraph[] } = {},
-): { filtered: TaskRecord[]; counts: Record<FilterTab, number>; readyGoalKeys: ReadonlySet<string> } {
+): { filtered: TaskRecord[]; counts: Record<FilterTab, number>; readyGoalKeys: ReadonlySet<string>; gatedGoalKeys: ReadonlySet<string> } {
   const proj = opts.project ?? ''
   const scoped = (proj === '' ? [...tasks] : tasks.filter((t) => t.project === proj || t.directory === proj))
     .sort((a, b) => b.updatedAt - a.updatedAt)
   const readyGoalKeys = opts.graphs && opts.graphs.length > 0 ? readyGoalKeysFromGraphs(tasks, opts.graphs) : EMPTY_READY_GOALS
+  const gatedGoalKeys = opts.graphs && opts.graphs.length > 0 ? gatedGoalKeysFromGraphs(opts.graphs) : EMPTY_READY_GOALS
   const counts: Record<FilterTab, number> = {
     all: scoped.length, queued: 0, running: 0, waiting: 0, awaitingAcceptance: 0, paused: 0, done: 0, failed: 0,
   }
   for (const t of scoped) {
     if (t.status !== 'waiting') counts[t.status] += 1
     if (isWaitingReply(t)) counts.waiting += 1
-    if (isAwaitingAcceptance(t, readyGoalKeys)) counts.awaitingAcceptance += 1
+    if (isAwaitingAcceptance(t, readyGoalKeys, gatedGoalKeys)) counts.awaitingAcceptance += 1
   }
   const tab = opts.status ?? 'all'
   const filtered = tab === 'all'
@@ -602,9 +686,9 @@ export function filterTasks(
     : tab === 'waiting'
       ? scoped.filter((t) => isWaitingReply(t))
       : tab === 'awaitingAcceptance'
-        ? scoped.filter((t) => isAwaitingAcceptance(t, readyGoalKeys))
+        ? scoped.filter((t) => isAwaitingAcceptance(t, readyGoalKeys, gatedGoalKeys))
         : scoped.filter((t) => t.status === tab)
-  return { filtered, counts, readyGoalKeys }
+  return { filtered, counts, readyGoalKeys, gatedGoalKeys }
 }
 export function shortModelName(route: string): string {
   const trimmed = route.trim()

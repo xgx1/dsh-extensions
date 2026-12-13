@@ -9,7 +9,7 @@ pub const VERSION: &str = "0.8.0";
 pub const GLOBAL_MANAGER_PRESET: &str = "task-console-global";
 pub const PROJECT_MANAGER_PRESET: &str = "task-console-project";
 pub const EXEC_PRESET: &str = "task-exec";
-pub const MAX_AUTO_RETRIES: u32 = 2;
+pub const MAX_AUTO_RETRIES: u32 = 3;
 pub const MAX_CONCURRENT_PER_PROJECT: usize = 3;
 pub const MAX_SIDEBAR_IDS: usize = 500;
 pub const MAX_SESSION_ID_CHARS: usize = 256;
@@ -141,6 +141,19 @@ pub struct TaskReport {
     pub status: Option<String>,
 }
 
+pub const MAX_TEST_ROUNDS: u32 = 3;
+pub const MAX_ACCEPTANCE_ROUNDS: u32 = 2;
+pub const MAX_VERDICT_NUDGES: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskPhase {
+    #[default]
+    Dev,
+    Testing,
+    Done,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
@@ -161,6 +174,20 @@ pub struct TaskRecord {
     pub project_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_session_id: Option<String>,
+    #[serde(default)]
+    pub phase: TaskPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_model: Option<String>,
+    #[serde(default)]
+    pub test_round: u32,
+    #[serde(default)]
+    pub test_nudge_count: u32,
+    #[serde(default)]
+    pub skip_test: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_acceptance_feedback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,6 +293,86 @@ pub struct GateDecision {
     pub at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcceptanceState {
+    #[default]
+    Idle,
+    Running,
+    ReadyForHuman,
+    Rejected,
+    Blocked,
+}
+
+/// 一个要用户亲手验收的功能点：名称、怎么测、应该看到什么。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeaturePoint {
+    pub name: String,
+    pub how_to_test: String,
+    pub expected: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualAcceptanceGuide {
+    /// 「一键启动」逐条执行的命令。
+    #[serde(default)]
+    pub launch: Vec<String>,
+    /// 需要用户亲手连接的设备说明；不需要就留空。
+    #[serde(default)]
+    pub device_notes: String,
+    /// 要用户验收的功能点清单。
+    #[serde(default)]
+    pub features: Vec<FeaturePoint>,
+    pub changed_files: String,
+    pub not_done: String,
+    pub updated_at: i64,
+    // 旧版 6 段纯文本字段：只为让升级前写入的文档还能显示，新文档不再写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_services: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_guide: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_steps: Option<String>,
+}
+
+impl ManualAcceptanceGuide {
+    pub fn validate(&self) -> Result<()> {
+        let mut missing: Vec<String> = Vec::new();
+        if self.launch.iter().all(|c| c.trim().is_empty()) {
+            missing.push("launch（启动命令）".into());
+        }
+        if self.features.is_empty() {
+            missing.push("features（功能点清单）".into());
+        }
+        for (i, f) in self.features.iter().enumerate() {
+            for (name, val) in [("name", &f.name), ("howToTest", &f.how_to_test), ("expected", &f.expected)] {
+                if val.trim().is_empty() {
+                    missing.push(format!("features[{i}].{name}"));
+                }
+            }
+        }
+        for (name, val) in [
+            ("changedFiles（改动的文件清单）", &self.changed_files),
+            ("notDone（未做项清单）", &self.not_done),
+        ] {
+            if val.trim().is_empty() {
+                missing.push(name.into());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("人工测试文档缺少必填项：{}", missing.join("、")),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcceptanceGate {
@@ -279,6 +386,24 @@ pub struct AcceptanceGate {
     pub decisions: BTreeMap<String, GateDecision>,
     #[serde(default)]
     pub order: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_model: Option<String>,
+    #[serde(default)]
+    pub acceptance_state: AcceptanceState,
+    #[serde(default)]
+    pub acceptance_round: u32,
+    #[serde(default)]
+    pub acceptance_nudge_count: u32,
+    #[serde(default)]
+    pub acceptance_auto_retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_last_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_guide: Option<ManualAcceptanceGuide>,
+    #[serde(default)]
+    pub skip_acceptance: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -330,6 +455,8 @@ pub struct ModelCatalogEntry {
 pub struct ModelRoutingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_model: Option<String>,
     #[serde(default = "default_true")]
     pub ai_auto_select: bool,
     #[serde(default)]
@@ -340,6 +467,7 @@ impl Default for ModelRoutingConfig {
     fn default() -> Self {
         Self {
             manager_model: Some("sensenova/deepseek-flash".into()),
+            acceptance_model: None,
             ai_auto_select: true,
             escalation_ladder: vec![
                 "sensenova/deepseek-flash".into(),
@@ -397,8 +525,21 @@ pub fn normalize_routing_config(raw: ModelRoutingConfig) -> Result<ModelRoutingC
             ladder.push(canonical);
         }
     }
+    let acceptance_model = match raw.acceptance_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(route) => {
+            let (p, m) = split_model_route(route).ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid acceptanceModel route {route:?}; expected provider/model"),
+                )
+            })?;
+            Some(format!("{p}/{m}"))
+        }
+        None => None,
+    };
     Ok(ModelRoutingConfig {
         manager_model,
+        acceptance_model,
         ai_auto_select: raw.ai_auto_select,
         escalation_ladder: ladder,
     })

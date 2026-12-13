@@ -47,7 +47,7 @@ import {
   type ProjectGraph,
   type TaskRecord,
 } from '../src/client/model.ts'
-import { computeProjectGraphLayout } from '../src/client/graph-layout.ts'
+import { computeGanttPlan, computeMetroLayout, computeProjectGraphLayout } from '../src/client/graph-layout.ts'
 
 function makeSummary(id: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -358,8 +358,8 @@ describe('Task filtering, progress, PollGuard, and API errors', () => {
         { id: 'g-voice', title: '素材储备', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 3, createdAt: 1, updatedAt: 1 },
       ],
       gates: [
-        { id: 'gate-base', title: '中途软验收', goalIds: ['g-flow'], blocking: false, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
-        { id: 'gate-final', title: '最终硬门控', goalIds: ['g-flow', 'g-slice'], blocking: true, decisions: {}, order: 2, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-base', title: '中途软验收', goalIds: ['g-flow'], blocking: false, acceptanceState: 'ready-for-human', decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-final', title: '最终硬门控', goalIds: ['g-flow', 'g-slice'], blocking: true, acceptanceState: 'ready-for-human', decisions: {}, order: 2, createdAt: 1, updatedAt: 1 },
       ],
     }
 
@@ -400,6 +400,28 @@ describe('Task filtering, progress, PollGuard, and API errors', () => {
     }
     expect(collectPendingAcceptanceGates(tasks, [afterBoth])).toEqual([])
     expect(filterTasks(tasks, { project: '/p/ss', status: 'awaitingAcceptance', graphs: [afterBoth] }).counts.awaitingAcceptance).toBe(0)
+  })
+
+  it('hides gates and unacknowledged done tasks from awaitingAcceptance while AI acceptance is still running/idle/rejected/blocked', () => {
+    const tasks = [
+      makeTask({ id: 't-done-unack', title: '未确认但待AI验收', status: 'done', acknowledged: false, goalId: 'g-1', project: '/p/ai', directory: '/p/ai' }),
+      makeTask({ id: 't-standalone', title: '无门控独立任务', status: 'done', acknowledged: false, project: '/p/ai', directory: '/p/ai' }),
+    ]
+    for (const accState of ['idle', 'running', 'rejected', 'blocked'] as const) {
+      const graph: ProjectGraph = {
+        project: '/p/ai', updatedAt: 100,
+        goals: [{ id: 'g-1', title: '模块1', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 }],
+        gates: [{ id: 'gate-1', title: 'AI验收圈', goalIds: ['g-1'], blocking: true, acceptanceState: accState, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 }],
+      }
+      expect(collectPendingAcceptanceGates(tasks, [graph], '/p/ai')).toEqual([])
+      const res = filterTasks(tasks, { project: '/p/ai', status: 'awaitingAcceptance', graphs: [graph] })
+      expect(res.filtered.map((t) => t.id)).toEqual(['t-standalone'])
+      expect(res.counts.awaitingAcceptance).toBe(1)
+      const layout = computeProjectGraphLayout(graph, tasks, {})
+      expect(layout.gates[0]!.readyGoalIds).toEqual([])
+      expect(layout.summary.awaitingAcceptance).toBe(0)
+      if (accState === 'running') expect(layout.summary.running).toBe(1)
+    }
   })
 
   it('invalidates stale polls and parses structured API error codes', () => {
@@ -505,7 +527,7 @@ describe('Project DAG layout, official Timeline projection, and model escalation
         { id: 'g3', title: '发布', batch: '第2批', dependsOn: ['gate-1'], finalized: true, paused: false, order: 3, createdAt: 1, updatedAt: 1 },
       ],
       gates: [
-        { id: 'gate-1', title: '统一验收圈', goalIds: ['g1', 'g2'], blocking: true, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-1', title: '统一验收圈', goalIds: ['g1', 'g2'], blocking: true, acceptanceState: 'ready-for-human' as const, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
       ],
     }
     const tasks = [
@@ -555,5 +577,43 @@ describe('Project DAG layout, official Timeline projection, and model escalation
     const present = layout.goals.find((g) => g.goal.id === 'g-present')!
     expect(present.status).toBe('empty')
     expect(present.stageText).toBe('stageEmpty')
+  })
+
+  it('computes deterministic Metro Circuit tracks (chaining deps on same rail, parallel roots on new rails, rework bypass) and Gantt plan', () => {
+    const graph: ProjectGraph = {
+      project: '/p/mg',
+      goals: [
+        { id: 'g-base', title: '工程基座', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'g-branch', title: '并行支线', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
+        { id: 'g-slice', title: '核心切片', batch: '第2批', dependsOn: ['g-base'], finalized: true, paused: false, order: 3, createdAt: 1, updatedAt: 1 },
+      ],
+      gates: [
+        { id: 'gate-soft', title: '阶段1软验收', goalIds: ['g-base'], blocking: false, decisions: { 'g-base': { verdict: 'rejected', at: 20, note: '补单测' } }, acceptanceState: 'rejected', acceptanceRound: 2, order: 1, createdAt: 1, updatedAt: 20 },
+        { id: 'gate-final', title: '终验硬门控', goalIds: ['g-base', 'g-slice'], blocking: true, decisions: {}, order: 2, createdAt: 1, updatedAt: 1 },
+      ],
+      updatedAt: 20,
+    }
+    const tasks = [
+      makeTask({ id: 't-1', goalId: 'g-base', status: 'running', phase: 'testing', testRound: 2, project: '/p/mg', directory: '/p/mg' }),
+      makeTask({ id: 't-2', goalId: 'g-branch', status: 'done', project: '/p/mg', directory: '/p/mg' }),
+      makeTask({ id: 't-3', goalId: 'g-slice', status: 'queued', project: '/p/mg', directory: '/p/mg' }),
+    ]
+    const layout = computeProjectGraphLayout(graph, tasks, {})
+    const metro = computeMetroLayout(layout)
+    expect(metro.trackCount).toBe(2)
+    expect(metro.goalPos.get('g-base')?.track).toBe(0)
+    expect(metro.goalPos.get('g-slice')?.track).toBe(0)
+    expect(metro.goalPos.get('g-branch')?.track).toBe(1)
+    const rw = metro.edges.find((e) => e.kind === 'rework')
+    expect(rw).toBeDefined()
+    expect(rw?.labelY).toBeGreaterThan(metro.goalPos.get('g-branch')!.y)
+
+    const gantt = computeGanttPlan(layout, { 'g-base': true, 'g-branch': false })
+    expect(gantt.columns).toHaveLength(3)
+    expect(gantt.rows.some((r) => r.kind === 'task' && r.task.id === 't-1')).toBe(true)
+    expect(gantt.rows.some((r) => r.kind === 'task' && r.task.id === 't-2')).toBe(false)
+    expect(gantt.gateLines).toHaveLength(2)
+    expect(gantt.connectors.some((c) => c.kind === 'dep')).toBe(true)
+    expect(gantt.connectors.some((c) => c.kind === 'rework')).toBe(true)
   })
 })

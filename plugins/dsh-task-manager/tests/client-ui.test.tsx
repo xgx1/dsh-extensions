@@ -771,7 +771,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
           { id: 'g-ui', title: '首屏渲染', batch: '第1批', dependsOn: ['g-tpl'], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
         ],
         gates: [
-          { id: 'gate-1', title: '第1批验收圈', goalIds: ['g-tpl', 'g-ui'], blocking: true, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
+          { id: 'gate-1', title: '第1批验收圈', goalIds: ['g-tpl', 'g-ui'], blocking: true, acceptanceState: 'ready-for-human' as const, decisions: {}, order: 1, createdAt: 1, updatedAt: 1 },
         ],
       }],
       timeline: {
@@ -992,8 +992,8 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
         { id: 'g-slice', title: '首个可玩切片', batch: '第2批', dependsOn: ['g-flow'], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
       ],
       gates: [
-        { id: 'gate-base', title: '中途软验收：工程可在 UE6 打开', goalIds: ['g-flow'], blocking: false, decisions: {} as Record<string, { verdict: 'accepted' | 'rejected'; note?: string; at: number }>, order: 1, createdAt: 1, updatedAt: 1 },
-        { id: 'gate-final', title: '最终硬门控：双端跑通', goalIds: ['g-flow', 'g-slice'], blocking: true, decisions: {} as Record<string, { verdict: 'accepted' | 'rejected'; note?: string; at: number }>, order: 2, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-base', title: '中途软验收：工程可在 UE6 打开', goalIds: ['g-flow'], blocking: false, acceptanceState: 'ready-for-human' as const, decisions: {} as Record<string, { verdict: 'accepted' | 'rejected'; note?: string; at: number }>, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'gate-final', title: '最终硬门控：双端跑通', goalIds: ['g-flow', 'g-slice'], blocking: true, acceptanceState: 'ready-for-human' as const, decisions: {} as Record<string, { verdict: 'accepted' | 'rejected'; note?: string; at: number }>, order: 2, createdAt: 1, updatedAt: 1 },
       ],
     }]
     ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (url: string, init?: RequestInit) => {
@@ -1061,6 +1061,228 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     await changeNode(container.querySelector('textarea[data-task-gate-reject-input="gate-final"]')!, '补齐 VR 双端录屏证据')
     await clickNode(container.querySelector('button[data-task-gate-reject-submit="gate-final"]')!)
     expect(graphActions[1]).toEqual({ project: '/p/ss', action: 'reject', gateId: 'gate-final', goalId: 'g-flow', note: '补齐 VR 双端录屏证据' })
+  })
+
+  it('renders launch-button Manual Acceptance Guide (launch + device notes + feature checklist), acceptance escape hatches, and testing-phase controls', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const statusActions: Array<Record<string, unknown>> = []
+    const graphActions: Array<Record<string, unknown>> = []
+    const launchCalls: Array<Record<string, unknown>> = []
+    const openedSessions: string[] = []
+    const tasks: TaskRecord[] = [
+      makeTask({
+        id: 't-ready', title: '设置面板', status: 'done', phase: 'done', acknowledged: false, goalId: 'g-set',
+        project: '/p/demo', directory: '/p/demo', execSessionId: 'dev-1', testSessionId: 'test-1',
+        model: 'sensenova/deepseek-flash', testModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro', updatedAt: 300,
+        report: { text: '单测 12/12 全绿', at: 280 },
+      }),
+      makeTask({
+        id: 't-testing', title: '支付接口', status: 'paused', phase: 'testing', acknowledged: false,
+        project: '/p/demo', directory: '/p/demo', execSessionId: 'dev-2', testSessionId: 'test-2',
+        model: 'sensenova/deepseek-flash', testModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro', testRound: 3,
+        pauseReason: '开发↔测试往返达到熔断上限（3 轮）', updatedAt: 250,
+      }),
+    ]
+    const graphs = [{
+      project: '/p/demo', updatedAt: 320,
+      goals: [{ id: 'g-set', title: '设置页闭环', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 }],
+      gates: [{
+        id: 'gate-1', title: '阶段验收', goalIds: ['g-set'], blocking: true, decisions: {}, order: 1,
+        acceptanceSessionId: 'acc-1', acceptanceModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro',
+        acceptanceState: 'ready-for-human' as const, acceptanceRound: 1,
+        manualGuide: {
+          launch: ['systemctl --user start demo.service', 'xdg-open http://127.0.0.1:3081'],
+          deviceNotes: '无需连接任何设备',
+          features: [
+            { name: '设置页保存', howToTest: '1. 点开设置页 2. 修改并保存', expected: '右上角提示保存成功' },
+            { name: '支付接口', howToTest: '点击「立即支付」', expected: '跳转到收银台' },
+          ],
+          changedFiles: 'src/settings.tsx',
+          notDone: '无',
+          updatedAt: 310,
+        },
+        createdAt: 1, updatedAt: 310,
+      }],
+    }]
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) {
+        return jsonResp({
+          tasks, projects: [], console: { projects: {} }, graphs,
+          routing: { aiAutoSelect: true, escalationLadder: ['sensenova/deepseek-flash', 'nvidia-nim/moonshotai/kimi-k3.1-pro'] },
+        })
+      }
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/demo', workspaces: [] })
+      if (url.endsWith('/status')) { statusActions.push(body); return jsonResp({ ok: true, task: tasks[1] }) }
+      if (url.endsWith('/graph/action')) { graphActions.push(body); return jsonResp({ ok: true, graph: graphs[0] }) }
+      if (url.endsWith('/guide/launch')) { launchCalls.push(body); return jsonResp({ gateId: 'gate-1', ok: true, output: '$ systemctl --user start demo.service\nstarted' }) }
+      return jsonResp({}, 404)
+    })
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={(sid) => openedSessions.push(sid)} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+    // 1. Open 等待验收 -> Manual Acceptance Guide shows launch button + device notes + feature checklist; launch runs POST /guide/launch.
+    await clickNode(container.querySelector('button[data-filter-tab="awaitingAcceptance"]')!)
+    const guide = container.querySelector('[data-manual-guide="true"]')
+    expect(guide).not.toBeNull()
+    expect(guide?.querySelector('[data-guide-field="launch"]')?.textContent).toContain('systemctl --user start demo.service')
+    expect(guide?.querySelector('[data-guide-field="deviceNotes"]')?.textContent).toContain('无需连接任何设备')
+    const features = guide?.querySelectorAll('[data-guide-feature]') ?? []
+    expect(features.length).toBe(2)
+    expect(features[0]?.textContent).toContain('设置页保存')
+    expect(features[0]?.querySelector('[data-guide-field="howToTest"]')?.textContent).toContain('点开设置页')
+    expect(features[0]?.querySelector('[data-guide-field="expected"]')?.textContent).toContain('提示保存成功')
+    expect(guide?.querySelector('[data-guide-field="notDone"]')?.textContent).toContain('无')
+    await clickNode(container.querySelector('button[data-guide-launch]')!)
+    expect(launchCalls[0]).toEqual({ project: '/p/demo', gateId: 'gate-1' })
+    expect(container.querySelector('[data-guide-launch-output]')?.textContent).toContain('started')
+    expect(container.querySelector('details[data-acceptance-dev-reports]')).not.toBeNull()
+    await clickNode(container.querySelector('button[data-acceptance-open-session="acc-1"]')!)
+    expect(openedSessions).toContain('acc-1')
+    await clickNode(container.querySelector('button[data-acceptance-rerun]')!)
+    expect(graphActions[0]).toEqual({ project: '/p/demo', action: 'rerun_acceptance', gateId: 'gate-1' })
+
+    // 2. Switch to All -> select paused testing task -> test session button + continue_test & skip_test escape hatches work.
+    await clickNode(container.querySelector('button[data-filter-tab="all"]')!)
+    await clickNode(container.querySelector('button[data-task-id="t-testing"]')!)
+    await clickNode(container.querySelector('button[data-session-id="test-2"]')!)
+    expect(openedSessions).toContain('test-2')
+    await clickNode(container.querySelector('button[data-action="continue_test"]')!)
+    expect(statusActions[0]).toEqual({ taskId: 't-testing', action: 'continue_test' })
+    await clickNode(container.querySelector('button[data-action="skip_test"]')!)
+    expect(statusActions[1]).toEqual({ taskId: 't-testing', action: 'skip_test' })
+  })
+
+  it('renders live 3-session pipeline state (testing goal, running acceptance gate, rework arc, ready-for-human guide) directly on Project Graph', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const openedSessions: string[] = []
+    const snap = {
+      tasks: [
+        makeTask({
+          id: 't-done', goalId: 'g-done', title: '基础功能完成', status: 'done', phase: 'done',
+          project: '/p/live', directory: '/p/live', execSessionId: 'dev-1', testSessionId: 'test-1',
+          model: 'sensenova/deepseek-flash', testModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro',
+        }),
+        makeTask({
+          id: 't-test', goalId: 'g-test', title: '独立测试中任务', status: 'running', phase: 'testing', testRound: 1,
+          project: '/p/live', directory: '/p/live', execSessionId: 'dev-2', testSessionId: 'test-2',
+          model: 'sensenova/deepseek-flash', testModel: 'nvidia-nim/moonshotai/kimi-k3.1-pro',
+        }),
+        makeTask({
+          id: 't-guide', goalId: 'g-guide', title: '文档就绪目标', status: 'done', phase: 'done',
+          project: '/p/live', directory: '/p/live', execSessionId: 'dev-3',
+        }),
+      ],
+      projects: [{ project: '/p/live', count: 3 }],
+      graphs: [{
+        project: '/p/live', updatedAt: 100,
+        goals: [
+          { id: 'g-done', title: '基础引擎', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 },
+          { id: 'g-test', title: '物理碰撞', batch: '第2批', dependsOn: ['g-done'], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
+          { id: 'g-guide', title: '音频回放', batch: '第1批', dependsOn: [], finalized: true, paused: false, order: 3, createdAt: 1, updatedAt: 1 },
+        ],
+        gates: [
+          {
+            id: 'gate-live', title: '引擎自动验收', goalIds: ['g-done'], blocking: true, order: 1, createdAt: 1, updatedAt: 1,
+            decisions: {}, acceptanceState: 'running', acceptanceSessionId: 'acc-1', acceptanceModel: 'agy-acp/gemini-3-pro', acceptanceRound: 0,
+          },
+          {
+            id: 'gate-guide', title: '音频人工验收', goalIds: ['g-guide'], blocking: false, order: 2, createdAt: 1, updatedAt: 1,
+            decisions: { 'g-test': { verdict: 'rejected', note: '碰撞穿透', decidedAt: 2 } },
+            acceptanceState: 'ready-for-human', acceptanceSessionId: 'acc-2', acceptanceModel: 'agy-acp/gemini-3-pro',
+            manualGuide: {
+              launch: [], deviceNotes: '', features: [], updatedAt: 5,
+              startup: 'open app', runningServices: 'svc ok', restartGuide: 'restart',
+              userSteps: 'play audio', changedFiles: 'audio.ts', notDone: 'none',
+            },
+          },
+        ],
+      }],
+      timeline: {
+        'test-2': { treeTitle: '物理测试计划', done: 2, total: 3, currentStep: '补写穿透回归用例', currentStatus: 'active' },
+        'acc-1': { treeTitle: '引擎冒烟验收', done: 1, total: 2, currentStep: '浏览器检查渲染帧率', currentStatus: 'active' },
+      },
+      console: { projects: {} },
+    }
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/state')) return jsonResp(snap)
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/live', workspaces: [{ title: 'live', path: '/p/live' }] })
+      return jsonResp({}, 404)
+    })
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={(sid) => openedSessions.push(sid)} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    await clickNode(container.querySelector('button[data-view-switch="graph"]')!)
+
+    // Testing Goal displays testing phase, pulse ring, top pill, and live Test Timeline step
+    const testGoal = container.querySelector('[data-goal-circle="g-test"]')!
+    expect(testGoal.getAttribute('data-goal-phase')).toBe('testing')
+    expect(testGoal.querySelector('.dsh-taskm-node-pulse[data-pulse-kind="testing"]')).not.toBeNull()
+    expect(testGoal.querySelector('[data-goal-pill="testing"]')?.textContent).toContain('测试 #1')
+    expect(container.querySelector('[data-chart-goal="g-test"]')?.textContent).toContain('2/3 · 补写穿透回归用例')
+    await clickNode(container.querySelector('button[data-open-test-session="g-test"]')!)
+    expect(openedSessions).toContain('test-2')
+
+    // Running Acceptance Gate displays accepting pulse ring, top pill, accepting edge, and live Gate progress row
+    const liveGate = container.querySelector('[data-gate-circle="gate-live"]')!
+    expect(liveGate.getAttribute('data-gate-state')).toBe('accepting')
+    expect(liveGate.querySelector('.dsh-taskm-node-pulse[data-pulse-kind="accepting"]')).not.toBeNull()
+    expect(liveGate.querySelector('[data-gate-pill="accepting"]')?.textContent).toContain('验收中')
+    expect(container.querySelector('[data-edge-kind="accepting"]')).not.toBeNull()
+    const gateRow = container.querySelector('[data-chart-gates] [data-chart-gate="gate-live"]')!
+    expect(gateRow.textContent).toContain('1/2 · 浏览器检查渲染帧率')
+    await clickNode(container.querySelector('button[data-open-acceptance-session="gate-live"]')!)
+    expect(openedSessions).toContain('acc-1')
+
+    // Running Acceptance Gate must NOT expose human ready count or accept buttons yet
+    expect(liveGate.getAttribute('data-gate-ready')).toBe('0')
+    await clickNode(liveGate)
+    expect(container.querySelector('[data-gate-dialog="gate-live"] [data-gate-accept-all]')).toBeNull()
+    expect(container.querySelector('[data-gate-dialog="gate-live"] [data-gate-accept="g-done"]')).toBeNull()
+    await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
+
+    // Ready-for-human Gate displays guide-ready badge & ready count = 1
+    const guideGate = container.querySelector('[data-gate-circle="gate-guide"]')!
+    expect(guideGate.getAttribute('data-gate-state')).toBe('ready-human')
+    expect(guideGate.getAttribute('data-gate-ready')).toBe('1')
+    expect(guideGate.querySelector('[data-gate-pill="ready-human"]')?.textContent).toContain('文档就绪')
+
+    // Switch between Metro (#3) and Dependency Pipeline Gantt (#4), verify expand/collapse and modal opening
+    await clickNode(container.querySelector('button[data-graph-mode-btn="gantt"]')!)
+    expect(container.querySelector('[data-gantt-view]')).not.toBeNull()
+    expect(container.querySelector('[data-progress-chart]')).toBeNull()
+    expect(container.querySelector('[data-gantt-task="t-test"]')).not.toBeNull()
+    await clickNode(container.querySelector('button[data-gantt-collapse-all]')!)
+    expect(container.querySelector('[data-gantt-task="t-test"]')).toBeNull()
+    await clickNode(container.querySelector('button[data-gantt-toggle="g-test"]')!)
+    expect(container.querySelector('[data-gantt-task="t-test"]')).not.toBeNull()
+    await clickNode(container.querySelector('[data-gantt-goal="g-test"]')!)
+    expect(container.querySelector('[data-goal-dialog="g-test"]')).not.toBeNull()
+    await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
+    await clickNode(container.querySelector('[data-gantt-gate="gate-guide"]')!)
+    expect(container.querySelector('[data-gate-dialog="gate-guide"]')).not.toBeNull()
+    const legacyGuide = container.querySelector('[data-gate-dialog="gate-guide"] [data-gate-manual-guide="true"]')
+    expect(legacyGuide?.querySelector('[data-guide-legacy]')).not.toBeNull()
+    expect(legacyGuide?.querySelector('[data-guide-field="startup"]')?.textContent).toContain('open app')
+    await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
+    await clickNode(container.querySelector('button[data-graph-mode-btn="metro"]')!)
+    expect(container.querySelector('[data-progress-chart]')).not.toBeNull()
+
+    // Switch back to list view: awaitingAcceptance must include ONLY gate-guide/g-guide (NOT gate-live/g-done!)
+    await clickNode(container.querySelector('button[data-view-switch="list"]')!)
+    await clickNode(container.querySelector('button[data-filter-tab="awaitingAcceptance"]')!)
+    expect(container.querySelectorAll('button[data-acceptance-gate]').map((el) => el.getAttribute('data-acceptance-gate'))).toEqual(['gate-guide'])
+    expect(container.querySelectorAll('button[data-task-id]').map((el) => el.getAttribute('data-task-id'))).toEqual(['t-guide'])
   })
 
   it('surfaces 401 unauthorized cleanly without crashing', async () => {
