@@ -96,3 +96,9 @@
 [submodule "skills/RustGIS"]
 	path = skills/RustGIS
 	url = https://github.com/xgx1/RustGIS.git
+[submodule "skills/visual-explainer"]
+	path = skills/visual-explainer
+	url = https://github.com/xgx1/visual-explainer.git
+[submodule "skills/cc-thinking-skills"]
+	path = skills/cc-thinking-skills
+	url = https://github.com/xgx1/cc-thinking-skills.git
