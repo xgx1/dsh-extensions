@@ -1,8 +1,137 @@
-# 分组级停用清单（install-skill.sh 读取）：全局目录不安装这些分组，并清扫运行时指向它们的软链。
-# 源仓内容保持不动；需要恢复时删掉对应行再跑 install-skill.sh 即可。
+# 停用清单（install-skill.sh 读取）：
+#   - 纯名字行 = skills/ 下的组目录名 → 整组不安装（并清扫运行时指向该组的软链）
+#   - skill:<技能名> = 按 frontmatter name 停用单个技能（并清扫同名运行时软链）
+# 源仓内容保持不动；恢复只需删掉对应行再跑 install-skill.sh。
 # 2026-12-16 技能目录瘦身：决策与数据见 ~/my-skills/OPTIMIZATION.md。
-# 当前已停用（按 GATE0 建议：3D 美术砍、通用游戏引擎砍、前端砍、逆向按项目装载）：
+# 当前已停用分组（按 GATE0 建议：3D 美术砍、通用游戏引擎砍、前端砍、逆向按项目装载）：
 blender-skills
 awesome-gamedev-agent-skills
 gsap-skills
 reverse-skill
+
+# ==== 阶段二（2026-12-16）：按 sessions.db 使用数据停用零使用技能 ====
+# 数据：~/.dsh/sessions.db 的 events（2026-11-13..12-16，1293 会话）里 <skill_content name=...> 的加载记录；
+# 覆盖所有 436 条可见技能：139 条被加载过、297 条零加载。只停用零加载的，用过的 139 条全保留。
+# 复盘/重算：python3 ~/my-skills/bin/skill-usage.py --zero  与  python3 ~/my-skills/bin/skill-catalog-audit.py
+#
+# dotnet-skills：停用 87 条零使用（保留用过的 12 条：testing 10 条 + create-skill + dotnet-aot-compat）
+skill:agentic-workflows
+skill:analyzing-dotnet-performance
+skill:android-tombstone-symbolication
+skill:apple-crash-symbolication
+skill:author-component
+skill:authoring-github-workflows
+skill:binlog-failure-analysis
+skill:binlog-generation
+skill:build-parallelism
+skill:build-perf-baseline
+skill:build-perf-diagnostics
+skill:check-bin-obj-clash
+skill:clr-activation-debugging
+skill:collect-user-input
+skill:configure-auth
+skill:convert-blazor-server-to-webapp
+skill:convert-to-cpm
+skill:coordinate-components
+skill:copy-to-output-directory
+skill:coverage-analysis
+skill:crap-score
+skill:create-blazor-project
+skill:create-custom-agent
+skill:create-datadriven-aspnetcore
+skill:create-skill-test
+skill:csharp-expert
+skill:csharp-refactoring
+skill:csharp-scripts
+skill:detect-static-dependencies
+skill:directory-build-organization
+skill:dotnet-breaking-changes
+skill:dotnet-pinvoke
+skill:dotnet-trace-collect
+skill:dotnet-webapi
+skill:dump-collect
+skill:eliminate-redundant-restores
+skill:eval-performance
+skill:exp-mock-usage-analysis
+skill:exp-test-maintainability
+skill:extension-points
+skill:fetch-and-send-data
+skill:find-repeated-work-within-one-build
+skill:generate-testability-wrappers
+skill:grade-tests
+skill:improve-skill-quality
+skill:including-generated-files
+skill:incremental-build
+skill:item-management
+skill:microbenchmarking
+skill:migrate-dotnet10-to-dotnet11
+skill:migrate-dotnet8-to-dotnet9
+skill:migrate-dotnet9-to-dotnet10
+skill:migrate-mstest-v1v2-to-v3
+skill:migrate-mstest-v3-to-v4
+skill:migrate-nullable-references
+skill:migrate-nunit-to-mstest
+skill:migrate-static-to-wrapper
+skill:migrate-vstest-to-mtp
+skill:migrate-xunit-to-mstest
+skill:migrate-xunit-to-xunit-v3
+skill:msbuild
+skill:msbuild-antipatterns
+skill:msbuild-modernization
+skill:mtp-hot-reload
+skill:nuget-trusted-publishing
+skill:optimizing-ef-core-queries
+skill:plan-ui-change
+skill:process-api-net11
+skill:property-patterns
+skill:resolve-project-references
+skill:scaffold-dotnet-test-project
+skill:setup-local-sdk
+skill:support-prerendering
+skill:system-text-json-net11
+skill:target-authoring
+skill:technology-selection
+skill:template-authoring
+skill:template-comparison
+skill:template-discovery
+skill:template-instantiation
+skill:template-smart-defaults
+skill:template-validation
+skill:testability-obstacle
+skill:thread-abort-migration
+skill:troubleshoot-binlog-mcp
+skill:use-js-interop
+skill:vectorization
+#
+# quodsoler-unreal-engine-skills：停用 26 条零使用（保留用过的 5 条：ue-blueprint-cpp-interop / ue-gameplay-framework / ue-input-system / ue-module-build-system / ue-ui-umg-slate）
+skill:ue-actor-component-architecture
+skill:ue-ai-navigation
+skill:ue-animation-system
+skill:ue-async-threading
+skill:ue-audio-system
+skill:ue-character-movement
+skill:ue-cpp-foundations
+skill:ue-data-assets-tables
+skill:ue-editor-tools
+skill:ue-game-features
+skill:ue-gameplay-abilities
+skill:ue-gameplay-cameras
+skill:ue-gameplay-tags-messaging
+skill:ue-mass-entity
+skill:ue-materials-rendering
+skill:ue-mover
+skill:ue-networking-replication
+skill:ue-niagara-effects
+skill:ue-physics-collision
+skill:ue-procedural-generation
+skill:ue-project-context
+skill:ue-sequencer-cinematics
+skill:ue-serialization-savegames
+skill:ue-state-trees
+skill:ue-testing-debugging
+skill:ue-world-level-streaming
+#
+# dietrichgebert-ponytail：停用 3 条零使用（保留用过的 3 条：ponytail / ponytail-audit / ponytail-review）
+skill:ponytail-debt
+skill:ponytail-gain
+skill:ponytail-help

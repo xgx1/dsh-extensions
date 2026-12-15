@@ -1,0 +1,10 @@
+# 项目级装载清单（install-skill.sh 读取）：每行一个 ~/projects 下的项目目录名（# 开头为注释）。
+# 列入项目的 <项目>/.dsh/skills/<技能> 不再 hoist 到 ~/.dsh/skills，而是由 DSH 原生的
+# 「项目根 .dsh/skills 发现」在该项目（及其子目录）会话里装载
+# （源码：deepseek-harness/packages/skill/skill-filesystem/src/discover.ts:168-187，沿 cwd 向上找 .git 作项目根）。
+# 只在对应项目里有意义的技能才放这里；跨项目工具类（anime-*、find-work、update-all、
+# new-project-from-template 等）仍留全局。
+# 恢复全局：删掉对应行再跑一次 install-skill.sh。
+#
+# 试点（2026-12-16）：hydrovault-wp-cesium-streaming 只在 HydroVault2 项目内有意义（零加载）。
+HydroVault2

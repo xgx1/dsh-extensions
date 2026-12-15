@@ -30,6 +30,11 @@ DeepSeek Harness（DSH）个人扩展集合。遵循极简原则：**一个功�
 **改动无需复制**：`~/.dsh/skills/<名字>` 是指向源目录的软链，改完即生效、提交即版本化。
 这个设计是为了消灭旧「托管副本」模式下的漂移——曾经运行时那份还在教一个已被删除的仓库。
 
+**两个清单文件**（都在本仓根目录，随时可改，改完重跑 `./install-skill.sh` 即可；源仓内容不动）：
+
+- `skills.disabled` —— 停用清单。纯名字行 = 停用 `skills/<组>`（整组不安装）；`skill:<frontmatter name>` 行 = 停用单个技能（跨源生效，按名字清扫 `~/.dsh/skills/<name>` 软链）。当前停用 4 组 + 116 条零使用技能（2026-12-16，按 `~/my-skills/bin/skill-usage.py` 的 `sessions.db` 加载统计；说明见 `~/my-skills/OPTIMIZATION.md`）。
+- `skills.project-local` —— 项目级装载清单。每行一个 `~/projects` 下的项目目录名；列入项目的 `<项目>/.dsh/skills/<技能>` 不再 hoist 到全局，而是由 DSH 原生「项目根 .dsh/skills 发现」在该项目（及子目录）会话里装载（`packages/skill/skill-filesystem/src/discover.ts:168-187`）。试点：`HydroVault2`。
+
 > 自检：`./install-skill.sh --dry-run` 输出里的「新建 N」应为 0，否则说明有技能没被纳入受管源。
 
 ## 已有扩展

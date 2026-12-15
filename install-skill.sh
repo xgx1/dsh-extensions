@@ -42,20 +42,62 @@
 set -euo pipefail
 
 DSH_EXT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# 分组级停用清单：每行一个 skills/ 下的组目录名，# 开头为注释。
+# 停用清单（skills.disabled）：每行一条，# 开头为注释。
+#   - 纯名字（不含 /）= skills/ 下的组目录名 → 整组不安装；
+#   - skill:<技能名> = 按 frontmatter name 停用单个技能（用于按使用数据裁剪大库）。
+#   两种都会清扫运行时指向停用源的软链；源仓内容不动。
 DISABLED_FILE="${DSH_EXT}/skills.disabled"
 declare -a disabled_groups=()
+declare -a disabled_skill_names=()
 if [ -f "$DISABLED_FILE" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"
     line="$(printf '%s' "$line" | tr -d '[:space:]')"
-    if [ -n "$line" ]; then disabled_groups+=("$line"); fi
+    [ -n "$line" ] || continue
+    case "$line" in
+      skill:*) disabled_skill_names+=("${line#skill:}") ;;
+      *) disabled_groups+=("$line") ;;
+    esac
   done < "$DISABLED_FILE"
 fi
 is_disabled_group() {
   local g
   for g in "${disabled_groups[@]}"; do
     if [ "$g" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
+is_disabled_skill_name() {
+  local n
+  [ "${#disabled_skill_names[@]}" -gt 0 ] || return 1
+  for n in "${disabled_skill_names[@]}"; do
+    if [ "$n" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
+# 项目级装载清单（skills.project-local）：每行一个 ~/projects 下的项目目录名。
+# 列入项目的 <项目>/.dsh/skills/<技能> 不再 hoist 到 ~/.dsh/skills，改由 DSH 原生的
+# 「项目根 .dsh/skills 发现」在该项目（含子目录）会话里装载；同时清扫已有全局软链。
+PROJECT_LOCAL_FILE="${DSH_EXT}/skills.project-local"
+declare -a project_local=()
+if [ -f "$PROJECT_LOCAL_FILE" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | tr -d '[:space:]')"
+    [ -n "$line" ] || continue
+    project_local+=("$line")
+  done < "$PROJECT_LOCAL_FILE"
+fi
+is_project_local_dir() {  # $1 = 技能目录；看它是否落在清单项目之下
+  local rel proj p
+  [ "${#project_local[@]}" -gt 0 ] || return 1
+  case "$1" in
+    "$PROJECTS_ROOT"/*) rel="${1#"$PROJECTS_ROOT"/}" ;;
+    *) return 1 ;;
+  esac
+  proj="${rel%%/*}"
+  for p in "${project_local[@]}"; do
+    if [ "$p" = "$proj" ]; then return 0; fi
   done
   return 1
 }
@@ -95,12 +137,17 @@ run() { if [ "$dry_run" -eq 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 [ -d "$SKILLS_ROOT" ] || { echo "技能根不存在：$SKILLS_ROOT" >&2; exit 1; }
 
 declare -a names=() paths=()
+declare -a disabled_skill_skipped=()
+declare -a local_skipped=()
 
 add_skill() {  # $1 = 技能目录；名字优先取 frontmatter 的 name:，否则用目录名
   local dir="${1%/}" name
   [ -d "$dir" ] || return 0
   [ -f "$dir/SKILL.md" ] || return 0
   name="$(skill_name "$dir")"
+  if is_disabled_skill_name "$name"; then
+    disabled_skill_skipped+=("$dir"); return 0
+  fi
   local i
   for i in "${!names[@]}"; do
     if [ "${names[$i]}" = "$name" ]; then
@@ -152,6 +199,10 @@ if [ -d "$DSH_EXT/skills" ]; then
     echo "跳过（skills.disabled 停用分组，共 ${#disabled_skipped[@]} 个）：" >&2
     for d in "${disabled_skipped[@]}"; do echo "  ${d#"$DSH_EXT"/}" >&2; done
   fi
+  if [ "${#disabled_skill_skipped[@]}" -gt 0 ]; then
+    echo "跳过（skills.disabled 停用技能，共 ${#disabled_skill_skipped[@]} 个）：" >&2
+    for d in "${disabled_skill_skipped[@]}"; do echo "  ${d#"$DSH_EXT"/}" >&2; done
+  fi
 fi
 # 源 2：ps-tool 仓自带技能（update-all 随它的 CLI，2026-11-17 从独立仓 update-app 并进 ps-tool）；
 # 本机没有 ps-tool 时回落到 update-app skills/（同样的 SKILL.md 约定）
@@ -170,6 +221,7 @@ while IFS= read -r f; do
   case "$d" in
     */tests/*|*/test/*|*/fixtures/*|*/examples/*|*/sample*) continue ;;
   esac
+  if is_project_local_dir "$d"; then local_skipped+=("$d"); continue; fi
   add_skill "$d"
 done < <(
   find "$PROJECTS_ROOT" -type d -name skills -path '*/.dsh/skills' \
@@ -180,6 +232,11 @@ done < <(
 )
 
 if [ "${#names[@]}" -eq 0 ]; then echo "没有找到任何技能源，什么也没做。"; exit 0; fi
+
+if [ "${#local_skipped[@]}" -gt 0 ]; then
+  echo "项目级装载（不 hoist 全局，靠项目根 .dsh/skills 原生发现，共 ${#local_skipped[@]} 个）：" >&2
+  for d in "${local_skipped[@]}"; do echo "  ${d#"$PROJECTS_ROOT"/}" >&2; done
+fi
 
 echo "受管技能 ${#names[@]} 个："
 for i in "${!names[@]}"; do
@@ -217,6 +274,7 @@ for i in "${!names[@]}"; do
 done
 
 pruned=0
+if [ "${#disabled_groups[@]}" -gt 0 ]; then
 for g in "${disabled_groups[@]}"; do
   prefix="${DSH_EXT}/skills/${g}/"
   for link in "${SKILLS_ROOT}"/*; do
@@ -229,9 +287,36 @@ for g in "${disabled_groups[@]}"; do
     esac
   done
 done
+fi
+if [ "${#disabled_skill_names[@]}" -gt 0 ]; then
+for n in "${disabled_skill_names[@]}"; do
+  link="${SKILLS_ROOT}/${n}"
+  if [ -L "$link" ]; then
+    echo "停用清扫  $n"
+    run rm -f -- "$link"; pruned=$((pruned + 1))
+  elif [ -e "$link" ]; then
+    echo "跳过停用（$n 是真实目录，不动）：$link" >&2
+  fi
+done
+fi
+
+local_pruned=0
+if [ "${#local_skipped[@]}" -gt 0 ]; then
+for d in "${local_skipped[@]}"; do
+  n="$(skill_name "$d")"
+  link="${SKILLS_ROOT}/${n}"
+  [ -L "$link" ] || continue
+  tgt="$(readlink "$link" 2>/dev/null || true)"
+  canon="$(readlink -f "$link" 2>/dev/null || true)"
+  # 只清扫确实指向该项目的链接；同名技能若由别处（扩展仓/其它项目）来源则不动
+  if [ "$tgt" != "$d" ] && [ "$canon" != "$d" ]; then continue; fi
+  echo "项目级外移  $n（移除全局链接，改由项目根发现）"
+  run rm -f -- "$link"; local_pruned=$((local_pruned + 1))
+done
+fi
 
 echo
-echo "完成：新建 ${linked}，重指 ${repointed}，拒绝 ${refused}，停用清扫 ${pruned}。"
+echo "完成：新建 ${linked}，重指 ${repointed}，拒绝 ${refused}，停用清扫 ${pruned}，项目级外移 ${local_pruned}。"
 [ "$dry_run" -eq 1 ] && echo "（dry-run，未做任何改动）"
 [ "$refused" -gt 0 ] && { echo "有 ${refused} 项被拒绝：加 --force 覆盖（先备份到 ${BACKUP_ROOT}）。" >&2; exit 1; }
 exit 0
