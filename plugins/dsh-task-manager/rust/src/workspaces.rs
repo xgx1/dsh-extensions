@@ -73,12 +73,12 @@ mod tests {
     fn filters_internal_console_seats_and_dedups() {
         let raw = vec![
             RawWorkspace { path: Some("/home/sx/.dsh/task-manager/console".into()), title: Some("console".into()) },
-            RawWorkspace { path: Some("/home/sx/projects/MyAI".into()), title: None },
-            RawWorkspace { path: Some("/home/sx/projects/MyAI/".into()), title: Some("MyAI".into()) },
+            RawWorkspace { path: Some("/mnt/Storage/projects-legacy/MyAI".into()), title: None },
+            RawWorkspace { path: Some("/mnt/Storage/projects-legacy/MyAI/".into()), title: Some("MyAI".into()) },
             RawWorkspace { path: None, title: Some("broken".into()) },
         ];
         let ctx = build_context_info(&raw, Path::new("/home/sx/.dsh/task-manager"), Path::new("/tmp"));
-        assert_eq!(ctx.default_directory, "/home/sx/projects/MyAI");
+        assert_eq!(ctx.default_directory, "/mnt/Storage/projects-legacy/MyAI");
         assert_eq!(ctx.workspaces.len(), 1);
         assert_eq!(ctx.workspaces[0].title, "MyAI");
     }

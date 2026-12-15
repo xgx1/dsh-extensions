@@ -484,11 +484,11 @@ mod tests {
     fn global_brief_includes_workspaces_and_hint() {
         let ws = vec![WorkspaceBrief {
             title: "MyAI".into(),
-            path: "/home/sx/projects/MyAI".into(),
+            path: "/mnt/Storage/projects-legacy/MyAI".into(),
         }];
-        let brief = global_manager_brief("修一下登录页", Some("/home/sx/projects/MyAI"), Some("webhook"), &ws);
+        let brief = global_manager_brief("修一下登录页", Some("/mnt/Storage/projects-legacy/MyAI"), Some("webhook"), &ws);
         assert!(brief.contains("MyAI"));
-        assert!(brief.contains("/home/sx/projects/MyAI"));
+        assert!(brief.contains("/mnt/Storage/projects-legacy/MyAI"));
         assert!(brief.contains("webhook"));
         assert!(brief.contains("task_dispatch"));
     }

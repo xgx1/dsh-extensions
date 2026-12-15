@@ -1,6 +1,6 @@
 //! Material Design 3 (Fidelity, seed #bd93f9) dual-theme token source for `dsh-dracula-theme`.
 //!
-//! Authoritative role mirror: `/mnt/Video2/ps-tool/rust/crates/pstool-gpui/src/theme.rs`
+//! Authoritative role mirror: `/mnt/Storage/projects/ps-tool/rust/crates/pstool-gpui/src/theme.rs`
 //! (m3.material.io/styles/color/roles). Every DSH/Shiki CSS custom property for both
 //! Light and Dark schemes is derived strictly from `M3Scheme` roles — zero raw color
 //! literals or perceptual-word token names exist outside `DARK_SCHEME` and `LIGHT_SCHEME`.

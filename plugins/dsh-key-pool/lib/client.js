@@ -50,6 +50,20 @@ function fmtTime(iso) {
   return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString('zh-CN')
 }
 
+function fmtReset(iso) {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (isNaN(d.getTime())) return ''
+  const p = (n) => String(n).padStart(2, '0')
+  const hm = p(d.getHours()) + ':' + p(d.getMinutes())
+  return d.getTime() - Date.now() > 86400000 ? (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hm : hm
+}
+
+function fmtAmount(n) {
+  if (n == null || !isFinite(n)) return '?'
+  return Math.abs(n) >= 1000 ? Math.round(n).toLocaleString('en-US') : Number(n).toFixed(Math.abs(n) < 1 ? 4 : 2)
+}
+
 function Bar({ value, max }) {
   const pct = Math.min(100, Math.round((value / Math.max(1, max)) * 100))
   return h('span', { style: S.bar },
@@ -62,10 +76,31 @@ function stateOf(m) {
   return h('span', { style: { color: '#50fa7b' } }, '可用')
 }
 
-function quotaOf(m) {
-  const b = m.usage && m.usage.billing
-  if (!b) return '—'
-  return '成本 ' + (b.list_cost == null ? '?' : b.list_cost) + ' / 额度 ' + (b.allowance == null ? '?' : b.allowance)
+// 上游额度读数：每窗口一条「剩余百分比」条 + 重置时间；有余额/积分时补数量。
+function UsageCell({ m }) {
+  const u = m.usage
+  if (!u) return h('span', { style: S.dim }, '—')
+  if (u.status !== 'ok') return h('span', { style: { color: '#f1fa8c' } }, u.message || (u.status === 'unavailable' ? '不可用' : '读取失败'))
+  const rows = (u.windows || []).map((w) => {
+    const rem = w.usedPct == null ? null : Math.max(0, 100 - w.usedPct)
+    const color = rem == null ? '#6272a4' : rem <= 10 ? '#ff5555' : rem <= 30 ? '#f1fa8c' : '#50fa7b'
+    return h('div', { key: w.key, style: { display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' } },
+      h('span', { style: { width: 52, opacity: 0.68, fontSize: 11.5 } }, w.label),
+      h('span', { style: S.bar }, h('span', { style: { display: 'block', height: '100%', width: (rem || 0) + '%', background: color } })),
+      h('span', { style: { minWidth: 34 } }, rem == null ? '?' : Math.round(rem) + '%'),
+      w.remaining != null && w.limit != null
+        ? h('span', { style: { opacity: 0.55, fontSize: 11.5 } }, fmtAmount(w.remaining) + '/' + fmtAmount(w.limit))
+        : null,
+      w.resetsAt
+        ? h('span', { style: { opacity: 0.5, fontSize: 11.5 }, title: '重置：' + new Date(w.resetsAt).toLocaleString('zh-CN') }, fmtReset(w.resetsAt))
+        : null)
+  })
+  if (u.balance) {
+    const amount = u.balance.currency === 'USD' ? '$' + u.balance.amount : u.balance.amount + ' ' + (u.balance.currency || '')
+    rows.push(h('div', { key: 'balance', style: { opacity: 0.7, fontSize: 11.5 } },
+      (u.plan ? u.plan + ' · ' : '') + (u.balance.label || '余额') + ' ' + amount))
+  }
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 }, title: u.plan ? '套餐 ' + u.plan : '' }, rows)
 }
 
 function memberRow(m) {
@@ -77,7 +112,7 @@ function memberRow(m) {
     h('td', { style: S.td }, stateOf(m)),
     h('td', { style: S.td }, m.served == null ? '—' : m.served),
     h('td', { style: Object.assign({}, S.td, S.dim) }, fmtTime(m.lastOkAt)),
-    h('td', { style: Object.assign({}, S.td, S.dim) }, quotaOf(m)),
+    h('td', { style: Object.assign({}, S.td, { minWidth: 240 }) }, h(UsageCell, { m })),
     h('td', {
       style: Object.assign({}, S.td, S.dim, { maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }),
       title: m.lastError || '',
@@ -92,7 +127,7 @@ function PoolCard({ p }) {
     h('table', { style: S.table },
       h('thead', null,
         h('tr', null,
-          ['账号', '并发', '状态', '请求数', '最近成功', '上游额度读数', '最近错误']
+          ['账号', '并发', '状态', '请求数', '最近成功', '额度 / 余额', '最近错误']
             .map((t) => h('th', { key: t, style: S.th }, t)))),
       h('tbody', null, p.members.map(memberRow))))
 }
@@ -114,8 +149,11 @@ function KeyPoolPanel() {
     return () => clearInterval(timer)
   }, [load])
 
+  const usageAt = snap
+    ? snap.pools.flatMap((p) => p.members).map((m) => m.usage && m.usage.at).filter(Boolean).sort().pop()
+    : null
   const meta = snap
-    ? '更新 ' + fmtTime(snap.at) + ' · 下次探活 ' + fmtMs(snap.probeInMs)
+    ? '更新 ' + fmtTime(snap.at) + ' · 下次探活 ' + fmtMs(snap.probeInMs) + (usageAt ? ' · 额度更新 ' + fmtTime(usageAt) : '')
     : '等待 auto-router…'
 
   return h('div', { style: S.root },

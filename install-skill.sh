@@ -43,12 +43,18 @@ DSH_EXT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DSH_HOME="${DSH_HOME:-${HOME}/.dsh}"
 SKILLS_ROOT="${DSH_SKILLS_ROOT:-${DSH_HOME}/skills}"
 BACKUP_ROOT="${DSH_HOME}/skill-backups"
-PSTOOL="${PSTOOL_SKILLS_ROOT:-/mnt/Video2/ps-tool/.dsh/skills}"
 # PROJECTS_ROOT 必须是**物理路径**：Windows 上 ~/projects 是指向 ~/Project 的 junction，
 # MSYS 的 find 把 junction 当成符号链接、默认不跟随，于是源 3「项目专用技能」
 # 会一个都扫不到——脚本看着跑成功，项目技能却仍是运行时里的旧副本（静默漂移）。
 # pwd -P 解掉 junction；Linux 上等价于原路径，无副作用。
 PROJECTS_ROOT="$(cd "${HOME}/projects" 2>/dev/null && pwd -P || echo "${HOME}/projects")"
+# ps-tool 技能源：按候选顺序取第一个真实存在的目录（2026-12-15 修）——写死 /mnt/Storage/projects/ps-tool
+# 后，本机 ps-tool 仍实际位于 ~/projects，那 5 个技能（anime-* 与 update-all）在运行时里全成了失效软链。
+PSTOOL=""
+for c in "${PSTOOL_SKILLS_ROOT:-}" "${PROJECTS_ROOT}/ps-tool/.dsh/skills" "/mnt/Storage/projects/ps-tool/.dsh/skills"; do
+  if [ -n "$c" ] && [ -d "$c" ]; then PSTOOL="$c"; break; fi
+done
+[ -n "$PSTOOL" ] || PSTOOL="${PROJECTS_ROOT}/ps-tool/.dsh/skills"
 # 源 2 的回落：update-all 的 CLI+技能 2026-11-17 才并进 ps-tool（只在 Linux 生产机上），
 # Windows 机上仍是独立仓 update-app。缺 ps-tool 时用它的 skills/ —— 不写死这个回落，
 # Windows 上就永远没有 /update-all（见 INSTALL §9）。
