@@ -1,0 +1,6 @@
+# dsh-view-panel bundle patch: 把插件行插进 web profile 的 roster。
+# host 半边（exports "."）是空载入壳；package.json 的 dsh.client 声明让浏览器半边
+# （exports "./client"）在 Web GUI 里加载，注册侧边栏「观察台」入口与内嵌 iframe 主面板。
+- insert:
+    - id: dsh-view-panel
+      name: 'dsh-view-panel'
