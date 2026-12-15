@@ -135,3 +135,14 @@ skill:ue-world-level-streaming
 skill:ponytail-debt
 skill:ponytail-gain
 skill:ponytail-help
+
+# 2026-12-16 阶段三：正文合并（单入口 + references/）
+# ponytail 家族 6→1：scorecard/debt/help 早已停用，audit 与 review 的正文并入
+# ~/.dsh/skills/ponytail/references/{audit,review,debt,gain,help}.md（主技能 description 写明 audit/review）。
+skill:ponytail-audit
+skill:ponytail-review
+# TDD 4→3：本机 tdd-write-feature 并入 tdd（references/write-feature.md）。
+# obra 的 test-driven-development 保留为独立条目：obra 仓内 5 处交叉引用按 superpowers:test-driven-development
+# 指名它，禁用会造成死引用；且它是上游权威正文（17 次加载），不与 mattpocock 的 tdd 合并。
+skill:tdd-write-feature
+
