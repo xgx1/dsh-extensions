@@ -22,8 +22,8 @@ auto-router 没跑时面板顶部显示「连不上 auto-router」，不影响 G
 - `opencode-go`：直接拿每把 key 调 `/inference/go/v1/usage`，显示 5 小时 / 本周 / 本月三个窗口的**剩余百分比**与重置时间。
 - `open-design`：auto-router 从本机 Helium 的 CDP 端口（默认 9222，`browserCdpPort` 可调）取 cookie，
   读 `billing/snapshot`，显示 5 小时 / 7 天窗口的剩余 credits 与百分比，以及钱包余额；按 keyPrefix 自动匹配工作区。
-- `sensenova`：同样走 CDP cookie 读 `tokenplan/pool-usage`，显示各积分池的 5 小时 / 7 天窗口。
-- 读不到（浏览器未登录、登录态过期、key 不在当前登录账号下）时该格只显示原因文本，不影响转发。
+- `sensenova`：走 CDP 读浏览器 `localStorage.access_token`（控制台实际用 `Authorization: Bearer`，不是 cookie；没有 token 时才退回 cookie）读 `tokenplan/pool-usage`，显示各积分池的 5 小时 / 7 天窗口。读取时会临时开一个不抢焦点的后台同源页，读完即关。
+- 读不到（浏览器未登录、登录态过期、key 不在当前登录账号下、CDP 端口没开）时该格只显示原因文本，不影响转发。
 
 ## 安装
 
