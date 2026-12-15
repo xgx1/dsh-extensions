@@ -15,6 +15,8 @@
 #
 # 设计取舍：
 #   - 只管理上述三处里出现的技能。~/.dsh/skills/ 下其余条目一律不碰。
+#   - 例外：skills.disabled 列出的分组不安装；运行时中指向这些分组源目录的软链会被清除
+#     （源仓内容不动，恢复只需删掉该分组名再跑本脚本）。2026-12-16 加入。
 #   - 用软链而非副本：消灭「运行时副本与源漂移」。曾经运行时的 dsh-extension-dev
 #     还是旧的、在教一个已被删除的仓库。
 #   - 幂等：重复运行无副作用。
@@ -40,6 +42,23 @@
 set -euo pipefail
 
 DSH_EXT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 分组级停用清单：每行一个 skills/ 下的组目录名，# 开头为注释。
+DISABLED_FILE="${DSH_EXT}/skills.disabled"
+declare -a disabled_groups=()
+if [ -f "$DISABLED_FILE" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | tr -d '[:space:]')"
+    if [ -n "$line" ]; then disabled_groups+=("$line"); fi
+  done < "$DISABLED_FILE"
+fi
+is_disabled_group() {
+  local g
+  for g in "${disabled_groups[@]}"; do
+    if [ "$g" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
 DSH_HOME="${DSH_HOME:-${HOME}/.dsh}"
 SKILLS_ROOT="${DSH_SKILLS_ROOT:-${DSH_HOME}/skills}"
 BACKUP_ROOT="${DSH_HOME}/skill-backups"
@@ -109,11 +128,15 @@ skill_name() {
 #   排除测试/示例噪音，且**把跳过的列出来**（静默跳过是过去的教训）。
 if [ -d "$DSH_EXT/skills" ]; then
   declare -a skipped=()
+  declare -a disabled_skipped=()
   while IFS= read -r f; do
     d="$(dirname "$f")"
     case "$d" in
       */tests/*|*/test/*|*/fixtures/*|*/examples/*|*/sample*) skipped+=("$d"); continue ;;
     esac
+    rel="${d#"$DSH_EXT"/skills/}"
+    group="${rel%%/*}"
+    if is_disabled_group "$group"; then disabled_skipped+=("$d"); continue; fi
     add_skill "$d"
   done < <(
     find "$DSH_EXT/skills" -mindepth 2 -type f -name SKILL.md \
@@ -124,6 +147,10 @@ if [ -d "$DSH_EXT/skills" ]; then
   if [ "${#skipped[@]}" -gt 0 ]; then
     echo "跳过（测试/示例噪音，共 ${#skipped[@]} 个）：" >&2
     for d in "${skipped[@]}"; do echo "  ${d#"$DSH_EXT"/}" >&2; done
+  fi
+  if [ "${#disabled_skipped[@]}" -gt 0 ]; then
+    echo "跳过（skills.disabled 停用分组，共 ${#disabled_skipped[@]} 个）：" >&2
+    for d in "${disabled_skipped[@]}"; do echo "  ${d#"$DSH_EXT"/}" >&2; done
   fi
 fi
 # 源 2：ps-tool 仓自带技能（update-all 随它的 CLI，2026-11-17 从独立仓 update-app 并进 ps-tool）；
@@ -189,8 +216,22 @@ for i in "${!names[@]}"; do
   fi
 done
 
+pruned=0
+for g in "${disabled_groups[@]}"; do
+  prefix="${DSH_EXT}/skills/${g}/"
+  for link in "${SKILLS_ROOT}"/*; do
+    [ -L "$link" ] || continue
+    tgt="$(readlink "$link" 2>/dev/null || true)"
+    case "$tgt" in
+      "$prefix"*)
+        echo "停用清扫  $(basename "$link")  ->  ${tgt#"$DSH_EXT"/skills/}"
+        run rm -f -- "$link"; pruned=$((pruned + 1)) ;;
+    esac
+  done
+done
+
 echo
-echo "完成：新建 ${linked}，重指 ${repointed}，拒绝 ${refused}。"
+echo "完成：新建 ${linked}，重指 ${repointed}，拒绝 ${refused}，停用清扫 ${pruned}。"
 [ "$dry_run" -eq 1 ] && echo "（dry-run，未做任何改动）"
 [ "$refused" -gt 0 ] && { echo "有 ${refused} 项被拒绝：加 --force 覆盖（先备份到 ${BACKUP_ROOT}）。" >&2; exit 1; }
 exit 0

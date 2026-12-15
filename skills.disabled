@@ -1,0 +1,8 @@
+# 分组级停用清单（install-skill.sh 读取）：全局目录不安装这些分组，并清扫运行时指向它们的软链。
+# 源仓内容保持不动；需要恢复时删掉对应行再跑 install-skill.sh 即可。
+# 2026-12-16 技能目录瘦身：决策与数据见 ~/my-skills/OPTIMIZATION.md。
+# 当前已停用（按 GATE0 建议：3D 美术砍、通用游戏引擎砍、前端砍、逆向按项目装载）：
+blender-skills
+awesome-gamedev-agent-skills
+gsap-skills
+reverse-skill
