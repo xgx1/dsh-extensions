@@ -8,15 +8,15 @@ const { useState, useEffect, useCallback } = React
 
 const PANEL_ID = 'key-pool'
 const PANEL_ORDER = 14
-// auto-router 端口跟着 GUI 实例走：Linux 迁移后主实例 10001→10003、梨子 10002→10004；Windows 仍是 3080→5099。
+// auto-router 端口跟着 GUI 实例走：主实例 10001→10003、梨子 10002→10004；Windows 3080 也走 10003（2026-12-15 统一）。
 // 不写死端口：浏览器从哪个 GUI 端口加载，就向对应实例的 auto-router 取 /status。
-const ROUTER_PORT_BY_UI_PORT = { '10001': '10003', '10002': '10004', '3080': '5099' }
+const ROUTER_PORT_BY_UI_PORT = { '10001': '10003', '10002': '10004', '3080': '10003' }
 function resolveStatusUrl() {
   let port = '10003'
   try {
     const uiPort = window.location && window.location.port
     if (uiPort && ROUTER_PORT_BY_UI_PORT[uiPort]) port = ROUTER_PORT_BY_UI_PORT[uiPort]
-  } catch (e) { /* 取不到 location 时用 Linux 主实例的默认端口 */ }
+  } catch (e) { /* 取不到 location 时用默认端口 10003 */ }
   return 'http://127.0.0.1:' + port + '/status'
 }
 const STATUS_URL = resolveStatusUrl()

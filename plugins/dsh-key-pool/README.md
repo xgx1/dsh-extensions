@@ -14,7 +14,7 @@ DSH 侧边栏的「API 池」面板：把本地 auto-router（`~/.dsh/bin/auto-r
 ## 依赖的数据源
 
 `GET http://127.0.0.1:<routerPort>/status`，由 `dsh-auto-router.service` 提供（见 `~/.dsh/bin/auto-router.mjs`）。
-`<routerPort>` 由 GUI 的 `window.location.port` 决定：10001→10003、10002→10004（Linux，主实例与梨子实例），3080→5099（Windows）；映射表在 `lib/client.js` 的 `ROUTER_PORT_BY_UI_PORT`。
+`<routerPort>` 由 GUI 的 `window.location.port` 决定：10001→10003、10002→10004（Linux，主实例与梨子实例），3080→10003（Windows，2026-12-15 起与 Linux 主实例共用 10003）；映射表在 `lib/client.js` 的 `ROUTER_PORT_BY_UI_PORT`。
 auto-router 没跑时面板顶部显示「连不上 auto-router」，不影响 GUI 其余部分。
 
 ## 安装
