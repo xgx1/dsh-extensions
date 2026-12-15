@@ -8,7 +8,19 @@ const { useState, useEffect, useCallback } = React
 
 const PANEL_ID = 'key-pool'
 const PANEL_ORDER = 14
-const STATUS_URL = 'http://127.0.0.1:5099/status'
+// auto-router 端口跟着 GUI 实例走：Linux 迁移后主实例 10001→10003、梨子 10002→10004；Windows 仍是 3080→5099。
+// 不写死端口：浏览器从哪个 GUI 端口加载，就向对应实例的 auto-router 取 /status。
+const ROUTER_PORT_BY_UI_PORT = { '10001': '10003', '10002': '10004', '3080': '5099' }
+function resolveStatusUrl() {
+  let port = '10003'
+  try {
+    const uiPort = window.location && window.location.port
+    if (uiPort && ROUTER_PORT_BY_UI_PORT[uiPort]) port = ROUTER_PORT_BY_UI_PORT[uiPort]
+  } catch (e) { /* 取不到 location 时用 Linux 主实例的默认端口 */ }
+  return 'http://127.0.0.1:' + port + '/status'
+}
+const STATUS_URL = resolveStatusUrl()
+const STATUS_ADDR = STATUS_URL.replace(/^https?:\/\//, '').replace(/\/status$/, '')
 const POLL_MS = 3000
 
 const BORDER = '1px solid color-mix(in srgb, currentColor 16%, transparent)'
@@ -111,7 +123,7 @@ function KeyPoolPanel() {
       h('h1', { style: S.h1 }, 'API 池'),
       h('span', { style: Object.assign({}, S.dim, { fontSize: 12 }) }, meta)),
     err !== null && h('div', { style: S.err },
-      '连不上 auto-router（127.0.0.1:5099）：' + err,
+      '连不上 auto-router（' + STATUS_ADDR + '）：' + err,
       h('div', { style: Object.assign({}, S.dim, { fontSize: 12 }) }, '检查 systemctl --user status dsh-auto-router')),
     snap && snap.pools.map((p) => h(PoolCard, { key: p.id, p: p })))
 }
