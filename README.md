@@ -41,19 +41,30 @@ DeepSeek Harness（DSH）个人扩展集合。遵循极简原则：**一个功�
 
 ### 技能（按来源分组）
 
-| 分组 | 来源 | 技能数 |
-| --- | --- | --- |
-| `dotnet-skills` | [dotnet/skills](https://github.com/dotnet/skills) | 104 |
-| `mattpocock-skills` | [mattpocock/skills](https://github.com/mattpocock/skills) | 37 |
-| `self-ue` / `self-dsh` / `self-ops` | **本机自建**（无上游） | 32 / 32 / 7 |
-| `quodsoler-unreal-engine-skills` | [quodsoler/unreal-engine-skills](https://github.com/quodsoler/unreal-engine-skills) | 27 |
-| `sipherxyz-universal-ue-skills` | [sipherxyz/universal-ue-skills](https://github.com/sipherxyz/universal-ue-skills) | 15 |
-| `obra-superpowers` | [obra/superpowers](https://github.com/obra/superpowers) | 14 |
-| `unrealxu-ue5-skills` | [UnrealXu/UnrealEngine5-Skills](https://github.com/UnrealXu/UnrealEngine5-Skills) | 11 |
-| `rider-skills` / `dietrichgebert-ponytail` | JetBrains / DietrichGebert 的 fork | 各 6 |
-| `epicgames-ue-skills` | EpicGames 官方 | 3 |
-| `visual-explainer` | [nicobailon/visual-explainer](https://github.com/nicobailon/visual-explainer) | 1 |
-| `cc-thinking-skills` | [tjboudreaux/cc-thinking-skills](https://github.com/tjboudreaux/cc-thinking-skills) | 28（4 个模型可调 + 24 个仅用户显式调用） |
+| 分组 | 来源 |
+| --- | --- |
+| `RustGIS` | [opengeos/RustGIS](https://github.com/opengeos/RustGIS) |
+| `sculta` | [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) |
+| `rea` | [morluto/rea](https://github.com/morluto/rea) |
+| `dotnet-skills` | [dotnet/skills](https://github.com/dotnet/skills) |
+| `rider-skills` | [JetBrains/rider-skills](https://github.com/JetBrains/rider-skills) |
+| `rust-skills` | [po4yka/rust-skills](https://github.com/po4yka/rust-skills) |
+| `rewrite-rs-skills` | [rewrite-rs/skills](https://github.com/rewrite-rs/skills) |
+| `mattpocock-skills` | [mattpocock/skills](https://github.com/mattpocock/skills) |
+| `obra-superpowers` | [obra/superpowers](https://github.com/obra/superpowers) |
+| `dietrichgebert-ponytail` | [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail) |
+| `cc-thinking-skills` | [tjboudreaux/cc-thinking-skills](https://github.com/tjboudreaux/cc-thinking-skills) |
+| `quodsoler-unreal-engine-skills` | [quodsoler/unreal-engine-skills](https://github.com/quodsoler/unreal-engine-skills) |
+| `sipherxyz-universal-ue-skills` | [sipherxyz/universal-ue-skills](https://github.com/sipherxyz/universal-ue-skills) |
+| `unrealxu-ue5-skills` | [UnrealXu/UnrealEngine5-Skills](https://github.com/UnrealXu/UnrealEngine5-Skills) |
+| `epicgames-ue-skills` | [EpicGames/unreal-engine-skills-for-claude-code-plugin](https://github.com/EpicGames/unreal-engine-skills-for-claude-code-plugin) |
+| `ui-ux-pro-max-skill / taste-skill / impeccable / visual-explainer` | xgx1 fork / [nicobailon/visual-explainer](https://github.com/nicobailon/visual-explainer) |
+| `dsh-skill-blender-modeling` | [sixtysevenlf/dsh-skill-blender-modeling](https://github.com/sixtysevenlf/dsh-skill-blender-modeling) |
+| `self-ue / self-dsh / self-ops / self-desktop` | **本机自建**（无上游，xgx1/*） |
+
+整组停用（仍在仓里、不安装）：`blender-skills`、`awesome-gamedev-agent-skills`、`gsap-skills`、`reverse-skill` —— 见 `skills.disabled`。
+
+**逐个技能的条数与分组不写在这里**：它随停用/合并变化，权威值是 `./install-skill.sh --list`（运行时）与 `~/my-skills/INDEX.md`（`python3 ~/my-skills/bin/skill-index-gen.py` 生成）。
 
 **归属规则**：**上游没有的技能不进 fork，放自建仓**（`self-ue` = UE 项目实践，`self-dsh` = 通用开发流程 + .NET/MCP 工具 + DSH，`self-ops` = 本机运维 CLI）。这样每个 fork 都干净——**文件数 = 上游 + 1**（那 1 个是 `README.dsh-local.md`），`git diff upstream/<分支>` 里只剩「本机改写了哪些文件的内容」。
 

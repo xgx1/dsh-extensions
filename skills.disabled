@@ -141,7 +141,8 @@ skill:ponytail-help
 # ~/.dsh/skills/ponytail/references/{audit,review,debt,gain,help}.md（主技能 description 写明 audit/review）。
 skill:ponytail-audit
 skill:ponytail-review
-# TDD 4→3：本机 tdd-write-feature 并入 tdd（references/write-feature.md）。
+# TDD 4→3：本机 tdd-write-feature 并入 tdd（references/write-feature.md），源目录已删除；
+# 这一行留作守卫——万一有人把目录恢复，也不会再单独装成条目。
 # obra 的 test-driven-development 保留为独立条目：obra 仓内 5 处交叉引用按 superpowers:test-driven-development
 # 指名它，禁用会造成死引用；且它是上游权威正文（17 次加载），不与 mattpocock 的 tdd 合并。
 skill:tdd-write-feature
