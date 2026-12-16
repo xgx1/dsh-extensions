@@ -1,0 +1,15 @@
+# dsh-skilllens bundle patch: 把 host 工具插件行插进 profile roster。
+# 两个模型工具：skilllens_extract / skilllens_export。
+#
+# 默认 python 指向独立 venv（本机 ~/.dsh/venvs/skilllens/bin/python），不写进生产 profile；
+# 覆盖默认配置时，在 profile 的 cordis.patch.yml / cordis.patch.toml 里写同 id 的 config：
+#   - id: dsh-skilllens
+#     config:
+#       python: ~/.dsh/venvs/skilllens/bin/python
+#       repo: /mnt/Storage/projects-legacy/MyAI/repos/skill-evolution/SkillLens
+#       timeoutMs: 600000
+#       maxTimeoutMs: 3600000
+#       maxOutputBytes: 262144
+- insert:
+    - id: dsh-skilllens
+      name: 'dsh-skilllens'

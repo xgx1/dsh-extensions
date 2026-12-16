@@ -1,0 +1,23 @@
+{
+  "name": "dsh-skilllens",
+  "version": "0.1.0",
+  "description": "DSH host tool plugin wrapping SkillLens extraction CLI (skilllens_extract) and a SKILL.md export adapter (skilllens_export) for DSH/Agent Skills directories",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "scripts",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
