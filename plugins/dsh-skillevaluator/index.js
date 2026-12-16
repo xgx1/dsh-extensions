@@ -133,7 +133,7 @@ function optionalTimeout(args, config) {
   if (typeof v !== 'number' || !Number.isInteger(v) || v <= 0) throw new Error('参数 timeoutMs 必须是正整数（毫秒）')
   return Math.min(v, config.maxTimeoutMs)
 }
-const renderText = result => ({ content: result.text })
+const renderText = (_args, value) => [{ type: 'text', text: value.text }]
 
 export async function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
