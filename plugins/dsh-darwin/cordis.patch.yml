@@ -1,0 +1,15 @@
+# dsh-darwin bundle patch: 把 host 工具插件行插进 profile roster。
+# 三个模型工具：darwin_check / darwin_pair / darwin_tally；随包 skill darwin-skill 由插件的 skills 服务自动注册。
+#
+# 覆盖默认配置时，在 profile 的 cordis.patch.yml / cordis.patch.toml 里写同 id 的 config：
+#   - id: dsh-darwin
+#     config:
+#       python: python3
+#       timeoutMs: 120000
+#       maxTimeoutMs: 600000
+#       maxOutputBytes: 262144
+#       registerSkill: true
+#       # script: /path/to/repos/skill-evolution/darwin-skill/scripts/darwin.py
+- insert:
+    - id: dsh-darwin
+      name: 'dsh-darwin'

@@ -1,0 +1,23 @@
+{
+  "name": "dsh-darwin",
+  "version": "0.1.0",
+  "description": "DSH host tool plugin wrapping darwin-skill's deterministic subcommands (check/pair/tally) as darwin_check/darwin_pair/darwin_tally, with the darwin-skill SKILL.md bundled and registered as a skill provider",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "skills",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "Apache-2.0",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
