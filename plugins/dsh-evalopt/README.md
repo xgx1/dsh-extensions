@@ -125,7 +125,9 @@ EvalOpt 仓库没有单输出打分 CLI；本插件用随包 `scripts/score.py` 
 | `model` | — | 写入 `EVALOPT_MODEL` |
 | `maxConcurrency` | — | 写入 `EVALOPT_MAX_CONCURRENCY`（正整数） |
 
-## 安装进 profile（本轮没做，按要求不改 `~/.dsh/profile`）
+## 安装进 profile（已安装）
+
+已完成：`~/.dsh/profiles/web/package.json` 的 `dependencies` 含 `"dsh-evalopt": "link:/mnt/Storage/projects-legacy/MyAI/dsh-extensions/plugins/dsh-evalopt"`，`dsh.profile.bundles` 含 `"dsh-evalopt"`；`dsh --profile web --dump-config` 可见 `dsh-evalopt` 行且当前**没有 `config` 覆盖**（全部用插件默认值），会话工具清单已含 7 个 `evalopt_*` 工具。换机或重装步骤：
 
 1. `~/.dsh/profiles/web/package.json` 的 `dependencies` 加 `"dsh-evalopt": "link:/mnt/Storage/projects-legacy/MyAI/dsh-extensions/plugins/dsh-evalopt"`，`dsh.profile.bundles` 里加 `"dsh-evalopt"`。
 2. `cd ~/.dsh/profiles/web && nub install --prefer-offline`
@@ -163,7 +165,7 @@ $ ~/.dsh/venvs/evalopt/bin/python -m pytest -q -p no:cacheprovider   # cd <repo 
 
 ## 已知限制与未验证项
 
-- **没装进真实 profile、没重启 web**：本轮按任务要求不改 `~/.dsh/profile`，所以「模型在真实会话里看见 7 个工具」未实测，只到包内自检 + schema 校验；安装步骤见上。
+- **已装进 profile 并加载，但配置仍是默认值**：`dsh --profile web --dump-config` 可见 `dsh-evalopt` 行（无 `config` 覆盖），当前会话工具清单已含 7 个 `evalopt_*` 工具；profile 里尚未指定模型端点（`baseUrl` / `model` / `apiKey` / `maxConcurrency` 均未设），真实模型调用未实测。
 - **没调用真实 LLM**：本机 OpenAI 兼容端点是否支持 `response_format` 的 strict `json_schema`（以及视觉输入）未实测；`evalopt_score` / `evolve` / `refine` 都依赖它。端点不支持时脚本会返回 HTTP 400/401 的 stderr 原文。
 - **重任务同步等待**：`evalopt_evolve` / `evalopt_mine_select` / `evalopt_refine` 是离线重活（默认数千对、海量调用、可能多小时），当前实现是同步子进程等待——默认 300s 会超时。需要时在 profile config 调大 `timeoutMs` / `maxTimeoutMs`，或直接在会话外跑仓库脚本。没有实现 DSH 后台 job 提交。
 - **数据文件内的相对路径**：由脚本按子进程 cwd（= 会话工作目录）读取，不相对 pairs/inputs JSONL 文件所在目录；插件只解析 CLI 路径参数与 `candidate.images` / `taskImages`。
