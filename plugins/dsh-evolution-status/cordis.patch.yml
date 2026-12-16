@@ -1,0 +1,7 @@
+# dsh-evolution-status bundle patch: 把插件行插进 web profile 的 roster。
+# host 半边（exports "."）启动本地只读状态 HTTP 服务（默认 127.0.0.1:10012）；
+# package.json 的 dsh.client 声明让浏览器半边（exports "./client"）在 Web GUI 里加载，
+# 注册侧边栏「自进化」入口与主面板。
+- insert:
+    - id: dsh-evolution-status
+      name: 'dsh-evolution-status'

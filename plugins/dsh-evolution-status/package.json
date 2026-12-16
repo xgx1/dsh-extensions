@@ -1,0 +1,22 @@
+{
+  "name": "dsh-evolution-status",
+  "version": "0.1.0",
+  "description": "DSH 侧边栏「自进化状态」面板：只读探测 8 个自进化工具（SkillOpt / SkillLens / EvalOpt / Hermes Skill Evolve / SkillEvaluator / SkillSearch / Skills Vote / FreeHand）的本机 venv、CLI、profile 配置与产物状态",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": { "default": "./lib/index.js" },
+    "./client": { "default": "./lib/client.js" },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-sidebar"] }
+  },
+  "files": ["lib", "cordis.patch.yml", "README.md"],
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node tests/selftest.cjs"
+  },
+  "peerDependencies": { "react": "~18.3.1" }
+}
