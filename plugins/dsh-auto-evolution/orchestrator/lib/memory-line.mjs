@@ -8,10 +8,13 @@ import { runPool } from './llm.mjs'
 import { listKnownProjects, slugifySkillName } from './skills.mjs'
 
 export const MEMORY_PARALLEL = 10
-const SIGNAL_RE = /(规则|规范|约定|原则|必须|不要|禁止|应当|应该|优先|流程|步骤|方法论|技能|检查清单|skill|workflow|convention|guideline|prefer|always|never|rule)/i
-const RULE_CATEGORIES = new Set(['rules', 'preferences', 'tools', 'root'])
+// 只把规则类目录 + 带明确规则结构的 experience 送模型判定；events/trajectories/entities/cases 只归档，不进入技能候选。
+// （实测 9523 个记忆里宽泛关键词预筛会得到 5317 个候选，其中 98.7% 是事件流水噪音。）
+export const RULE_CATEGORIES = new Set(['rules', 'preferences', 'tools', 'root', 'skills'])
+export const EXCLUDED_CATEGORIES = new Set(['events', 'trajectories', 'entities', 'cases'])
+const STRUCTURED_RULE_RE = /(^|\n)\s{0,3}(?:#{1,4}\s*)?(?:\*\*)?(?:规则|规范|约定|原则|流程|步骤|方法|方法论|检查清单|注意事项|SOP|Workflow|Guideline)(?:\*\*)?\s*[:：]?/i
 
-function classifyCategory(rel) {
+export function classifyCategory(rel) {
   const m = /\/memories\/(.+)$/.exec(rel)
   if (!m) return 'other'
   const rest = m[1]
@@ -19,10 +22,20 @@ function classifyCategory(rel) {
   return rest.split('/')[0]
 }
 
-function isRuleLike(rel, category) {
+export function isRuleLike(rel, category = classifyCategory(rel)) {
   if (RULE_CATEGORIES.has(category)) return true
-  const base = rel.split('/').pop() || ''
+  const base = String(rel || '').split('/').pop() || ''
   return ['identity.md', 'profile.md', 'soul.md'].includes(base)
+}
+
+export function isMemoryCandidate({ rel, category = classifyCategory(rel), changed = false, text = '' } = {}) {
+  if (isRuleLike(rel, category)) return { ok: true, reason: 'rule-like' }
+  if (EXCLUDED_CATEGORIES.has(category)) return { ok: false, reason: 'excluded-category' }
+  if (category === 'experiences') {
+    if (STRUCTURED_RULE_RE.test(String(text || '').slice(0, 12000))) return { ok: true, reason: 'structured-experience' }
+    return { ok: false, reason: 'unstructured-experience' }
+  }
+  return { ok: false, reason: 'category-not-included' }
 }
 
 function sha256(buf) { return crypto.createHash('sha256').update(buf).digest('hex') }
@@ -89,7 +102,7 @@ export async function runMemoryLine({ store, llm, config = {}, stateDir, runDir,
   const startedAt = nowIso()
   line.status = 'running'; line.startedAt = startedAt; line.message = '扫描记忆文件…'; line.poolSize = MEMORY_PARALLEL
   store.touch()
-  const stats = { totalFiles: 0, changedFiles: 0, archivedFiles: 0, candidates: 0, processed: 0, skippedClassified: 0, capped: 0, failed: 0, skillsCreated: 0, skillsDuplicate: 0, skillsInvalid: 0, decisions: { event: 0, rule: 0, skill: 0, preference: 0, identity: 0, other: 0 } }
+  const stats = { totalFiles: 0, changedFiles: 0, archivedFiles: 0, candidates: 0, filteredOut: 0, processed: 0, skippedClassified: 0, capped: 0, failed: 0, skillsCreated: 0, skillsStaged: 0, skillsDuplicate: 0, skillsInvalid: 0, decisions: { event: 0, rule: 0, skill: 0, preference: 0, identity: 0, other: 0 } }
   try {
     const { roots } = listMemoryRoots(home)
     const prevArchive = readJson(path.join(stateDir, 'memory-index.json'), null) || { files: {} }
@@ -137,11 +150,12 @@ export async function runMemoryLine({ store, llm, config = {}, stateDir, runDir,
       const classified = prevClassified.items?.[f.rel]?.sha === f.sha256
       if (classified) { stats.skippedClassified += 1; continue }
       if (isRuleLike(f.rel, category)) { candidates.push(f); continue }
-      if (!f.changed) continue
-      // 变更文件用关键词预筛（避免把大量事件流水送进模型）
-      let text = ''
-      try { text = fs.readFileSync(f.abs, 'utf8').slice(0, 20000) } catch { continue }
-      if (SIGNAL_RE.test(text)) candidates.push(f)
+      if (category === 'experiences') {
+        let text = ''
+        try { text = fs.readFileSync(f.abs, 'utf8').slice(0, 20000) } catch { /* unreadable -> filtered */ }
+        if (isMemoryCandidate({ rel: f.rel, category, changed: f.changed, text }).ok) { candidates.push(f); continue }
+      }
+      stats.filteredOut += 1
     }
     stats.candidates = candidates.length
     candidates.sort((a, b) => {
@@ -152,7 +166,7 @@ export async function runMemoryLine({ store, llm, config = {}, stateDir, runDir,
     const maxItems = Math.max(1, Number(config.memoryMaxItems || 120))
     const selected = candidates.slice(0, maxItems)
     stats.capped = Math.max(0, candidates.length - selected.length)
-    line.message = '候选 ' + candidates.length + '，本轮判定 ' + selected.length + '（10 路并行）'
+    line.message = '候选 ' + candidates.length + '（预筛排除 ' + stats.filteredOut + '），本轮判定 ' + selected.length + '（10 路并行）'
     line.totals = { ...stats }
     store.touch()
     const knownProjects = listKnownProjects(home)
@@ -195,19 +209,18 @@ export async function runMemoryLine({ store, llm, config = {}, stateDir, runDir,
       let taskDetail = mt + (wantsSkill ? ' → 技能材料' : '')
       if (wantsSkill) {
         const w = writer.writeSkill({ name: j.skill.name, description: j.skill.description, body: j.skill.body, scope: j.scope, project: j.project, sourcePeer: item.peerId, line: 'memory', source: item.rel })
-        if (w.status === 'written') {
-          stats.skillsCreated += 1
-          taskDetail += ' → 技能 ' + w.name + ' (' + w.scope + ')'
+        if (w.status === 'staged') {
+          stats.skillsStaged += 1
+          taskDetail += ' → 待审技能 ' + w.name + ' (' + w.scope + '，质量 ' + w.quality + ')'
           prevClassified.items[item.rel].skill = w.name
-          addOutput(store, { kind: 'skill', line: 'memory', title: w.name, detail: (w.scope === 'project' ? '项目技能 · ' + (w.projectPath || '') : '个人技能') + ' ← ' + item.rel, path: w.path, source: item.rel })
-        } else if (w.status === 'duplicate') { stats.skillsDuplicate += 1; taskDetail += ' → 技能重复(' + w.name + ')' }
+        } else if (w.status === 'duplicate') { stats.skillsDuplicate += 1; taskDetail += ' → 技能重复(' + w.name + (w.reason ? '：' + w.reason : '') + ')' }
         else { stats.skillsInvalid += 1; taskDetail += ' → 技能无效: ' + (w.reason || '') }
       }
       updateTask(store, task.id, { status: 'done', finishedAt: nowIso(), detail: item.rel, result: taskDetail })
     }
     stats.processed = processed; stats.failed = failed
     Object.assign(line.totals, stats)
-    line.message = '判定 ' + processed + ' 条，失败 ' + failed + '；新技能 ' + stats.skillsCreated + ' 个' + (stats.capped ? '；超上限暂缓 ' + stats.capped + ' 条' : '')
+    line.message = '判定 ' + processed + ' 条，失败 ' + failed + '；技能待审 ' + stats.skillsStaged + ' 个（重复 ' + stats.skillsDuplicate + '，无效 ' + stats.skillsInvalid + '）' + (stats.capped ? '；超上限暂缓 ' + stats.capped + ' 条' : '')
     writeJsonAtomic(path.join(stateDir, 'memory-classified.json'), { updatedAt: nowIso(), items: prevClassified.items })
     line.status = 'done'; line.finishedAt = nowIso(); store.touch()
     log('[memory] ' + line.message)

@@ -11,16 +11,16 @@ export const FEATURES = {
   memory: [
     '读取全部记忆：用户记忆 + 各项目 peer 记忆（OpenViking memories 目录，逐文件哈希）',
     '记忆归档：新增/更新的记忆文件复制进 runs/<run>/memory-archive 并写索引',
-    '优先处理更新过的文件，其余用规则/技能信号预筛；事件类只归档不处理',
-    '固定 10 路并行 AI 判定：事件 vs 规则/技能材料',
-    '规则/技能材料 → SKILL.md：项目相关写进 <项目>/.dsh/skills/，通用写进个人技能库 my-skills/_auto/',
-    '本轮只做技能部分；同内容去重、非法丢弃、命名冲突自动加后缀',
+    '候选只取规则类记忆（rules/preferences/tools/skills/identity|profile|soul）+ 带明确规则结构的 experience；events/trajectories/entities/cases 只归档不判定',
+    '固定 10 路并行 AI 判定：规则/技能材料 vs 其他',
+    '规则/技能材料 → SKILL.md 先写 staging 待审，经质量评分与相似度去重；按配置上限自动发布，其余留待人工审阅',
+    '发布落点：项目相关 <项目>/.dsh/skills/，通用 ~/projects/my-skills/_auto/；支持 skills list/publish/reject/retire 回滚',
   ],
   drawing: [
-    '扫描今日绘图产物（配置目录 + pstool images.json 清单，取当天 mtime/createdAt）',
+    '只扫明确绘图目录（默认不扫 ~/Pictures，且忽略 Screenshots 目录）；缺少 prompt/model 元数据时跳过分析、不发起调用',
     '固定 10 路并行：10 个分析视角各恰好 1 次调用（不多不少）',
-    '视角：提示词/参数/预处理/失败重试/成本速度/技能沉淀/DSH 问题/pstool 工具链/归档命名/质量评估',
-    '产出：技能候选（项目/通用）、pstool(PS2) Rust 工具提案、DSH bug 与其他问题记录',
+    '每个视角按自己的关注点从今日产物里挑最相关的前 N 个；视角：提示词/参数/预处理/失败重试/成本速度/技能沉淀/DSH 问题/pstool 工具链/归档命名/质量评估',
+    '产出：技能先入 staging 待审；pstool(PS2) 工具提案、DSH bug、其他问题跨视角去重后记录',
     '每次提示词注入 PS2(pstool) 工具清单；可联网且更快时优先用 pstool',
   ],
 }

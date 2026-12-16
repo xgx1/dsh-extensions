@@ -12,7 +12,7 @@ const POLL_MS = 10000
 const PORT = (typeof window !== 'undefined' && Number.isInteger(window.__DSH_AUTO_EVOLUTION_PORT__)) ? window.__DSH_AUTO_EVOLUTION_PORT__ : 10030
 const BASE = 'http://127.0.0.1:' + PORT
 const STATUS_LABEL = { idle: '空闲', running: '运行中', completed: '已完成', interrupted: '已中断', failed: '失败', done: '完成', skipped: '跳过', queued: '排队中', ok: '正常', warn: '注意' }
-const KIND_LABEL = { skill: '新技能', archive: '记忆归档', toolchain: 'pstool 工具提案', 'dsh-bug': 'DSH/工具链 bug', issue: '其他问题' }
+const KIND_LABEL = { skill: '新技能', staged: '待审技能', archive: '记忆归档', toolchain: 'pstool 工具提案', 'dsh-bug': 'DSH/工具链 bug', issue: '其他问题' }
 const STYLE_ATTR = 'data-dsh-auto-evolution-style'
 let styleMounts = 0
 

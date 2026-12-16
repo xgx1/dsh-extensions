@@ -8,6 +8,9 @@ import http from 'node:http'
 import { spawnSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { collectObservatory } from '../lib/observatory.js'
+import { createSkillWriter, scoreSkill, skillSimilarity } from '../orchestrator/lib/skills.mjs'
+import { isMemoryCandidate, isRuleLike, classifyCategory } from '../orchestrator/lib/memory-line.mjs'
+import { assessDrawingInput, selectItemsForAspect, discoverDrawings } from '../orchestrator/lib/drawing-line.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const cli = path.join(here, '..', 'orchestrator', 'cli.mjs')
@@ -86,7 +89,7 @@ function setupFixture() {
     const n = String(i).padStart(2, '0')
     fs.writeFileSync(path.join(memBase, 'memories', 'preferences', 'rule-' + n + '.md'), '# 规则 ' + n + '\n- 必须按步骤执行并核对。\n')
   }
-  fs.writeFileSync(path.join(memBase, 'memories', 'events', '2026', '12', '16', 'chat.md'), '# Summary\n今天聊了天气和晚饭安排。\n')
+  fs.writeFileSync(path.join(memBase, 'memories', 'events', '2026', '12', '16', 'chat.md'), '# Summary\n今天聊了天气和晚饭安排；必须按步骤执行并且遵守规则。\n')
   const peerDir = path.join(memBase, 'peers', '-home-sx-projects-ps-tool', 'memories', 'preferences')
   fs.mkdirSync(peerDir, { recursive: true })
   fs.writeFileSync(path.join(peerDir, 'ps-rule.md'), '# ps-tool 规则\n- 必须保留清单文件。\n')
@@ -96,7 +99,7 @@ function setupFixture() {
   fs.writeFileSync(path.join(drawDir, 'out', 'a.png'), Buffer.from([137, 80, 78, 71, 1, 2, 3, 4]))
   fs.writeFileSync(path.join(drawDir, 'out', 'images.json'), JSON.stringify([{ id: 'img-0001', prompt: 'a gray sci-fi crate, front view', model: 'Qwen/Qwen-Image-2.1', size: '1024x1024', seed: 42, steps: 40, file: 'a.png', createdAt: today + ' 10:00:00', status: 'ok' }]))
   fs.mkdirSync(stateDir, { recursive: true })
-  fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ drawingDirs: [drawDir], memoryMaxItems: 50, drawingMaxItems: 10 }))
+  fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ drawingDirs: [drawDir], memoryMaxItems: 50, drawingMaxItems: 10, publishMaxPerNight: 20, dedupeSimilarity: 0.99 }))
   return { tmp, home, stateDir, drawDir, today }
 }
 
@@ -129,8 +132,10 @@ test('forced run: archive, 10-way memory pool, exactly 10 drawing calls, skills 
     assert.equal(state.lines.memory.totals.changedFiles, 14)
     assert.equal(state.lines.memory.totals.processed, 13)
     assert.equal(state.lines.memory.totals.skillsCreated, 13)
+    assert.equal(state.lines.memory.totals.skillsStaged, 0)
     assert.equal(state.lines.memory.poolSize, 10)
     assert.equal(state.lines.drawing.totals.discovered, 1)
+    assert.equal(state.lines.drawing.totals.eligible, 1)
     assert.equal(state.lines.drawing.totals.callsDone, 10)
     assert.equal(state.lines.drawing.totals.skillsCreated, 2)
     assert.equal(state.lines.drawing.totals.toolchainIdeas, 1)
@@ -174,5 +179,126 @@ test('forced run: archive, 10-way memory pool, exactly 10 drawing calls, skills 
   } finally {
     await new Promise((resolve) => fake.server.close(resolve))
     fs.rmSync(fx.tmp, { recursive: true, force: true })
+  }
+})
+
+test('memory candidate funnel only admits rule-like files and structured experiences', () => {
+  assert.equal(isMemoryCandidate({ rel: 'peer/p/memories/events/2026/a.md', category: 'events', changed: true, text: '今天必须遵守规则流程步骤' }).ok, false)
+  assert.equal(isMemoryCandidate({ rel: 'peer/p/memories/entities/a.md', category: 'entities', changed: true, text: '规则 必须' }).ok, false)
+  assert.equal(isMemoryCandidate({ rel: 'peer/p/memories/experiences/diary.md', category: 'experiences', changed: true, text: '今天做了一次发布，必须注意流程，但只是经过' }).ok, false)
+  assert.equal(isMemoryCandidate({ rel: 'peer/p/memories/experiences/sop.md', category: 'experiences', changed: true, text: '## 规则\n- 发布前必须核对清单' }).ok, true)
+  assert.equal(isMemoryCandidate({ rel: 'peer/p/memories/experiences/old.md', category: 'experiences', changed: false, text: '## 规则\n- 历史未变更但结构明确' }).ok, true)
+  assert.equal(isRuleLike('user/memories/preferences/a.md', classifyCategory('user/memories/preferences/a.md')), true)
+  assert.equal(isRuleLike('user/memories/skills/a.md', classifyCategory('user/memories/skills/a.md')), true)
+  assert.equal(isRuleLike('user/memories/identity.md', classifyCategory('user/memories/identity.md')), true)
+})
+
+test('skill staging: quota, similarity dedupe, publish and retire', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-auto-evo-skill-'))
+  const home = path.join(tmp, 'home'); const stateDir = path.join(tmp, 'state')
+  fs.mkdirSync(stateDir, { recursive: true })
+  const w = createSkillWriter({ stateDir, home, runId: 'r1', config: { maxPublishPerNight: 1, minSkillQuality: 50, dedupeSimilarity: 0.35 } })
+  const mk = (name, desc, extra = '') => ({ name, description: desc, line: 'memory', source: 'test', body: '## 适用场景\n' + desc + ' 的场景说明。\n\n## 步骤\n1. 按步骤执行并核对来源。\n\n## 检查清单\n- 已核对验收标准 ' + extra })
+  const aDesc = 'Alpha 主题：处理数据库迁移检查的独特规则流程，包含备份与回滚验证，适用于每次发布前的核对工作。'
+  const a = w.writeSkill(mk('alpha-topic', aDesc))
+  assert.equal(a.status, 'staged'); assert.ok(a.quality >= 50, 'quality score computed')
+  const dup = w.writeSkill(mk('alpha-topic-copy', aDesc, '！'))
+  assert.equal(dup.status, 'duplicate'); assert.match(dup.reason, /similar to alpha-topic/)
+  const b = w.writeSkill(mk('beta-topic', 'Beta 主题：渲染视频水印与转码参数规范，针对批量媒体文件输出与质量抽检。'))
+  assert.equal(b.status, 'staged')
+  assert.ok(skillSimilarity({ name: 'alpha-topic', description: aDesc }, { name: 'alpha-topic-copy', description: aDesc }) > 0.8)
+  assert.ok(scoreSkill({ name: 'alpha-topic', description: aDesc, body: mk('x', aDesc).body }).score >= 80)
+  const p = w.promotePending({ limit: 1, runId: 'r1' })
+  assert.equal(p.published.length, 1); assert.equal(p.staged.length, 1)
+  assert.ok(fs.existsSync(p.published[0].path))
+  assert.ok(fs.lstatSync(path.join(home, '.dsh', 'skills', p.published[0].name)).isSymbolicLink())
+  const p2 = w.publishStaged(b.name)
+  assert.equal(p2.ok, true); assert.ok(fs.existsSync(p2.path))
+  const ret = w.retireSkill(a.name)
+  assert.equal(ret.ok, true); assert.equal(fs.existsSync(path.join(home, '.dsh', 'skills', a.name)), false)
+  assert.equal(w.listSkills().published.some((x) => x.name === a.name), false)
+  assert.equal(w.listSkills().staged.length, 0)
+  fs.rmSync(tmp, { recursive: true, force: true })
+})
+
+test('drawing gate: metadata required, Screenshots skipped, per-view picks relevant items', () => {
+  assert.equal(assessDrawingInput([{ path: '/tmp/a.png', hasMeta: false }], {}).ok, false)
+  assert.equal(assessDrawingInput([{ path: '/tmp/a.png', hasMeta: false }], { drawingRequireMetadata: false }).ok, true)
+  assert.equal(assessDrawingInput([{ path: '/tmp/a.png', hasMeta: true, prompt: 'x' }], {}).ok, true)
+  const items = Array.from({ length: 8 }, (_, i) => ({ path: '/tmp/img-' + i + '.png', hasMeta: true, prompt: 'describe scene ' + i + ' ' + 'x'.repeat(i * 4), model: 'm', createdAt: '2026-12-16T00:00:00Z', status: i === 0 ? 'failed' : null }))
+  const picked = selectItemsForAspect(items, { id: 'failures' }, 2, 3)
+  assert.equal(picked.length, 2); assert.equal(picked[0].path, '/tmp/img-0.png', 'failed item picked first for failures view')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-auto-evo-draw-'))
+  const home = path.join(tmp, 'home'); const pictures = path.join(tmp, 'Pictures'); const shots = path.join(pictures, 'Screenshots')
+  fs.mkdirSync(shots, { recursive: true })
+  const now = new Date(); const f = path.join(shots, 's.png')
+  fs.writeFileSync(f, Buffer.from([137, 80, 78, 71])); fs.utimesSync(f, now, now)
+  const found = discoverDrawings({ config: { drawingDirs: [pictures] }, home, now })
+  assert.equal(found.items.length, 0, 'Screenshots directory must be skipped')
+  fs.rmSync(tmp, { recursive: true, force: true })
+})
+
+test('CLI promotion cap keeps excess skills staged; skills publish/reject/retire work', async () => {
+  const fx = setupFixture()
+  const cfgFile = path.join(fx.stateDir, 'config.json')
+  const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')); cfg.publishMaxPerNight = 2; cfg.dedupeSimilarity = 0.99
+  fs.writeFileSync(cfgFile, JSON.stringify(cfg))
+  const fake = await startFakeLlm()
+  try {
+    const env = { ...process.env, HOME: fx.home, DSH_AUTO_EVOLUTION_DIR: fx.stateDir, DSH_AUTO_EVOLUTION_ENDPOINT: 'http://127.0.0.1:' + fake.port + '/v1', DSH_AUTO_EVOLUTION_MODEL: 'fake', DSH_AUTO_EVOLUTION_LLM_TIMEOUT_MS: '20000' }
+    const r = await runCli(['run', '--force', '--run-id=test-cap', '--date=2026-12-16', '--lines=memory'], env)
+    assert.equal(r.status, 0, 'stdout:\n' + r.stdout + '\nstderr:\n' + r.stderr)
+    const state = JSON.parse(fs.readFileSync(path.join(fx.stateDir, 'state.json'), 'utf8'))
+    assert.equal(state.lines.memory.totals.skillsCreated, 2)
+    assert.equal(state.lines.memory.totals.skillsStaged, 11)
+    assert.equal(state.outputs.filter((o) => o.kind === 'skill').length, 2)
+    assert.equal(state.outputs.filter((o) => o.kind === 'staged').length, 11)
+    assert.match(fs.readFileSync(path.join(fx.stateDir, 'reports', '2026-12-16.md'), 'utf8'), /待审技能/)
+    const stagedDoc = JSON.parse(fs.readFileSync(path.join(fx.stateDir, 'staged-skills.json'), 'utf8'))
+    const stagedNames = Object.keys(stagedDoc.items)
+    assert.equal(stagedNames.length, 11)
+    const pubName = stagedNames[0]; const rejName = stagedNames[1]; const retName = stagedNames[2]
+    const pub = await runCli(['skills', 'publish', pubName, retName], env)
+    assert.equal(pub.status, 0, pub.stderr)
+    const pubJson = JSON.parse(pub.stdout.trim().split('\n').pop())
+    assert.equal(pubJson.ok, true, 'publish must succeed')
+    const publishedName = pubJson.results[0].name
+    assert.ok(fs.existsSync(pubJson.results[0].path))
+    const rej = await runCli(['skills', 'reject', rejName], env)
+    assert.equal(rej.status, 0, rej.stderr); assert.equal(JSON.parse(rej.stdout.trim().split('\n').pop()).ok, true)
+    const after = JSON.parse(fs.readFileSync(path.join(fx.stateDir, 'staged-skills.json'), 'utf8'))
+    assert.equal(Object.keys(after.items).length, 8)
+    assert.equal(after.items[rejName], undefined); assert.equal(after.items[pubName], undefined); assert.equal(after.items[retName], undefined)
+    const ret = await runCli(['skills', 'retire', publishedName], env)
+    assert.equal(ret.status, 0, ret.stderr); assert.equal(JSON.parse(ret.stdout.trim().split('\n').pop()).ok, true)
+    assert.equal(fs.existsSync(path.join(fx.home, '.dsh', 'skills', publishedName)), false)
+    const list = await runCli(['skills', 'list'], env)
+    assert.equal(list.status, 0, list.stderr); assert.match(list.stdout, /待审技能 8 个/)
+  } finally {
+    await new Promise((resolve) => fake.server.close(resolve))
+    fs.rmSync(fx.tmp, { recursive: true, force: true })
+  }
+})
+
+test('drawing line skips raw metadata-less images without any LLM call', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-auto-evo-nometa-'))
+  const home = path.join(tmp, 'home'); const stateDir = path.join(tmp, 'state'); const drawDir = path.join(tmp, 'shots')
+  fs.mkdirSync(home, { recursive: true }); fs.mkdirSync(drawDir, { recursive: true }); fs.mkdirSync(stateDir, { recursive: true })
+  fs.writeFileSync(path.join(drawDir, 'raw.png'), Buffer.from([137, 80, 78, 71, 9, 9]))
+  fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ drawingDirs: [drawDir] }))
+  const fake = await startFakeLlm()
+  try {
+    const env = { ...process.env, HOME: home, DSH_AUTO_EVOLUTION_DIR: stateDir, DSH_AUTO_EVOLUTION_ENDPOINT: 'http://127.0.0.1:' + fake.port + '/v1', DSH_AUTO_EVOLUTION_MODEL: 'fake' }
+    const r = await runCli(['run', '--force', '--run-id=test-nometa', '--date=2026-12-16', '--lines=drawing'], env)
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(fake.counters.drawing.calls, 0, 'metadata-less drawings must not trigger LLM calls')
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8'))
+    assert.equal(state.lines.drawing.status, 'skipped')
+    assert.equal(state.lines.drawing.totals.gateSkipped, 1)
+    assert.equal(state.lines.drawing.totals.callsDone, 0)
+    assert.ok(state.outputs.some((o) => o.kind === 'issue' && /缺少元数据/.test(o.title)))
+  } finally {
+    await new Promise((resolve) => fake.server.close(resolve))
+    fs.rmSync(tmp, { recursive: true, force: true })
   }
 })

@@ -4,7 +4,7 @@ import path from 'node:path'
 import { writeTextAtomic, ensureDir, nowIso, localDateStr } from './state.mjs'
 
 function fmt(ts) { if (!ts) return '—'; try { const d = new Date(ts); const p = (n) => String(n).padStart(2, '0'); return localDateStr(d) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) } catch { return String(ts) } }
-const KIND_LABEL = { skill: '新技能', archive: '记忆归档', toolchain: 'pstool 工具提案', 'dsh-bug': 'DSH/工具链 bug', issue: '其他问题' }
+const KIND_LABEL = { skill: '新技能', staged: '待审技能', archive: '记忆归档', toolchain: 'pstool 工具提案', 'dsh-bug': 'DSH/工具链 bug', issue: '其他问题' }
 
 export function nightDate(date = new Date()) {
   const d = new Date(date.getTime())
@@ -42,13 +42,13 @@ export function renderDailyReport(state, { date } = {}) {
   out.push('- 候选 ' + (mt.candidates ?? 0) + ' 个；本轮判定 ' + (mt.processed ?? 0) + ' 个；失败 ' + (mt.failed ?? 0) + ' 个；超上限暂缓 ' + (mt.capped ?? 0) + ' 个')
   const dec = mt.decisions || {}
   out.push('- 判定分布：事件 ' + (dec.event ?? 0) + ' / 规则 ' + (dec.rule ?? 0) + ' / 技能 ' + (dec.skill ?? 0) + ' / 偏好 ' + (dec.preference ?? 0) + ' / 身份 ' + (dec.identity ?? 0) + ' / 其他 ' + (dec.other ?? 0))
-  out.push('- 新技能 ' + (mt.skillsCreated ?? 0) + ' 个（重复跳过 ' + (mt.skillsDuplicate ?? 0) + '，无效 ' + (mt.skillsInvalid ?? 0) + '）')
+  out.push('- 新技能 ' + (mt.skillsCreated ?? 0) + ' 个，待审 ' + (mt.skillsStaged ?? 0) + ' 个（重复跳过 ' + (mt.skillsDuplicate ?? 0) + '，无效 ' + (mt.skillsInvalid ?? 0) + '）；预筛排除 ' + (mt.filteredOut ?? 0) + ' 个')
   out.push('')
   out.push('## 二、今日绘图 → 技能 / 预处理 / PS2(pstool) 工具线')
   out.push('')
   out.push('- 状态：' + (draw.status || '—') + '　' + (draw.message || ''))
   out.push('- 今日绘图产物 ' + (dt.discovered ?? 0) + ' 个；10 个分析视角调用完成 ' + (dt.callsDone ?? 0) + '/10，失败 ' + (dt.callsFailed ?? 0))
-  out.push('- 新技能 ' + (dt.skillsCreated ?? 0) + ' 个；pstool 工具提案 ' + (dt.toolchainIdeas ?? 0) + ' 条；DSH/工具链 bug ' + (dt.dshBugs ?? 0) + ' 条；其他问题 ' + (dt.otherIssues ?? 0) + ' 条')
+  out.push('- 新技能 ' + (dt.skillsCreated ?? 0) + ' 个，待审 ' + (dt.skillsStaged ?? 0) + ' 个；pstool 工具提案 ' + (dt.toolchainIdeas ?? 0) + ' 条；DSH/工具链 bug ' + (dt.dshBugs ?? 0) + ' 条；其他问题 ' + (dt.otherIssues ?? 0) + ' 条')
   out.push('')
   out.push('## 昨天晚上完成的优化')
   out.push('')

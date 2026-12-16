@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { pathToFileURL } from 'node:url'
-import { Store, resolveStateDir, readJson, writeJsonAtomic, parseWindow, isInWindow, nextBoundary, localDateStr, nowIso, summarizeLine, ensureDir } from './lib/state.mjs'
+import { Store, resolveStateDir, readJson, writeJsonAtomic, parseWindow, isInWindow, nextBoundary, localDateStr, nowIso, summarizeLine, ensureDir, addOutput } from './lib/state.mjs'
 import { LlmClient } from './lib/llm.mjs'
 import { createSkillWriter } from './lib/skills.mjs'
 import { runMemoryLine } from './lib/memory-line.mjs'
@@ -33,6 +33,12 @@ function loadConfig(stateDir) {
     memoryMaxItems: Number(fileCfg.memoryMaxItems || process.env.DSH_AUTO_EVOLUTION_MAX_MEMORY_ITEMS || 120),
     drawingMaxItems: Number(fileCfg.drawingMaxItems || 50),
     drawingDirs: Array.isArray(fileCfg.drawingDirs) ? fileCfg.drawingDirs : undefined,
+    drawingRequireMetadata: fileCfg.drawingRequireMetadata !== false,
+    drawingPerViewItems: Number(fileCfg.drawingPerViewItems || 5),
+    drawingSkillsPerAspect: Number(fileCfg.drawingSkillsPerAspect ?? 1),
+    publishMaxPerNight: Number(fileCfg.publishMaxPerNight ?? 10),
+    minSkillQuality: Number(fileCfg.minSkillQuality ?? 60),
+    dedupeSimilarity: Number(fileCfg.dedupeSimilarity ?? 0.35),
     llmTimeoutMs: Number(fileCfg.llmTimeoutMs || process.env.DSH_AUTO_EVOLUTION_LLM_TIMEOUT_MS || 240000),
     forceMaxHours: Number(fileCfg.forceMaxHours || 3),
     ...fileCfg,
@@ -89,7 +95,7 @@ export async function runNightly(flags = {}) {
   store.flush()
   try {
     buildPs2Catalog({ stateDir, write: true })
-    const writer = createSkillWriter({ stateDir, home: config.home, runDir })
+    const writer = createSkillWriter({ stateDir, home: config.home, runDir, runId, config })
     const llm = new LlmClient({ store, stats: store.data.stats, timeoutMs: config.llmTimeoutMs })
     // 记录进入时的并发上限（任一线自身固定 10；两条线各自独立池）
     log('run ' + runId + ' started; window ' + win.start + '–' + win.end + '; deadline ' + deadline.toISOString())
@@ -102,6 +108,32 @@ export async function runNightly(flags = {}) {
     else store.update((s) => { s.lines.drawing.status = 'skipped'; s.lines.drawing.message = '本次未启用' })
     const settled = await Promise.allSettled(jobs)
     for (const r of settled) if (r.status === 'rejected') log('line rejected: ' + (r.reason?.message || r.reason))
+    // 两线只写 staging；这里统一做质量门槛内的限额发布，其余留待人工审阅。
+    let promotions = { published: [], staged: [], errors: [] }
+    try {
+      promotions = writer.promotePending({ limit: Number(config.publishMaxPerNight ?? 10), runId })
+      for (const pub of promotions.published) {
+        addOutput(store, { kind: 'skill', line: pub.line, title: pub.name, detail: (pub.scope === 'project' ? '项目技能 · ' + (pub.projectPath || '') : '个人技能') + ' ← ' + (pub.source || ''), path: pub.path, source: pub.source, quality: pub.quality })
+      }
+      for (const st of promotions.staged) {
+        addOutput(store, { kind: 'staged', line: st.line, title: st.name, detail: '待审/限额 · 质量 ' + st.quality + ' ← ' + (st.source || ''), path: st.stageFile, source: st.source, quality: st.quality })
+      }
+      store.update((s) => {
+        for (const lineName of ['memory', 'drawing']) {
+          const l = s.lines[lineName]
+          if (l.status === 'idle' || l.status === 'skipped' && !(l.totals && (l.totals.discovered || l.totals.gateSkipped))) continue
+          const t = l.totals || (l.totals = {})
+          const pubN = promotions.published.filter((x) => x.line === lineName).length
+          const stN = promotions.staged.filter((x) => x.line === lineName).length
+          t.skillsCreated = pubN
+          t.skillsStaged = stN
+          l.message = String(l.message || '').replace(/；技能待审 \d+ 个/, '；技能发布 ' + pubN + ' 个、待审 ' + stN + ' 个')
+        }
+      })
+      log('[promote] 发布技能 ' + promotions.published.length + ' 个，待审 ' + promotions.staged.length + ' 个' + (promotions.errors.length ? '，失败 ' + promotions.errors.length + ' 个' : ''))
+    } catch (e) {
+      log('[promote] failed: ' + String(e?.message || e))
+    }
     store.update((s) => {
       s.run.status = abortReason === 'signal' ? 'interrupted' : 'completed'
       s.run.endedAt = nowIso()
@@ -116,7 +148,7 @@ export async function runNightly(flags = {}) {
     const rep = writeDailyReport({ stateDir, state: store.data, date })
     const outCounts = {}
     for (const o of store.data.outputs) outCounts[o.kind] = (outCounts[o.kind] || 0) + 1
-    const summary = { runId, date, report: rep.file, outputs: outCounts, stats: { ...store.data.stats } }
+    const summary = { runId, date, report: rep.file, outputs: outCounts, promoted: { published: promotions.published.length, staged: promotions.staged.length }, stats: { ...store.data.stats } }
     store.update((s) => {
       s.runHistory.push({ id: runId, date, status: s.run.status, trigger: s.run.trigger, startedAt, endedAt: s.run.endedAt, outputs: outCounts, lines: { memory: s.lines.memory.status, drawing: s.lines.drawing.status } })
       s.runHistory = s.runHistory.slice(-40)
@@ -152,9 +184,46 @@ export function statusCommand() {
   const stateDir = resolveStateDir()
   const state = readJson(path.join(stateDir, 'state.json'), null)
   const win = parseWindow(loadConfig(stateDir))
-  const out = { ok: true, stateDir, window: { ...win, active: isInWindow(new Date(), win) }, run: state?.run || null, lines: state?.lines || null, outputs: state?.outputs?.length || 0, tasks: state?.tasks ? summarizeAll(state.tasks) : {} }
+  const staged = readJson(path.join(stateDir, 'staged-skills.json'), null)
+  const out = { ok: true, stateDir, window: { ...win, active: isInWindow(new Date(), win) }, run: state?.run || null, lines: state?.lines || null, outputs: state?.outputs?.length || 0, staged: Object.keys(staged?.items || {}).length, tasks: state?.tasks ? summarizeAll(state.tasks) : {} }
   process.stdout.write(JSON.stringify(out, null, 2) + '\n')
   return out
+}
+
+export function skillsCommand(flags = {}) {
+  const stateDir = resolveStateDir()
+  const config = loadConfig(stateDir)
+  const writer = createSkillWriter({ stateDir, home: config.home, config })
+  const sub = flags._[1] || 'list'
+  const names = flags._.slice(2)
+  if (sub === 'list') {
+    const all = writer.listSkills()
+    const out = { ok: true, staged: all.staged.map((s) => ({ name: s.name, quality: s.quality, qualityNotes: s.qualityNotes, scope: s.scope, line: s.line, source: s.source, stageFile: s.stageFile, createdAt: s.createdAt })), published: all.published.map((p) => ({ name: p.name, scope: p.scope, line: p.line, source: p.source, path: p.path, quality: p.quality })) }
+    log('待审技能 ' + out.staged.length + ' 个；已发布自动技能 ' + out.published.length + ' 个')
+    for (const s of out.staged) log('  [待审] ' + s.name + ' 质量=' + s.quality + ' 来源=' + (s.source || '—') + ' 文件=' + s.stageFile)
+    for (const p of out.published.slice(-20).reverse()) log('  [已发布] ' + p.name + ' 来源=' + (p.source || '—'))
+    return out
+  }
+  if (sub === 'publish') {
+    const targets = names.length ? names : (flags.all ? Object.keys(writer.staged.items) : [])
+    if (!targets.length) return { ok: false, error: 'usage: skills publish <name...> | --all [--force]' }
+    const results = targets.map((n) => ({ requested: n, ...writer.publishStaged(n, { force: !!flags.force }) }))
+    for (const r of results) log(r.ok ? '[publish] ' + r.requested + ' -> ' + r.name : '[publish] ' + r.requested + ' failed: ' + r.error)
+    return { ok: results.every((r) => r.ok), results }
+  }
+  if (sub === 'reject') {
+    if (!names.length) return { ok: false, error: 'usage: skills reject <name...>' }
+    const results = names.map((n) => ({ name: n, ...writer.rejectStaged(n) }))
+    for (const r of results) log(r.ok ? '[reject] ' + r.name : '[reject] ' + r.name + ' failed: ' + r.error)
+    return { ok: results.every((r) => r.ok), results }
+  }
+  if (sub === 'retire') {
+    if (!names.length) return { ok: false, error: 'usage: skills retire <published-name...>' }
+    const results = names.map((n) => ({ name: n, ...writer.retireSkill(n) }))
+    for (const r of results) log(r.ok ? '[retire] ' + r.name + ' -> ' + (r.retiredTo || '(no dir)') : '[retire] ' + r.name + ' failed: ' + r.error)
+    return { ok: results.every((r) => r.ok), results }
+  }
+  return { ok: false, error: 'unknown skills subcommand: ' + sub + ' (use list|publish|reject|retire)' }
 }
 function summarizeAll(tasks) { const c = {}; for (const t of tasks) c[t.status] = (c[t.status] || 0) + 1; return c }
 
@@ -166,7 +235,8 @@ async function main() {
   else if (cmd === 'report') res = reportCommand(flags)
   else if (cmd === 'status') res = statusCommand()
   else if (cmd === 'catalog') { const c = buildPs2Catalog({ stateDir: resolveStateDir(), write: true }); log('ps2 catalog: ' + c.tools.length + ' tools (' + c.source + ')'); res = { ok: true, tools: c.tools.length, source: c.source } }
-  else { process.stderr.write('unknown command: ' + cmd + ' (use run|report|status|catalog)\n'); process.exitCode = 2; return }
+  else if (cmd === 'skills') res = skillsCommand(flags)
+  else { process.stderr.write('unknown command: ' + cmd + ' (use run|report|status|catalog|skills)\n'); process.exitCode = 2; return }
   if (cmd !== 'status') process.stdout.write(JSON.stringify(res) + '\n')
 }
 

@@ -8,17 +8,19 @@ DSH 夜间自进化（默认 22:00–05:00）：两条线 + 自动化观察台 +
 
 - 读取全部 OpenViking 记忆（`~/.openviking/data/viking/default/user/default/memories/**` 与 `peers/*/memories/**`），逐文件 sha256。
 - 归档：本轮新增/变更的记忆复制到 `~/.dsh/auto-evolution/runs/<runId>/memory-archive/files/` 并写 `index.json`；`memory-index.json` 保存已见哈希。
-- 优先判定新增/更新的文件；`rules` / `preferences` / `tools` / `identity|profile|soul` 自动入候选，其余变更文件按规则/技能关键词预筛；事件类只归档不处理。
+- 候选漏斗只放行规则类：`rules` / `preferences` / `tools` / `skills` / `identity|profile|soul`，以及带明确规则结构的 `experiences`（标题含规则/流程/步骤/检查清单等）；`events` / `trajectories` / `entities` / `cases` 只归档、不送模型（实测候选 5317 → 77）。
 - 固定 10 个 worker 从共享队列取候选调用 auto-router（`model=auto`），判定 `event` vs `rule/skill`；已判定（同 sha）不重复调用。
-- 规则/技能材料写成 `SKILL.md`：项目相关 → `<项目>/.dsh/skills/<name>/`（peer id `-home-sx-projects-ps-tool` 可反解项目路径；模型给出项目名也能解析到 `~/projects/<name>`）；通用 → 个人技能库 `~/projects/my-skills/_auto/<name>/`；同时软链到 `~/.dsh/skills/<name>`。
-- 同内容哈希去重、无效丢弃、命名冲突自动加 `-2` 后缀；`generated-skills.json` 记录来源。本轮只处理技能部分（事件类不改写、不归档出别的类型）。
+- 技能先写 staging（`~/.dsh/auto-evolution/staging/skills/`）：质量评分（正文结构/长度/描述/命名，0–100）+ 启发式相似去重（描述 trigram 75% + 名称过滤通用词后的 token 25%，默认阈值 0.35，挡近重复改写；索引包含运行时全部技能与待审项）。
+- 每次运行结束后按 `publishMaxPerNight`（默认 10）把当前轮质量达标的 staging 技能发布：项目相关 → `<项目>/.dsh/skills/<name>/`（peer id `-home-sx-projects-ps-tool` 可反解项目路径），通用 → `~/projects/my-skills/_auto/<name>/` 并软链到 `~/.dsh/skills/<name>`；其余留在 staging 待审。
+- `generated-skills.json` / `staged-skills.json` 记录来源、质量分、来源行与运行 ID；空内容/超长截断/无效丢弃、重名自动加 `-2` 后缀。
 
 ### 今日绘图 → 技能 / 预处理 / PS2(pstool) 工具线（固定 10 路并发）
 
-- 扫描今天的绘图产物：默认目录 `~/projects/ps-tool/workspace`、`~/.local/share/pstool`、`~/Pictures`、`~/.dsh/auto-evolution/inbox/drawings`（可用 config.json 的 `drawingDirs` 覆盖），识别当天 mtime 的图片与 `images.json` / `manifest.json` 清单（带上 prompt/model/size/seed/steps）。
-- 有产物时**恰好 10 次调用**：10 个分析视角各一个 worker（提示词与构图 / 模型与参数 / 预处理与后处理 / 失败与重试 / 成本与速度 / 技能沉淀 / DSH 与工具链问题 / PS2(pstool) 工具链 / 归档与命名 / 质量评估），不多不少；无产物不发起调用。
-- 产出：技能候选（同上的项目/个人落点）、pstool(PS2) Rust 工具提案（`runs/<runId>/proposals/toolchain-*.md`）、DSH/工具链 bug 与问题记录（`proposals/dsh-bug-*.md`、`other-issues.md`）。
-- 限制：默认只把清单元数据送给模型（不含像素）；DSH/工具链 bug 记录为可执行提案，不自动改生产源码（无人值守自动改 DSH 源码风险过高，留给下一轮会话/人工处理）。
+- 扫描今天的绘图产物：默认目录 `~/projects/ps-tool/workspace`、`~/.local/share/pstool`、`~/.dsh/auto-evolution/inbox/drawings`（可用 config.json 的 `drawingDirs` 覆盖），**默认不再扫描 `~/Pictures`**，遍历时忽略任意 `Screenshot(s)` 目录；识别当天 mtime 的图片与 `images.json` / `manifest.json` 清单（带上 prompt/model/size/seed/steps/status/attempt/durationMs）。
+- 元数据门槛：默认 `drawingRequireMetadata: true`；发现文件但都没有 prompt/model/seed/steps/taskId 等元数据时，直接标记跳过（`gateSkipped=1`）、**不发起任何 LLM 调用**，只写一条“缺少元数据”问题；设 `drawingRequireMetadata: false` 可强制分析。
+- 有合格产物时**恰好 10 次调用**：10 个分析视角各一个 worker（提示词与构图 / 模型与参数 / 预处理与后处理 / 失败与重试 / 成本与速度 / 技能沉淀 / DSH 与工具链问题 / PS2(pstool) 工具链 / 归档与命名 / 质量评估），不多不少；每个视角按自己的关注点从合格产物中挑最相关的前 `drawingPerViewItems`（默认 5）个，缺元数据的项禁止模型臆测。
+- 产出：技能候选先写 staging，随后与其他线一起按限额发布；每个视角最多取 `drawingSkillsPerAspect`（默认 1）个技能候选；工具提案/DSH bug/其他问题跨视角按文本相似度去重后写入 `runs/<runId>/proposals/`。
+- 限制：默认只把清单元数据送给模型（不含像素）；DSH/工具链 bug 记录为可执行提案，不自动改生产源码。
 
 ## 自动化观察台
 
@@ -33,21 +35,22 @@ DSH 夜间自进化（默认 22:00–05:00）：两条线 + 自动化观察台 +
 
 ## 运行与调度
 
-- `~/.dsh/bin/dsh-auto-evolution.sh [run|report|status|catalog] [--force] [--lines=memory,drawing] [--date=YYYY-MM-DD]`
+- `~/.dsh/bin/dsh-auto-evolution.sh [run|report|status|catalog|skills] ...`
+- 技能审阅：`skills list` 查看待审/已发布自动技能；`skills publish <name...>` 或 `--all [--force]` 手动发布；`skills reject <name...>` 丢弃待审；`skills retire <name...>` 把已发布自动技能移到 `~/.dsh/auto-evolution/retired-skills/` 并删运行时软链（只允许 registry 内的自动技能）。
 - systemd user：`dsh-auto-evolution.timer`（每天 22:00 启动 `dsh-auto-evolution.service`；脚本自身在 22:00–05:00 窗口外拒绝运行，窗口内到达 05:00 会中止剩余任务）；`dsh-auto-evolution-report.timer`（05:00 兜底重写日报）。
 - 手动强制：`--force`（窗口外也运行，默认最长 3 小时）。状态文件：`~/.dsh/auto-evolution/state.json`、`runs/<runId>/`、`reports/`。
-- 配置（可选）：`~/.dsh/auto-evolution/config.json`，例如 `{ "drawingDirs": ["/path/a"], "memoryMaxItems": 120, "drawingMaxItems": 50 }`。
+- 配置（可选）：`~/.dsh/auto-evolution/config.json`，常用键：`drawingDirs`、`drawingRequireMetadata`（默认 true）、`drawingMaxItems`（50）、`drawingPerViewItems`（5）、`drawingSkillsPerAspect`（1）、`memoryMaxItems`（120）、`publishMaxPerNight`（10）、`minSkillQuality`（60）、`dedupeSimilarity`（0.35）、`forceMaxHours`（3）。
 - 环境变量：`DSH_AUTO_EVOLUTION_DIR`（状态目录）、`DSH_AUTO_EVOLUTION_ENDPOINT`（默认 `http://127.0.0.1:10003/v1`）、`DSH_AUTO_EVOLUTION_MODEL`（默认 `auto`）、`DSH_AUTO_EVOLUTION_MAX_MEMORY_ITEMS`、`DSH_AUTO_EVOLUTION_LLM_TIMEOUT_MS`、`DSH_AUTO_EVOLUTION_DRAWING_DIRS`（冒号分隔）、`DSH_AUTO_EVOLUTION_PORT`。
 
 ## 测试
 
 - `node tests/selftest.cjs`：包契约、观察台采集/HTTP、PS2 解析与提示词、client bundle 契约。
-- `node --test tests/orchestrator.test.mjs`：假 LLM 服务端到端测试（窗口外跳过、归档、记忆线最大并发=10、绘图线恰好 10 次调用且 10 路并行、技能/提案/日报、二次运行去重）。
+- `node --test tests/orchestrator.test.mjs`：假 LLM 端到端 + 单元测试（窗口外跳过、归档、候选漏斗、最大并发=10、绘图恰好 10 次、元数据门槛 0 调用、按视角挑选、技能 staging/相似去重/限额发布/发布驳回回滚 CLI、日报、二次运行去重）。
 
 ## 文件
 
 - `lib/index.js` host：HTTP 观察台服务 + systemPrompt PS2 清单注入。
 - `lib/observatory.js`：状态采集与 HTTP 路由。
 - `lib/client.js`：侧边栏「自动化观察台」+ 主面板。
-- `orchestrator/cli.mjs`：run / report / status / catalog 入口；`orchestrator/lib/*.mjs`：状态、LLM 客户端与并发池、技能写入、记忆线、绘图线、日报、PS2 清单。
+- `orchestrator/cli.mjs`：run / report / status / catalog / skills 入口；`orchestrator/lib/skills.mjs`：质量评分、去重、staging、发布与回滚；其余 lib 含状态、LLM 客户端与并发池、记忆线、绘图线、日报、PS2 清单。
 - `tests/*`：离线自检与端到端测试。
