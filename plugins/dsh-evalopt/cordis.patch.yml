@@ -1,0 +1,21 @@
+# dsh-evalopt bundle patch: 把 host 工具插件行插进 profile roster。
+# 七个模型工具：evalopt_score / evalopt_evolve / evalopt_evaluate / evalopt_mine_select /
+# evalopt_mine_ingest / evalopt_refine / evalopt_trim。
+# 默认 python 取 ~/.dsh/venvs/evalopt/bin/python（存在时），否则 python3；
+# 默认 repo 指向本工作区 repos/skill-evolution/EvalOpt。
+#
+# 覆盖默认配置时，在 profile 的 cordis.patch.yml / cordis.patch.toml 里写同 id 的 config：
+#   - id: dsh-evalopt
+#     config:
+#       python: /home/sx/.dsh/venvs/evalopt/bin/python
+#       repo: /mnt/Storage/projects-legacy/MyAI/repos/skill-evolution/EvalOpt
+#       timeoutMs: 300000
+#       maxTimeoutMs: 3600000
+#       maxOutputBytes: 262144
+#       # baseUrl: http://127.0.0.1:10003/v1
+#       # apiKey: ...
+#       # model: your-model
+#       # maxConcurrency: 32
+- insert:
+    - id: dsh-evalopt
+      name: 'dsh-evalopt'

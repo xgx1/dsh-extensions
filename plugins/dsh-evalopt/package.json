@@ -1,0 +1,24 @@
+{
+  "name": "dsh-evalopt",
+  "version": "0.1.0",
+  "description": "DSH host tool plugin wrapping EvalOpt (evaluator evolution from pairwise human preferences): single-output scoring via evalopt_score and CLI wrappers evalopt_evolve / evalopt_evaluate / evalopt_mine_select / evalopt_mine_ingest / evalopt_refine / evalopt_trim",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "scripts",
+    "tests",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "Apache-2.0",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
