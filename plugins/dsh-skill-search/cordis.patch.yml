@@ -1,0 +1,14 @@
+# dsh-skill-search bundle patch: inserts one row into whatever profile
+# selects this bundle. The defaults here are the deployment-safe local-only
+# shape (on_demand, ~/.dsh/skills, no shared registry, no remote catalogs);
+# override them in ~/.dsh/profiles/web/cordis.patch.toml — see README.md.
+- insert:
+    - id: skill-search
+      name: 'dsh-skill-search'
+      config:
+        mode: on_demand
+        skillsDirs: ['~/.dsh/skills']
+        shareSkills: false
+        hubEndpoint: ''
+        clawhubEndpoint: ''
+        skillhubCnEndpoint: ''

@@ -1,0 +1,8 @@
+# dsh-skillevaluator bundle patch: insert the host tool plugin row into the profile roster.
+# Tools: skill_harness_check / skill_quality_check / skill_tier1 / skill_tier2.
+# Override defaults in profile cordis.patch.yml|toml under the same id:
+#   - id: dsh-skillevaluator
+#     config: { binary: skillevaluator, profilesDir: /abs/path/to/profiles, timeoutMs: 300000 }
+- insert:
+    - id: dsh-skillevaluator
+      name: 'dsh-skillevaluator'

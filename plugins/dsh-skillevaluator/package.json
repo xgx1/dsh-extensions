@@ -1,0 +1,23 @@
+{
+  "name": "dsh-skillevaluator",
+  "version": "0.1.0",
+  "description": "DSH host tool plugin wrapping the NVIDIA SkillEvaluator CLI (tier1/tier2/quality/harness-check), bundled with a DSH harness profile",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "profiles",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "Apache-2.0",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
