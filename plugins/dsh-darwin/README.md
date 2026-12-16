@@ -48,11 +48,11 @@
 | `maxOutputBytes` | `262144` | 单路 stdout/stderr 输出上限；超过时保留头尾并置 `truncated: true` |
 | `registerSkill` | `true` | 是否把随包 darwin-skill 注册成 bundled skill provider |
 
-## 随包 skill 怎么挂进 `~/.dsh/skills`（本任务未改 `~/.dsh`）
+## 随包 skill 怎么挂进 `~/.dsh/skills`
 
-两条路，按需要选一条：
+web profile 已装插件，默认走下面第 1 条（bundled provider），不需要在 `~/.dsh/skills` 里建 `darwin-skill` 软链。两条路按需要选一条：
 
-1. **装插件**（推荐）：插件加载时通过 `ctx.inject(['skills'], …)` 注册 bundled provider，skill 名字是 `darwin-skill`（取自 `SKILL.md` frontmatter），`resourceBase` 指向插件的 `skills/darwin-skill/`，模型系统提示的技能目录里会出现它，无需任何软链。
+1. **装插件**（推荐，当前 web profile 即此路径）：插件加载时通过 `ctx.inject(['skills'], …)` 注册 bundled provider，skill 名字是 `darwin-skill`（取自 `SKILL.md` frontmatter），`resourceBase` 指向插件的 `skills/darwin-skill/`，模型系统提示的技能目录里会出现它，无需任何软链。
    若同时本机 `~/.dsh/skills/darwin-skill` 也有同名软链，技能注册表按 rank 决定同一层里的同名者（重复只记一条 warning，不报错）。
 2. **只用技能、不装插件**：照 `dsh-extensions` 的惯例，技能目录 = 含 `SKILL.md` 的目录（不限深度，上游层级原样保留）。当前 `dsh-extensions/install-skill.sh` 的三处扫描源是 `dsh-extensions/skills/**`、`~/projects/update-app/skills/`、`~/projects/<项目>/.dsh/skills/`，**不扫 `plugins/`**，所以不能让安装脚本代管。
    直接软链即可（不要复制，副本会漂移）：
@@ -69,13 +69,16 @@
 
    想让它进 `dsh-extensions/skills/<组>/` 由 `install-skill.sh` 统一管理，就得在 `dsh-extensions/skills/` 下另建一个技能分组仓（上游 `xgx1/darwin-skill` 的 fork + `README.dsh-local.md`），那是独立于本插件的改动。
 
-## 安装进 profile（本轮没做）
+## 安装进 profile（2026-12-16 已完成）
 
-1. `~/.dsh/profiles/web/package.json` 的 `dependencies` 加 `"dsh-darwin": "link:/mnt/Storage/projects-legacy/MyAI/dsh-extensions/plugins/dsh-darwin"`，`dsh.profile.bundles` 里加 `"dsh-darwin"`。
-2. `cd ~/.dsh/profiles/web && nub install --prefer-offline`
-3. 重启 web 实例（`~/.dsh/bin/dsh-all-restart.sh`）；之后新会话能看到 `darwin_check` / `darwin_pair` / `darwin_tally` 与技能 `darwin-skill`。
+`~/.dsh/profiles/web` 已装入并加载：
 
-未安装前的验证只走包内自检与 harness 的 schema 校验（见下）。
+- `package.json` 的 `dependencies` 含 `"dsh-darwin": "link:/mnt/Storage/projects-legacy/MyAI/dsh-extensions/plugins/dsh-darwin"`，`dsh.profile.bundles` 含 `"dsh-darwin"`；`nub.lock` 已记录该依赖，`profiles/web/node_modules/dsh-darwin` 软链指向插件目录。
+- `dsh --profile web --dump-config` 输出包含 `# == dsh-darwin` 与 `id: dsh-darwin` 行。
+- profile 未覆盖 `dsh-darwin` 的 `config`，因此三个工具使用默认配置：`script` 指向随包 `skills/darwin-skill/scripts/darwin.py`（不指向 fork）。
+- 重启 web 实例用 `~/.dsh/bin/dsh-all-restart.sh`。
+
+新设备或重装时步骤相同：`~/.dsh/profiles/web/package.json` 的 `dependencies` 加 `"dsh-darwin": "link:/mnt/Storage/projects-legacy/MyAI/dsh-extensions/plugins/dsh-darwin"`、`dsh.profile.bundles` 加 `"dsh-darwin"` → `cd ~/.dsh/profiles/web && nub install --prefer-offline` → 重启 web 实例；之后新会话能看到 `darwin_check` / `darwin_pair` / `darwin_tally` 与技能 `darwin-skill`。
 
 ## 自检与实测
 
@@ -144,7 +147,7 @@ render blocks: 1 text
 
 ## 已知限制与风险
 
-- **没在真实 profile 里装载过**：本轮按任务要求不改 `~/.dsh`、不重启 dsh-web，所以「模型能看见 3 个工具 + 技能出现在目录」只到包内自检与 schema 校验；安装步骤见上。
+- **真实 profile 装载（2026-12-16 已确认）**：`~/.dsh/profiles/web` 已装并加载 `dsh-darwin`（见「安装进 profile」节）；工具与随包技能由插件装载时注册。包内自检与 harness schema 校验仍是改动后的回归手段。
 - **随包副本会与 fork 漂移**：默认 `script` 指向插件内副本；想跟随 fork 更新要么重拷、要么把配置 `script` 指到 fork 路径。
 - **`verdict` / `skills` 是解析产物**：`verdict` 依赖脚本 stdout 的 `裁决：keep（…）` 行格式；`skills` 依赖 `--json` 输出是数组。上游改格式时这里会变 `null`（`text` 与 `stdout` 仍是原文）。
 - **JSON 模式下 `verbose` / `top` 无效**：脚本 `--json` 分支忽略它们（实测读源码与 `--help` 一致），工具描述里已注明。
