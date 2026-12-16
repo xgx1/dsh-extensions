@@ -8,6 +8,7 @@ const fakeReact = {
   useState: (v) => [v, () => {}],
   useEffect: () => {},
   useCallback: (f) => f,
+  useRef: (v) => ({ current: v }),
 }
 
 // 最小 DOM：只够 installStyles 挂一个 <style> 并读回内容。
@@ -74,16 +75,57 @@ assert.ok(src.includes("'10001': '10003'") && src.includes("'10002': '10004'"), 
 assert.ok(src.includes('const POLL_MS = 3000'), 'poll interval')
 assert.ok(src.includes("data-amounts"), 'usage grid adapts to amount columns')
 
-// 顶部「用量总览」：7 项指标文案 + 响应式样式 + 聚合函数。
-for (const label of ['本小时用量', '上小时用量', '本日用量', '本日预计用量', '昨日用量', '剩余额度', '预计本月消耗额度']) {
+// 顶部「用量总览」：8 项 token 指标 + 折线图 + 响应式样式 + 聚合函数。
+for (const label of ['本小时用量', '上小时用量', '本日用量', '本日预计用量', '昨日用量', '本月用量', '上月用量', '预计本月总用量', '剩余额度', '预计本月消耗额度', '每日用量曲线']) {
   assert.ok(src.includes(label), 'overview label: ' + label)
 }
 assert.ok(src.includes('usageSummary'), 'reads auto-router usageSummary')
+assert.ok(src.includes('usage.daily'), 'line chart reads usageSummary.daily')
 assert.ok(css.includes('.kp-overview') && css.includes('.kp-ov-kpis') && css.includes('.kp-chip'), 'overview styles present')
+assert.ok(css.includes('.kp-chart-card') && css.includes('.kp-chart-svg') && css.includes('.kp-chart-line'), 'daily chart styles present')
 const t = loaded.exports.__test
 assert.equal(t.fmtTokens(423405), '42.3 万', 'fmtTokens 万')
 assert.equal(t.fmtTokens(278625189), '2.79 亿', 'fmtTokens 亿')
 assert.equal(t.fmtTokens(999), '999', 'fmtTokens small')
+assert.equal(t.niceCeil(423405), 500000, 'niceCeil rounds up to 5e5')
+assert.equal(t.niceCeil(760000000), 1000000000, 'niceCeil rounds up to 1e9')
+assert.equal(t.niceCeil(0), 0, 'niceCeil zero')
+const series = t.chartSeries([{ date: '2026-12-15', tokens: 0 }, { date: '2026-12-16', tokens: null }, { date: '2026-12-17', tokens: '1200' }])
+assert.deepEqual(series, [{ date: '2026-12-15', tokens: 0 }, { date: '2026-12-16', tokens: null }, { date: '2026-12-17', tokens: 1200 }], 'chartSeries normalizes daily points')
+
+// 总览组件树：8 项指标（上月未覆盖显示 —）与近 30 天折线（断点分段、面积、悬停点）。
+const daily = []
+for (let i = 0; i < 30; i++) {
+  const tokens = i < 5 ? null : i === 12 ? null : 1000 * (i + 1)
+  daily.push({ date: '2026-12-' + String(i + 1).padStart(2, '0'), tokens })
+}
+const ov = t.UsageOverview({
+  snap: { usageSummary: { hour: 10, prevHour: 20, today: 30, todayForecast: 40, yesterday: 50, month: 6000000, prevMonth: null, monthForecast: 12000000, daily, trackingSince: '2026-12-15T10:00:00.000Z' } },
+  pools: [],
+})
+const flat = []
+const walk = (node) => {
+  if (Array.isArray(node)) { node.forEach(walk); return }
+  if (!node || typeof node !== 'object') return
+  flat.push(node)
+  if (typeof node.type === 'function') { walk(node.type(node.props)); return }
+  walk(node.kids)
+}
+walk(ov)
+const kpiLabels = flat.filter((n) => n.props && n.props.className === 'kp-kpi-label').map((n) => n.kids.join(''))
+for (const l of ['本月用量', '上月用量', '预计本月总用量']) assert.ok(kpiLabels.includes(l), 'renders month kpi: ' + l)
+const kpiCards = flat.filter((n) => n.props && n.props.className === 'kp-kpi')
+const prevCard = kpiCards.find((c) => JSON.stringify(c.kids).includes('上月用量'))
+assert.ok(prevCard && prevCard.kids.some((k) => k.props && k.props.className === 'kp-kpi-value' && k.kids[0] === '—'), 'uncovered previous month renders dash')
+const chartSvg = flat.find((n) => n.type === 'svg')
+assert.ok(chartSvg && chartSvg.props.className === 'kp-chart-svg', 'renders daily chart svg')
+const linePaths = flat.filter((n) => n.type === 'path' && n.props && n.props.className === 'kp-chart-line')
+assert.equal(linePaths.length, 2, 'null days split the line into two segments')
+assert.ok(linePaths.every((p) => p.props.d.includes('L')), 'line segments join consecutive days')
+const areaPaths = flat.filter((n) => n.type === 'path' && n.props && n.props.className === 'kp-chart-area')
+assert.equal(areaPaths.length, 2, 'area path per non-empty segment')
+const hits = flat.filter((n) => n.type === 'circle' && n.props && n.props.className === 'kp-chart-hit')
+assert.equal(hits.length, 24, 'hover target per non-null day')
 const sample = [{
   id: 'ocgo', label: 'OpenCode Go（3 个 org）',
   members: [{ id: 'ocgo-1', usage: { status: 'ok', windows: [

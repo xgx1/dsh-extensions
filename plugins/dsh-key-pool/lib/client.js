@@ -4,7 +4,7 @@ var module = { exports: {} }; var exports = module.exports;
 
 const React = require('react')
 const h = React.createElement
-const { useState, useEffect, useCallback } = React
+const { useState, useEffect, useCallback, useRef } = React
 
 const PANEL_ID = 'key-pool'
 const PANEL_ORDER = 14
@@ -118,7 +118,7 @@ const CLIENT_CSS = `
 .kp-ov-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;margin-bottom:9px}
 .kp-ov-title{font-size:13px;font-weight:600}
 .kp-ov-note{font-size:11.5px;color:var(--kp-on-subtle)}
-.kp-ov-kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+.kp-ov-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
 .kp-kpi{min-width:0;padding:8px 10px;border-radius:10px;background:color-mix(in srgb,var(--kp-on-surface) 4%,transparent)}
 .kp-kpi-label{font-size:11.5px;line-height:1.4;color:var(--kp-on-variant);white-space:nowrap}
 .kp-kpi-value{margin-top:1px;font-size:17px;font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -134,9 +134,20 @@ const CLIENT_CSS = `
 .kp-chip-pct[data-tone="err"]{color:var(--kp-error)}
 .kp-chip-amt{color:var(--kp-on-subtle);font-variant-numeric:tabular-nums}
 .kp-ov-empty{font-size:12px;color:var(--kp-on-subtle);padding-top:2px}
-@container (max-width:1120px){
-  .kp-ov-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
-}
+.kp-chart-card{margin-top:9px;padding:9px 10px 5px;border-radius:10px;background:color-mix(in srgb,var(--kp-on-surface) 4%,transparent)}
+.kp-chart-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 10px;padding:0 2px 2px}
+.kp-chart-title{font-size:12.5px;font-weight:600}
+.kp-chart-note{font-size:11.5px;color:var(--kp-on-subtle)}
+.kp-chart-host{min-height:176px}
+.kp-chart-svg{display:block;width:100%;height:176px}
+.kp-chart-grid{stroke:color-mix(in srgb,var(--kp-outline) 55%,transparent);stroke-width:1}
+.kp-chart-tick{fill:var(--kp-on-subtle);font-size:10.5px;font-variant-numeric:tabular-nums}
+.kp-chart-line{fill:none;stroke:var(--kp-primary);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.kp-chart-area{fill:var(--kp-primary);fill-opacity:.1;stroke:none}
+.kp-chart-dot{fill:var(--kp-primary)}
+.kp-chart-hit{fill:transparent}
+.kp-chart-hit:hover{fill:color-mix(in srgb,var(--kp-primary) 28%,transparent)}
+.kp-chart-empty{display:flex;align-items:center;justify-content:center;min-height:120px;font-size:12px;color:var(--kp-on-subtle)}
 @container (max-width:640px){
   .kp-ov-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
   .kp-ov-quota-row{flex-direction:column;gap:2px}
@@ -219,6 +230,12 @@ function fmtTime(v) {
   return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }
 
+function fmtDateTime(v) {
+  const d = toDate(v)
+  if (!d) return '—'
+  return d.toLocaleString('zh-CN', { hour12: false })
+}
+
 function fmtReset(v) {
   const d = toDate(v)
   if (!d) return ''
@@ -256,6 +273,27 @@ function fmtTokens(n) {
   const y = v / 100000000
   return (y >= 100 ? Math.round(y).toLocaleString('en-US') : y.toFixed(y >= 10 ? 1 : 2).replace(/\.?0+$/, '')) + ' 亿'
 }
+
+// 折线图纵轴上限取 1/2/2.5/5×10^n 的整档，避免把最大值精确顶到图顶。
+function niceCeil(v) {
+  if (!(v > 0) || !isFinite(v)) return 0
+  const exp = Math.floor(Math.log10(v))
+  const base = Math.pow(10, exp)
+  const f = v / base
+  const step = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10
+  return step * base
+}
+
+function chartSeries(daily) {
+  if (!Array.isArray(daily)) return []
+  return daily.map((d) => {
+    const raw = d && d.tokens
+    const n = raw == null ? NaN : Number(raw)
+    return { date: String((d && d.date) || ''), tokens: isFinite(n) && n >= 0 ? n : null }
+  })
+}
+
+const CHART_H = 176
 
 function windowRemainingPct(w) {
   if (!w) return null
@@ -375,15 +413,21 @@ function UsageOverview({ snap, pools }) {
     { key: 'today', label: '本日用量', value: usage ? usage.today : null, hint: '今日 00:00 起累计的输入+输出 tokens' },
     { key: 'todayForecast', label: '本日预计用量', value: usage ? usage.todayForecast : null, hint: '按今日已过时间线性外推：本日用量 × 24 小时 / 已过时间' },
     { key: 'yesterday', label: '昨日用量', value: usage ? usage.yesterday : null, hint: '昨日 00:00–24:00 累计的输入+输出 tokens' },
+    { key: 'month', label: '本月用量', value: usage ? usage.month : null, hint: '本月 1 日 00:00 起累计的输入+输出 tokens' },
+    { key: 'prevMonth', label: '上月用量', value: usage ? usage.prevMonth : null, hint: usage && usage.prevMonth == null ? '开始统计于 ' + fmtDateTime(usage.trackingSince) + '，未覆盖上个完整自然月' : '上个自然月 1 日–月末累计的输入+输出 tokens' },
+    { key: 'monthForecast', label: '预计本月总用量', value: usage ? usage.monthForecast : null, hint: '按本月已过时间线性外推：本月用量 × 当月总时长 / 已过时间' },
   ]
   return h('section', { className: 'kp-overview', 'aria-label': '用量总览' },
     h('div', { className: 'kp-ov-head' },
       h('span', { className: 'kp-ov-title' }, '用量总览'),
-      h('span', { className: 'kp-ov-note' }, usage ? 'tokens · 输入 + 输出' : 'auto-router 未提供 usageSummary（需要更新 auto-router）')),
+      h('span', { className: 'kp-ov-note' }, usage
+        ? 'tokens · 输入 + 输出' + (usage.trackingSince ? ' · 统计自 ' + fmtDateTime(usage.trackingSince) : '')
+        : 'auto-router 未提供 usageSummary（需要更新 auto-router）')),
     h('div', { className: 'kp-ov-kpis' },
       kpis.map((k) => h('div', { key: k.key, className: 'kp-kpi' },
         h('div', { className: 'kp-kpi-label' }, k.label),
         h('div', { className: 'kp-kpi-value', title: k.value == null ? k.hint : Number(k.value).toLocaleString('en-US') + ' tokens — ' + k.hint }, fmtTokens(k.value))))),
+    h(DailyUsageChart, { usage }),
     h('div', { className: 'kp-ov-quota' },
       h('div', { className: 'kp-ov-quota-row' },
         h('span', { className: 'kp-ov-quota-label' }, '剩余额度'),
@@ -395,6 +439,109 @@ function UsageOverview({ snap, pools }) {
         quota.forecasts.length > 0
           ? h('div', { className: 'kp-ov-chips' }, quota.forecasts.map((it) => quotaChip(it, 'forecast')))
           : h('span', { className: 'kp-ov-empty' }, '暂无可外推的额度窗口'))))
+}
+
+function DailyUsageChart({ usage }) {
+  const hostRef = useRef(null)
+  const [width, setWidth] = useState(0)
+  useEffect(() => {
+    const el = hostRef.current
+    if (!el) return undefined
+    const read = () => {
+      try {
+        const w = Math.round(el.getBoundingClientRect().width)
+        if (w > 0) setWidth(w)
+      } catch (e) { /* 量不到宽度时用 viewBox 兜底宽度 */ }
+    }
+    read()
+    if (typeof ResizeObserver === 'undefined') {
+      if (typeof window !== 'undefined' && window.addEventListener) {
+        window.addEventListener('resize', read)
+        return () => window.removeEventListener('resize', read)
+      }
+      return undefined
+    }
+    const ro = new ResizeObserver(read)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  const series = chartSeries(usage && usage.daily)
+  const hasUsageData = series.length > 0 && series.some((p) => p.tokens != null)
+  const rawMax = hasUsageData ? Math.max(...series.map((p) => (p.tokens == null ? 0 : p.tokens))) : 0
+  const hasValues = hasUsageData && rawMax > 0
+  let body
+  if (!usage) {
+    body = h('div', { className: 'kp-chart-empty' }, 'auto-router 未提供 usageSummary（需要更新 auto-router）')
+  } else if (!Array.isArray(usage.daily)) {
+    body = h('div', { className: 'kp-chart-empty' }, 'auto-router 未提供每日用量（需要更新 auto-router）')
+  } else if (!hasValues) {
+    body = h('div', { className: 'kp-chart-empty' }, hasUsageData ? '近 30 天暂无用量' : '暂无每日用量数据')
+  } else {
+    const widthUsed = width > 0 ? width : 760
+    const left = widthUsed < 420 ? 46 : 56
+    const right = 12
+    const top = 12
+    const bottom = 24
+    const plotW = Math.max(40, widthUsed - left - right)
+    const plotH = CHART_H - top - bottom
+    const yMax = niceCeil(rawMax)
+    const n = series.length
+    const xAt = (i) => left + (n <= 1 ? plotW / 2 : (i / (n - 1)) * plotW)
+    const yAt = (v) => top + (1 - Math.min(1, Math.max(0, v / yMax))) * plotH
+    const baseline = top + plotH
+    const points = series.map((p, i) => (p.tokens == null ? null : { i, x: xAt(i), y: yAt(p.tokens), tokens: p.tokens, date: p.date }))
+    const segments = []
+    let cur = []
+    for (const pt of points) {
+      if (pt) cur.push(pt)
+      else if (cur.length > 0) { segments.push(cur); cur = [] }
+    }
+    if (cur.length > 0) segments.push(cur)
+    const lineChildren = []
+    const areaChildren = []
+    segments.forEach((seg, si) => {
+      const d = seg.map((pt, idx) => (idx === 0 ? 'M' : 'L') + pt.x.toFixed(1) + ' ' + pt.y.toFixed(1)).join(' ')
+      lineChildren.push(h('path', { key: 'line-' + si, className: 'kp-chart-line', d }))
+      if (seg.length > 1) {
+        const area = 'M' + seg[0].x.toFixed(1) + ' ' + baseline.toFixed(1) + ' ' + seg.map((pt) => 'L' + pt.x.toFixed(1) + ' ' + pt.y.toFixed(1)).join(' ') + ' L' + seg[seg.length - 1].x.toFixed(1) + ' ' + baseline.toFixed(1) + ' Z'
+        areaChildren.push(h('path', { key: 'area-' + si, className: 'kp-chart-area', d: area }))
+      }
+    })
+    const ticks = [0, yMax / 2, yMax].map((v, idx) => {
+      const y = yAt(v)
+      return h('g', { key: 'tick-' + idx },
+        h('line', { x1: left, x2: left + plotW, y1: y, y2: y, className: 'kp-chart-grid' }),
+        h('text', { x: left - 7, y: y + 3.5, textAnchor: 'end', className: 'kp-chart-tick' }, fmtTokens(v)))
+    })
+    const labelCount = widthUsed < 420 ? 3 : 5
+    const labelIdx = []
+    if (n > 0) {
+      for (let j = 0; j < labelCount; j++) {
+        const idx = Math.round((j * (n - 1)) / Math.max(1, labelCount - 1))
+        if (!labelIdx.includes(idx)) labelIdx.push(idx)
+      }
+    }
+    const xLabels = labelIdx.map((idx, j) => {
+      const date = series[idx] && series[idx].date ? String(series[idx].date) : ''
+      const label = date.length >= 10 ? date.slice(5, 10) : date
+      const anchor = labelIdx.length === 1 ? 'middle' : j === 0 ? 'start' : j === labelIdx.length - 1 ? 'end' : 'middle'
+      return h('text', { key: 'x-' + idx, x: xAt(idx), y: CHART_H - 6, textAnchor: anchor, className: 'kp-chart-tick' }, label)
+    })
+    const hitDots = points.filter(Boolean).map((pt) => h('circle', { key: 'hit-' + pt.i, cx: pt.x, cy: pt.y, r: 7, className: 'kp-chart-hit' },
+      h('title', null, (pt.date || '') + '：' + Number(pt.tokens).toLocaleString('en-US') + ' tokens')))
+    const visibleDots = []
+    for (const seg of segments) if (seg.length === 1) visibleDots.push(seg[0])
+    const lastPoint = points.filter(Boolean).slice(-1)[0]
+    const dotEls = visibleDots.concat(lastPoint && !visibleDots.includes(lastPoint) ? [lastPoint] : []).map((pt) => h('circle', { key: 'dot-' + pt.i, cx: pt.x, cy: pt.y, r: 2.8, className: 'kp-chart-dot' }))
+    body = h('svg', { className: 'kp-chart-svg', viewBox: '0 0 ' + widthUsed + ' ' + CHART_H, width: widthUsed, height: CHART_H, role: 'img', 'aria-label': '每日用量折线图（近 30 天）' },
+      ticks, areaChildren, lineChildren, xLabels, hitDots, dotEls)
+  }
+  return h('section', { className: 'kp-chart-card', 'aria-label': '每日用量曲线' },
+    h('div', { className: 'kp-chart-head' },
+      h('span', { className: 'kp-chart-title' }, '每日用量曲线'),
+      h('span', { className: 'kp-chart-note' }, '近 30 天 · tokens（输入 + 输出）')),
+    h('div', { className: 'kp-chart-host', ref: hostRef }, body))
 }
 
 
@@ -627,5 +774,5 @@ function apply(ctx) {
   }
 }
 
-module.exports = { inject: ['slots'], apply, __test: { fmtTokens, poolQuotaSummary, windowForecastPct, windowRemainingPct } }
+module.exports = { inject: ['slots'], apply, __test: { fmtTokens, poolQuotaSummary, windowForecastPct, windowRemainingPct, niceCeil, chartSeries, UsageOverview, DailyUsageChart } }
 return module.exports; } });
