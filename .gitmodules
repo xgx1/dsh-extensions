@@ -99,3 +99,7 @@
 [submodule "skills/cc-thinking-skills"]
 	path = skills/cc-thinking-skills
 	url = https://github.com/xgx1/cc-thinking-skills.git
+[submodule "skills/hermes-skill-evolution"]
+	path = skills/hermes-skill-evolution
+	url = https://github.com/xgx1/hermes-agent-self-evolution.git
+	branch = main

@@ -1,0 +1,22 @@
+{
+  "name": "dsh-skill-evolve",
+  "version": "0.1.0",
+  "description": "DSH host tool plugin wrapping hermes-agent-self-evolution's SKILL.md evolution CLI as skill_evolve_dry_run / skill_evolve_run / skill_evolve_status (never passes --apply)",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "Apache-2.0",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
