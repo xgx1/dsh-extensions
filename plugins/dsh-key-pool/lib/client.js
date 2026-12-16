@@ -71,6 +71,7 @@ function Bar({ value, max }) {
 }
 
 function stateOf(m) {
+  if (m.usageOnly) return h('span', { style: S.dim }, '外部套餐')
   if (!m.keyLoaded) return h('span', { style: { color: '#ff5555' } }, '未读到 key')
   if (m.cooldownMs > 0) return h('span', { style: { color: '#f1fa8c' } }, '冷却 ' + fmtMs(m.cooldownMs))
   return h('span', { style: { color: '#50fa7b' } }, '可用')
@@ -104,14 +105,17 @@ function UsageCell({ m }) {
 }
 
 function memberRow(m) {
+  const concurrency = m.usageOnly
+    ? h('span', { style: S.dim }, '—')
+    : h('span', null, h(Bar, { value: m.inflight, max: m.maxConcurrent }), m.inflight + '/' + m.maxConcurrent)
   return h('tr', { key: m.id },
     h('td', { style: S.td },
       h('div', { style: { fontFamily: 'ui-monospace, monospace' } }, m.id),
       h('div', { style: Object.assign({}, S.dim, { fontSize: 11.5 }) }, m.label || '')),
-    h('td', { style: S.td }, h(Bar, { value: m.inflight, max: m.maxConcurrent }), m.inflight + '/' + m.maxConcurrent),
+    h('td', { style: S.td }, concurrency),
     h('td', { style: S.td }, stateOf(m)),
-    h('td', { style: S.td }, m.served == null ? '—' : m.served),
-    h('td', { style: Object.assign({}, S.td, S.dim) }, fmtTime(m.lastOkAt)),
+    h('td', { style: S.td }, m.usageOnly || m.served == null ? '—' : m.served),
+    h('td', { style: Object.assign({}, S.td, S.dim) }, m.usageOnly ? '—' : fmtTime(m.lastOkAt)),
     h('td', { style: Object.assign({}, S.td, { minWidth: 240 }) }, h(UsageCell, { m })),
     h('td', {
       style: Object.assign({}, S.td, S.dim, { maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }),
@@ -123,7 +127,7 @@ function PoolCard({ p }) {
   return h('section', { style: S.pool },
     h('div', { style: S.poolHead },
       h('span', null, p.label),
-      h('span', { style: S.dim }, p.inflight + ' / ' + (p.maxConcurrent == null ? '∞' : p.maxConcurrent) + ' 并发')),
+      h('span', { style: S.dim }, p.usageOnly ? '只读额度' : p.inflight + ' / ' + (p.maxConcurrent == null ? '∞' : p.maxConcurrent) + ' 并发')),
     h('table', { style: S.table },
       h('thead', null,
         h('tr', null,
