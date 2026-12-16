@@ -147,3 +147,45 @@ skill:ponytail-review
 # 指名它，禁用会造成死引用；且它是上游权威正文（17 次加载），不与 mattpocock 的 tdd 合并。
 skill:tdd-write-feature
 
+# --- 2026-12-16 阶段三续：原 web profile 的 excludedSkills 38 条 ----
+# 这 38 个名字以前只靠 profiles/web/cordis.patch.toml 的 excludedSkills 挡住（目录、skill() 显式加载、
+# /name 都挡）。它们一直还装着，所以 headless 等别的 profile 照样看得到其中 14 条非常驻 dmi 的。
+# 现统一到本清单：源目录不再软链，任何 profile 都看不见。web 的 excludedSkills 保留作双保险（名字匹配不到已装技能）。
+skill:thinking-bounded-rationality
+skill:thinking-circle-of-competence
+skill:thinking-cynefin
+skill:thinking-effectuation
+skill:thinking-five-whys-plus
+skill:thinking-jobs-to-be-done
+skill:thinking-kepner-tregoe
+skill:thinking-lindy-effect
+skill:thinking-map-territory
+skill:thinking-margin-of-safety
+skill:thinking-model-combination
+skill:thinking-model-router
+skill:thinking-ooda
+skill:thinking-opportunity-cost
+skill:thinking-probabilistic
+skill:thinking-red-team
+skill:thinking-scientific-method
+skill:thinking-socratic
+skill:thinking-steel-manning
+skill:thinking-systems
+skill:thinking-theory-of-constraints
+skill:thinking-thought-experiment
+skill:thinking-triz
+skill:thinking-via-negativa
+skill:dotnet-maui-doctor
+skill:maui-app-lifecycle
+skill:maui-collectionview
+skill:maui-data-binding
+skill:maui-dependency-injection
+skill:maui-safe-area
+skill:maui-shell-navigation
+skill:maui-theming
+skill:winforms-expert
+skill:use-igniteui-blazor
+skill:debugging-code
+skill:finding-tests
+skill:navigating-code
+skill:refactoring-code
