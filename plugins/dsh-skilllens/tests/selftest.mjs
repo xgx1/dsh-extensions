@@ -184,6 +184,47 @@ try {
   assert.match(viaLink.stderr, /软链接/)
   assert.equal(await fs.readFile(path.join(work, 'protected', 'SKILL.md'), 'utf8'), 'do not touch\n')
 
+  // 6b. 默认模型/端点走本机 API 池：省略参数用插件默认，显式参数与插件配置可覆盖；假 python 只记录 argv、不联网
+  const capture = path.join(work, 'capture-python.sh')
+  const argvFile = path.join(work, 'captured-argv.txt')
+  const envFile = path.join(work, 'captured-env.txt')
+  await fs.writeFile(capture, '#!/bin/sh\n: > "' + argvFile + '"\nfor a in "$@"; do printf \'%s\\n\' "$a" >> "' + argvFile + '"; done\nprintf \'all_proxy=[%s]\\nNO_PROXY=[%s]\\nno_proxy=[%s]\\n\' "$all_proxy" "$NO_PROXY" "$no_proxy" > "' + envFile + '"\nexit 1\n')
+  await fs.chmod(capture, 0o755)
+  const defaultCtx = makeCtx()
+  await apply(defaultCtx.ctx, { python: capture })
+  defaultCtx.state.cwd = work
+  const defaultCall = caller(defaultCtx.registered)
+  const prevAllProxy = process.env.all_proxy
+  process.env.all_proxy = 'socks5://selftest.invalid:1080'
+  let defaultRun
+  try {
+    defaultRun = await defaultCall('skilllens_extract', { input: 'missing.json' })
+  } finally {
+    if (prevAllProxy === undefined) delete process.env.all_proxy
+    else process.env.all_proxy = prevAllProxy
+  }
+  assert.equal(defaultRun.ok, false)
+  assert.match(defaultRun.text, /退出码 1/)
+  const childEnv = await fs.readFile(envFile, 'utf8')
+  assert.match(childEnv, /^all_proxy=\[\]$/m)
+  assert.match(childEnv, /^NO_PROXY=\[localhost,127\.0\.0\.1,::1\]$/m)
+  const defaultArgv = (await fs.readFile(argvFile, 'utf8')).trim().split('\n')
+  assert.ok(defaultArgv.includes('llm.provider=vllm'))
+  assert.ok(defaultArgv.includes('llm.api_style=chat'))
+  assert.ok(defaultArgv.includes('llm.model=auto'))
+  assert.ok(defaultArgv.includes('llm.base_url=http://127.0.0.1:10003/v1'))
+  await defaultCall('skilllens_extract', { input: 'missing.json', model: 'auto-bg', baseUrl: 'http://127.0.0.1:9/v1' })
+  const overrideArgv = (await fs.readFile(argvFile, 'utf8')).trim().split('\n')
+  assert.ok(overrideArgv.includes('llm.model=auto-bg'))
+  assert.ok(overrideArgv.includes('llm.base_url=http://127.0.0.1:9/v1'))
+  const customCtx = makeCtx()
+  await apply(customCtx.ctx, { python: capture, model: 'custom-model', baseUrl: 'http://127.0.0.1:8/v1' })
+  customCtx.state.cwd = work
+  await caller(customCtx.registered)('skilllens_extract', { input: 'missing.json' })
+  const customArgv = (await fs.readFile(argvFile, 'utf8')).trim().split('\n')
+  assert.ok(customArgv.includes('llm.model=custom-model'))
+  assert.ok(customArgv.includes('llm.base_url=http://127.0.0.1:8/v1'))
+
   // 7. 超时 / 取消（用假 python 包装脚本，不依赖真实抽取耗时）
   const slow = path.join(work, 'slow-python.sh')
   await fs.writeFile(slow, '#!/bin/sh\nexec sleep 5\n')
@@ -211,5 +252,7 @@ await assert.rejects(() => apply(brokenCtx, { timeoutMs: -1 }), /timeoutMs 必�
 await assert.rejects(() => apply(brokenCtx, { timeoutMs: 2000, maxTimeoutMs: 1000 }), /maxTimeoutMs 不能小于/)
 await assert.rejects(() => apply(brokenCtx, { python: '' }), /config.python 必须是非空字符串/)
 await assert.rejects(() => apply(brokenCtx, { repo: '' }), /config.repo 必须是非空字符串/)
+await assert.rejects(() => apply(brokenCtx, { model: '' }), /config.model 必须是非空字符串/)
+await assert.rejects(() => apply(brokenCtx, { baseUrl: '' }), /config.baseUrl 必须是非空字符串/)
 
-console.log('dsh-skilllens selftest 通过：两个工具 + CLI --help + 错路径/参数校验 + export 端到端/防穿越/防软链 + 超时/取消 + 配置校验')
+console.log('dsh-skilllens selftest 通过：两个工具 + CLI --help + 错路径/参数校验 + 默认 API 池模型/端点 + export 端到端/防穿越/防软链 + 超时/取消 + 配置校验')

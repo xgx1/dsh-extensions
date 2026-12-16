@@ -27,7 +27,7 @@ PYTHONPATH=/mnt/Storage/projects-legacy/MyAI/repos/skill-evolution/SkillLens \
 ```
 
 插件默认 `python` = `~/.dsh/venvs/skilllens/bin/python`、`repo` = 插件目录向上三层的
-`repos/skill-evolution/SkillLens`；可在 profile 里覆盖（见 `cordis.patch.yml` 注释）。当前 profile 只通过 `dependencies` / `bundles` 挂载 `dsh-skilllens`，没有 config 覆盖，生效值就是以上默认值。
+`repos/skill-evolution/SkillLens`、`model` = `auto`、`baseUrl` = `http://127.0.0.1:10003/v1`（本机 API 池 auto-router）；可在 profile 里覆盖（见 `cordis.patch.yml` 注释）。当前 profile 只通过 `dependencies` / `bundles` 挂载 `dsh-skilllens`，没有 config 覆盖，生效值就是以上默认值。
 
 ## skilllens_extract
 
@@ -37,8 +37,8 @@ PYTHONPATH=/mnt/Storage/projects-legacy/MyAI/repos/skill-evolution/SkillLens \
 |---|---|---|---|
 | `input`（必填） | `-i PATH` | — | 经验池/轨迹 JSON 文件或目录。文件可以是 `{trajectories:[...]}`、顶层 Trajectory 数组、或单条 Trajectory（generic 字段 `id/task_name/agent/steps[{role,content,tool_calls?,observation?}]/final_answer/reward/outcome/benchmark/task_id/metadata`）；单文件还会自动探测 ATIF / mini-swe-agent / SpreadsheetBench。 |
 | `outputDir` | `-o PATH` | 会话 cwd 下 `output/` | 实际产物 `<outputDir>/<benchmark>/<run_name>/skill_set.json`（`benchmark` 用 CLI 默认 `swebench`，日志里会给出真实 `runDir`）。 |
-| `model` | `--set llm.model=…` | 环境 `LLM_MODEL` 或 `gpt-4o` | 抽取模型名。 |
-| `baseUrl` | `--set llm.base_url=…` | 环境 `OPENAI_BASE_URL` 或空 | OpenAI 兼容端点（如本机路由 `http://127.0.0.1:10003/v1`）。API key 沿用子进程环境的 `OPENAI_API_KEY`。 |
+| `model` | `--set llm.model=…` | 插件配置 `model`（默认 `auto`，API 池 `auto-router`）；后台低并发可传 `auto-bg` | 抽取模型名；单次参数覆盖默认。 |
+| `baseUrl` | `--set llm.base_url=…` | 插件配置 `baseUrl`（默认 `http://127.0.0.1:10003/v1`） | OpenAI 兼容端点；工具始终显式传 `--set`（优先于环境 `LLM_MODEL` / `OPENAI_BASE_URL`）。API key 为空时 SkillLens 客户端用占位 `EMPTY`，本机路由不校验入站 `Authorization`。 |
 | `apiStyle` | `--set llm.api_style=…` | `chat` | `chat`（Chat Completions，本机多数路由）或 `responses`（/responses）。工具始终显式传，覆盖 SkillLens 默认的 responses。 |
 | `method` | `--set extraction.method=…` | `parallel` | `parallel`（论文主方法）或 `sequential`。**上游 471e833 的 sequential 路径读取不存在的 `extraction.snapshot_interval` 会 AttributeError**（只读子模块未改），建议只用 parallel。 |
 | `maxSkills` | `--set extraction.max_skills=N` | CLI 默认 `1` | 正整数（≥1），最多产出多少技能。 |
@@ -87,15 +87,18 @@ PYTHONPATH=/mnt/Storage/projects-legacy/MyAI/repos/skill-evolution/SkillLens \
 |---|---|---|
 | `python` | `~/.dsh/venvs/skilllens/bin/python` | 跑 SkillLens CLI 与导出脚本的解释器（插件展开 `~`）。 |
 | `repo` | 插件目录向上三层 + `repos/skill-evolution/SkillLens` | SkillLens 仓库根；作为 `PYTHONPATH` 传给子进程。 |
+| `model` | `auto` | 默认抽取模型；工具 `model` 参数可单次覆盖。 |
+| `baseUrl` | `http://127.0.0.1:10003/v1` | 默认 OpenAI 兼容端点（本机 API 池 auto-router）；工具 `baseUrl` 参数可单次覆盖。 |
 | `timeoutMs` | `600000` | 默认单次超时（毫秒）。 |
 | `maxTimeoutMs` | `3600000` | 单次调用 `timeoutMs` 的上限。 |
 | `maxOutputBytes` | `262144` | 单路 stdout/stderr 输出上限；超过保留头尾并置 `truncated: true`。 |
 
 ### 模型配置链路（本机 auto-router）
 
-- 插件把工具参数映射成 `--set llm.model=…`、`--set llm.base_url=…`、`--set llm.api_style=…`、`--set llm.provider=vllm`；SkillLens 另外从子进程环境读取 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`LLM_MODEL`（优先级：CLI `--set` > 环境变量 > YAML > 默认值）。仓库根 `.env`（当前不存在）由 `load_dotenv(..., override=False)` 读取，不覆盖已有环境变量。
-- **本机 auto-router**（`http://127.0.0.1:10003/v1`）只实现 `POST .../chat/completions` 与 `GET /v1/models`（不实现 `/v1/responses`），模型 ID 为 `auto` / `auto-bg`；入站请求不校验 `Authorization`，转发时换用池内 key，所以走本地路由不需要 `OPENAI_API_KEY`。`apiStyle` 必须保持默认 `chat`。
-- **当前环境**：dsh-web 进程环境没有 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `LLM_MODEL`，直接调用会按默认 `gpt-4o` + 空 `base_url` 走 OpenAI 官方端点而失败。离线建议显式传 `model: "auto"`（后台低并发可用 `"auto-bg"`）、`baseUrl: "http://127.0.0.1:10003/v1"`、`apiStyle: "chat"`、`method: "parallel"`；真实 LLM 抽取尚未实跑。
+- 插件把工具参数与配置映射成 `--set llm.model=…`、`--set llm.base_url=…`、`--set llm.api_style=…`、`--set llm.provider=vllm`，并在每次 `skilllens_extract` 都显式传 `llm.model` / `llm.base_url`（解析顺序：单次工具参数 > profile 配置 `model`/`baseUrl` > 插件默认 `auto` / `http://127.0.0.1:10003/v1`）。SkillLens 自身优先级是 CLI `--set` > 环境变量 > YAML > 默认值；由于插件始终显式 `--set`，环境里的 `LLM_MODEL` / `OPENAI_BASE_URL` 不再改变默认路由（要改就在 profile 覆盖 `model`/`baseUrl`）。仓库根 `.env`（当前不存在）由 `load_dotenv(..., override=False)` 读取。
+- **本机 auto-router**（`http://127.0.0.1:10003/v1`）只实现 `POST .../chat/completions` 与 `GET /v1/models`（不实现 `/v1/responses`），模型 ID 为 `auto` / `auto-bg`；入站请求不校验 `Authorization`，转发时换用池内 key。`apiStyle` 必须保持默认 `chat`。
+- **当前默认**：dsh-web 进程环境没有 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `LLM_MODEL`；插件默认已改为 `model=auto`、`baseUrl=http://127.0.0.1:10003/v1`、`apiStyle=chat`、`method=parallel`、`provider=vllm`。API key 为空时 `openai_client.py` 构造 `AsyncOpenAI` 使用占位 `EMPTY`（`api_key or "EMPTY"`），因此不需要设置 `OPENAI_API_KEY`。真实 LLM 抽取尚未实跑（未发真实模型请求）。
+- **loopback 代理**：dsh-web 进程环境带 `all_proxy=socks5` 且 skilllens venv 未装 `socksio`，httpx2 会在构造 `AsyncOpenAI` 时抛 `ImportError`；插件对 loopback `baseUrl`（`127.0.0.1` / `localhost` / `::1`）在抽取子进程 env 里清空 `all_proxy`/`ALL_PROXY`/`http_proxy`/`HTTP_PROXY`/`https_proxy`/`HTTPS_PROXY` 并设 `NO_PROXY=localhost,127.0.0.1,::1`（只影响 `skilllens_extract` 子进程）。
 
 ## 安装进 profile（已安装）
 
@@ -126,7 +129,7 @@ dsh-skilllens selftest 通过：两个工具 + CLI --help + 错路径/参数校�
 - **已在真实 profile 装载**：`~/.dsh/profiles/web/package.json` 的 `dependencies` / `dsh.profile.bundles` 均含 `dsh-skilllens`；`dsh --profile web --dump-config` 显示未覆盖任何配置，生效值为上表默认值。
 - **未做真实 LLM 抽取验收**：尚未调真实模型；需模型端点支持 OpenAI tool calling，且抽取会消耗多轮调用。输入格式用 docs 里的 generic Trajectory；DSH 会话导出成经验池仍需另写转换器。离线验证：错路径与空轨迹在发请求前退出并给出可读错误；非法 JSON 由上游 `json.load` 抛 JSONDecodeError（退出码 1、不触发 LLM，traceback 原文进 stderr，插件包成 `ok: false`）。
 - **`sequential` 上游缺陷**：`skilllens/cli/extract.py:127` 访问 `cfg.extraction.snapshot_interval`，但 `ExtractionConfig` 没有该字段（pydantic 忽略未知键），会 AttributeError；插件只读子模块未打补丁，默认 `parallel`。
-- **`provider` 固定 `vllm`**：`azure`（Managed Identity）与 `gemini` 未暴露；直连 OpenAI 时 API key 依赖子进程环境 `OPENAI_API_KEY`（本机 auto-router 不校验入站 key，客户端占位 `EMPTY` 即可）。
+- **`provider` 固定 `vllm`**：`azure`（Managed Identity）与 `gemini` 未暴露；`openai`/`vllm` 在 `openai_client.py` 都走同一个 `AsyncOpenAI`（`api_key` 为空时回退 `EMPTY`），本机 auto-router 不校验入站 key，所以无需 `OPENAI_API_KEY`。
 - **默认 benchmark=`swebench`**：来自 SkillLens `InputConfig` 默认值，只影响输出子目录名；`runDir`/`skillSetPath` 从日志解析，不受影响。
 - **导出会覆盖同名文件**：目标为普通目录时覆盖 `SKILL.md` 与同名 references/scripts 文件；不删除目录里其他文件；软链接目标一律拒绝。
 - **子模块为 sparse 部分克隆**：只检出 `skilllens/ scripts/ configs/ data/meta_skills/`；基准 extras 未装，`infer`/`convert` 不在本插件范围。

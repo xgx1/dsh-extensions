@@ -24,6 +24,8 @@ const DEFAULT_REPO = path.resolve(HERE, '..', '..', '..', 'repos', 'skill-evolut
 const CONFIG_DEFAULTS = {
   python: '~/.dsh/venvs/skilllens/bin/python',
   repo: DEFAULT_REPO,
+  model: 'auto',
+  baseUrl: 'http://127.0.0.1:10003/v1',
   timeoutMs: 600_000,
   maxTimeoutMs: 3_600_000,
   maxOutputBytes: 262_144,
@@ -40,10 +42,10 @@ function resolveConfig(raw) {
   const config = { ...CONFIG_DEFAULTS, python: expandHome(CONFIG_DEFAULTS.python), repo: expandHome(CONFIG_DEFAULTS.repo) }
   if (raw === undefined || raw === null) return config
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('dsh-skilllens: config 必须是对象')
-  for (const key of ['python', 'repo']) {
+  for (const key of ['python', 'repo', 'model', 'baseUrl']) {
     if (raw[key] === undefined) continue
     if (typeof raw[key] !== 'string' || raw[key].trim() === '') throw new Error(`dsh-skilllens: config.${key} 必须是非空字符串`)
-    config[key] = expandHome(raw[key])
+    config[key] = key === 'python' || key === 'repo' ? expandHome(raw[key]) : raw[key].trim()
   }
   for (const key of ['timeoutMs', 'maxTimeoutMs', 'maxOutputBytes']) {
     if (raw[key] === undefined) continue
@@ -196,6 +198,23 @@ function pythonPathWith(repo) {
   return existing && existing !== '' ? `${repo}${path.delimiter}${existing}` : repo
 }
 
+/** 子进程 env：默认 loopback 端点时清空代理（DSH 环境带 all_proxy=socks5，httpx2 未装 socksio 会在构造 AsyncOpenAI 时报 ImportError；本机 API 池应直连）。 */
+function extractChildEnv(config) {
+  const env = { PYTHONPATH: pythonPathWith(config.repo) }
+  let host = ''
+  try {
+    host = new URL(config.baseUrl).hostname.replace(/^\[|\]$/g, '')
+  } catch {
+    return env
+  }
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+    for (const key of ['all_proxy', 'ALL_PROXY', 'http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY']) env[key] = ''
+    env.NO_PROXY = 'localhost,127.0.0.1,::1'
+    env.no_proxy = env.NO_PROXY
+  }
+  return env
+}
+
 const OUT_INT_OR_NULL = { oneOf: [{ type: 'integer' }, { type: 'null' }] }
 const OUT_STR_OR_NULL = { oneOf: [{ type: 'string' }, { type: 'null' }] }
 
@@ -274,8 +293,8 @@ const EXTRACT_PARAMETERS = {
       type: 'string',
       description: '对应 extract -o：输出目录；省略时用会话工作目录下的 output/。产物落在 <outputDir>/<benchmark>/<run_name>/skill_set.json（默认 benchmark=swebench）。',
     },
-    model: { type: 'string', description: '对应 --set llm.model=...：抽取模型名；省略时由环境变量 LLM_MODEL 或 SkillLens 默认值（gpt-4o）决定。' },
-    baseUrl: { type: 'string', description: '对应 --set llm.base_url=...：OpenAI 兼容端点（例如本机路由 http://127.0.0.1:10003/v1）。API key 沿用子进程环境里的 OPENAI_API_KEY。' },
+    model: { type: 'string', description: '对应 --set llm.model=...：抽取模型名；省略时用插件配置 model（默认 auto，本机 API 池 auto-router），单次可覆盖。' },
+    baseUrl: { type: 'string', description: '对应 --set llm.base_url=...：OpenAI 兼容端点；省略时用插件配置 baseUrl（默认 http://127.0.0.1:10003/v1，本机 API 池 auto-router）。API key 为空时客户端用占位 EMPTY，本机路由不校验入站 Authorization。' },
     apiStyle: { type: 'string', enum: ['chat', 'responses'], description: '对应 --set llm.api_style=...：默认 chat（Chat Completions），兼容多数本机 OpenAI 路由；responses 走 /responses。' },
     method: { type: 'string', enum: ['parallel', 'sequential'], description: '对应 --set extraction.method=...：默认 parallel（论文主方法）。注意上游 471e833 的 sequential 路径读取了 config 里不存在的 extraction.snapshot_interval，会 AttributeError（未改只读子模块）。' },
     maxSkills: { type: 'integer', description: '对应 --set extraction.max_skills=N：最多产出多少个技能（正整数 >=1）。' },
@@ -325,7 +344,7 @@ function summarizeSkills(parsed) {
 
 export async function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
-  const extractEnv = { PYTHONPATH: pythonPathWith(config.repo) }
+  const extractEnv = extractChildEnv(config)
 
   const extractTool = {
     name: 'skilllens_extract',
@@ -336,8 +355,8 @@ export async function apply(ctx, rawConfig) {
       if (!isRecord(args)) throw new Error('skilllens_extract 需要一个对象参数')
       const input = requireString(args, 'input')
       const outputDir = optionalString(args, 'outputDir')
-      const model = optionalString(args, 'model')
-      const baseUrl = optionalString(args, 'baseUrl')
+      const model = optionalString(args, 'model') ?? config.model
+      const baseUrl = optionalString(args, 'baseUrl') ?? config.baseUrl
       const apiStyle = optionalString(args, 'apiStyle') ?? 'chat'
       if (apiStyle !== 'chat' && apiStyle !== 'responses') throw new Error('参数 apiStyle 必须是 chat 或 responses')
       const method = optionalString(args, 'method') ?? 'parallel'
@@ -357,9 +376,9 @@ export async function apply(ctx, rawConfig) {
         '--set', 'llm.provider=vllm',
         '--set', `llm.api_style=${apiStyle}`,
         '--set', `extraction.method=${method}`,
+        '--set', `llm.model=${model}`,
+        '--set', `llm.base_url=${baseUrl}`,
       ]
-      if (model !== undefined) argv.push('--set', `llm.model=${model}`)
-      if (baseUrl !== undefined) argv.push('--set', `llm.base_url=${baseUrl}`)
       if (maxSkills !== undefined) argv.push('--set', `extraction.max_skills=${maxSkills}`)
       if (maxTrajectories !== undefined) argv.push('--max-trajectories', String(maxTrajectories))
 
