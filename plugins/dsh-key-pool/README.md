@@ -8,8 +8,17 @@ DSH 侧边栏的「API 池」面板：把本地 auto-router（`~/.dsh/bin/auto-r
 
 - 宿主半边（`lib/index.js`）是空载入壳：面板数据由浏览器直接向 auto-router 取，宿主不注册服务或路由。
 - 浏览器半边（`lib/client.js`）手写 CJS，走 shell 的 `window.__ModuleLoader__` 契约，只依赖 `react`。
-  没有构建链：改完 `lib/client.js` 重启 `dsh-web` 即生效。
+  没有构建链：宿主按请求读插件文件，改完 `lib/client.js` 刷新页面即生效（无需重启 `dsh-web`）。
 - 注册两个 slot：`sidebar.panellist`（侧边栏「API 池」图标，order 14）与 `main`（主面板，key `key-pool`）。
+
+## 界面
+
+- 颜色只引用 `dsh-dracula-theme` 暴露的 `--md-sys-color-*` 角色令牌（surface / on-surface / primary / success / warning / error / outline），由 `installStyles()` 往 `<head>` 注入唯一的 `<style data-dsh-key-pool-style>`；`light-dark()` 只在令牌缺失时兜底。没有内联色值、没有动画/过渡，深浅主题共用一套规则。
+- 头部一行汇总：池数与账号数、并发占用 / 总并发、异常徽标（未读到 key / 冷却中 / 额度告警 / 额度读取失败）、下次探活倒计时与额度更新时间。
+- 每个池一张卡片：头部是池名、池 id、账号数、已转发数和总并发条（只读额度池改为「只读额度」徽标）；成员行按四列排——身份（id + 端点/邮箱/已转发/最近成功）、状态胶囊（可用 / 冷却 N 秒 / 未读到 key）、并发条与 `占用 / 上限`、额度栅格。
+- 额度栅格每个窗口一行：标签、剩余百分比条、剩余百分比、`剩余 / 额度`（仅当该成员有数量时显示）、重置时间。剩余 ≤30% 的条变橙、≤10% 变红并在汇总里计为额度告警；百分比统一是**剩余**（`100 - usedPct`）。重置时间兼容 ISO 与 unix 秒（SenseNova 上游返回的是秒字符串，旧版没显示出来）。
+- 成员级错误不再挤在一行小字里：`lastError` 是红条「最近错误」，额度读取失败是黄条「额度读取」+ 原因；请求失败时保留上次快照并在顶部出「连接中断」横幅，没有快照时出错误态和检查命令。
+- 响应式（容器查询）：>1260px 完整四列；≤1260px 收起额度数量列；≤1120px 成员行改成「身份+状态 / 并发 / 额度」堆叠；≤640px 与 ≤520px 继续收紧间距与列宽。
 
 ## 依赖的数据源
 
@@ -37,7 +46,7 @@ auto-router 没跑时面板顶部显示「连不上 auto-router」，不影响 G
 ## 自检
 
 ```bash
-node tests/selftest.cjs   # 校验模块契约与两个 slot 的注册形状，不需要浏览器
+node tests/selftest.cjs   # 校验模块契约、两个 slot 的注册形状与样式令牌约束，不需要浏览器
 ```
 
 ## 出处
