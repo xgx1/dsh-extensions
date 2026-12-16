@@ -19,6 +19,7 @@
 
 ## 状态与未验证
 
-- 未把插件装进 `~/.dsh/profiles/web`（待 root 集成），未在 Cordis Loader 真装载；`node --check` 通过。
-- 运行引擎还需 Python 侧依赖（openai / pyyaml / numpy / openpyxl / azure-identity 等）或 `pip install`；当前未安装。`--backend mock` 可在无网络时自检，`--backend azure_openai` 可通过 `AZURE_OPENAI_AUTH_MODE=openai_compatible` 接 OpenAI 兼容端点。
+- **已装并加载**：`~/.dsh/profiles/web/package.json` 已 link 本目录并列入 `bundles`；`cordis.patch.toml` 覆盖 `pythonCmd = "/home/sx/.dsh/venvs/skillopt/bin/python"`、`source = "dsh"`；`dsh --profile web --dump-config` 显示该插件条目，7 个 `skillopt_*` 工具已在会话工具清单中（`skillopt_status` 实测通过）。
+- **venv 已备**：`~/.dsh/venvs/skillopt`（uv 0.12.5 创建，Python 3.12.14，无 pip，`include-system-site-packages=false`）；editable 安装本 fork（skillopt 0.2.0 @ `35f6f43`）；核心依赖齐全（openai 3.70.0 / pyyaml 6.0.5 / numpy 2.5.5 / openpyxl 3.1.5 / azure-identity 1.27.1 / azure-core 1.41.0 / httpx 0.29.0），`uv pip check` 通过；`bin/skillopt-sleep`、`skillopt-train`、`skillopt-eval` 可用。管理依赖用 `uv pip --python ~/.dsh/venvs/skillopt/bin/python ...`（无 pip）。
+- **仍未验证**：真实 backend 尚未实跑（`azure_openai` / `openai_compatible` / `claude` 等）；可选 extras 未装（`claude-agent-sdk`、`vllm`、`json_repair`、`gradio` 等），对应 backend/WebUI 未验证。`--backend mock` 可离线自检；`--backend azure_openai` 可通过 `AZURE_OPENAI_AUTH_MODE=openai_compatible` 接 OpenAI 兼容端点；`harvest_dsh` 读 `.jsonl.zstd` 时未装 `zstandard`，回退到 `zstd` CLI。
 - 原版 README（上游）见 `README.md` / `README.zh.md`。
