@@ -425,11 +425,11 @@ function UsageOverview({ snap, pools }) {
     { key: 'hour', label: '本小时用量', value: usage ? usage.hour : null, hint: '当前整点起累计的输入+输出 token' },
     { key: 'prevHour', label: '上小时用量', value: usage ? usage.prevHour : null, hint: '上一个整点小时累计的输入+输出 token' },
     { key: 'today', label: '本日用量', value: usage ? usage.today : null, hint: '今日 00:00 起累计的输入+输出 token' },
-    { key: 'todayForecast', label: '本日预计用量', value: usage ? usage.todayForecast : null, hint: '按今日已过时间线性外推：本日用量 × 24 小时 / 已过时间' },
+    { key: 'todayForecast', label: '本日预计用量', value: usage ? usage.todayForecast : null, hint: '按今日已过时间线性外推：本日用量 × 24 小时 / 已过时间（统计起点晚于今日 0 点时从统计起点算）' },
     { key: 'yesterday', label: '昨日用量', value: usage ? usage.yesterday : null, hint: '昨日 00:00–24:00 累计的输入+输出 token' },
     { key: 'month', label: '本月用量', value: usage ? usage.month : null, hint: '本月 1 日 00:00 起累计的输入+输出 token' },
     { key: 'prevMonth', label: '上月用量', value: usage ? usage.prevMonth : null, hint: usage && usage.prevMonth == null ? '开始统计于 ' + fmtDateTime(usage.trackingSince) + '，未覆盖上个完整自然月' : '上个自然月 1 日–月末累计的输入+输出 token' },
-    { key: 'monthForecast', label: '预计本月总用量', value: usage ? usage.monthForecast : null, hint: '按本月已过时间线性外推：本月用量 × 当月总时长 / 已过时间' },
+    { key: 'monthForecast', label: '预计本月总用量', value: usage ? usage.monthForecast : null, hint: '按本月已过时间线性外推：本月用量 × 当月总时长 / 已过时间（统计起点晚于月初时从统计起点算）' },
   ]
   return h('section', { className: 'kp-overview', 'aria-label': '用量总览' },
     h('div', { className: 'kp-ov-head' },
