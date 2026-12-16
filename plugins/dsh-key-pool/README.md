@@ -15,6 +15,10 @@ DSH 侧边栏的「API 池」面板：把本地 auto-router（`~/.dsh/bin/auto-r
 
 - 颜色只引用 `dsh-dracula-theme` 暴露的 `--md-sys-color-*` 角色令牌（surface / on-surface / primary / success / warning / error / outline），由 `installStyles()` 往 `<head>` 注入唯一的 `<style data-dsh-key-pool-style>`；`light-dark()` 只在令牌缺失时兜底。没有内联色值、没有动画/过渡，深浅主题共用一套规则。
 - 头部一行汇总：池数与账号数、并发占用 / 总并发、异常徽标（未读到 key / 冷却中 / 额度告警 / 额度读取失败）、下次探活倒计时与额度更新时间。
+- 顶部「用量总览」卡片（页面最上面，头部汇总之下）：
+  - 5 项 token 指标——本小时用量、上小时用量、本日用量、本日预计用量、昨日用量——全部是**输入 + 输出 tokens**（上游 `prompt_tokens + completion_tokens` 口径；主实例 auto-router 把每个响应的 `usage` 落到 `~/.dsh/auto-router-usage.json` 小时桶，`/status` 的 `usageSummary` 输出汇总）。本日预计 = 本日用量 × 24 小时 / 今日已过时间（线性外推）。数值 <1 万用千分位、≥1 万显示「万」、≥1 亿显示「亿」，悬停看精确 token 数。
+  - 「剩余额度」：每个账号池一个 chip，取该池所有成员/窗口里剩余百分比最低者（最紧），显示 池名 + 窗口名 + 剩余 % + 数量（剩余 / 额度，有数量时）。
+  - 「预计本月消耗额度」：每个账号池一个 chip，按窗口已用百分比随已过时间线性外推到重置时刻；优先取「本月」窗口，没有月度窗口的池退回最长周期窗口（7 天 / 本周优先，再 5 小时），chip 里写明所用窗口与预计已用 %（>100% 红色，≥85% 橙色）。没有 `usageSummary` 的旧 auto-router（如梨子实例尚未更新）时 token 指标显示「—」并提示需要更新 auto-router，额度 chip 仍可显示。
 - 每个池一张卡片：头部是池名、池 id、账号数、已转发数和总并发条（只读额度池改为「只读额度」徽标）；成员行按四列排——身份（id + 端点/邮箱/已转发/最近成功）、状态胶囊（可用 / 冷却 N 秒 / 未读到 key）、并发条与 `占用 / 上限`、额度栅格。
 - 额度栅格每个窗口一行：标签、剩余百分比条、剩余百分比、`剩余 / 额度`（仅当该成员有数量时显示）、重置时间。剩余 ≤30% 的条变橙、≤10% 变红并在汇总里计为额度告警；百分比统一是**剩余**（`100 - usedPct`）。重置时间兼容 ISO 与 unix 秒（SenseNova 上游返回的是秒字符串，旧版没显示出来）。
 - 成员级错误不再挤在一行小字里：`lastError` 是红条「最近错误」，额度读取失败是黄条「额度读取」+ 原因；请求失败时保留上次快照并在顶部出「连接中断」横幅，没有快照时出错误态和检查命令。
@@ -25,6 +29,8 @@ DSH 侧边栏的「API 池」面板：把本地 auto-router（`~/.dsh/bin/auto-r
 `GET http://127.0.0.1:<routerPort>/status`，由 `dsh-auto-router.service` 提供（见 `~/.dsh/bin/auto-router.mjs`）。
 `<routerPort>` 由 GUI 的 `window.location.port` 决定：10001→10003、10002→10004（Linux，主实例与梨子实例），3080→10003（Windows，2026-12-15 起与 Linux 主实例共用 10003）；映射表在 `lib/client.js` 的 `ROUTER_PORT_BY_UI_PORT`。
 auto-router 没跑时面板顶部显示「连不上 auto-router」，不影响 GUI 其余部分。
+
+顶部 token 指标读的是 `/status` 的 `usageSummary`（auto-router 2026-12-16 起提供，缺省时面板显示占位）：`{ unit: "tokens", hour, prevHour, today, todayForecast, yesterday, month, trackingSince }`，由 `~/.dsh/bin/auto-router-usage.mjs` 按小时桶累计并原子落盘（保留 45 天），每次转发完成解析上游响应（SSE `data:` 行或非流式 JSON）的最后一次 `usage` 记录 `prompt_tokens + completion_tokens`；探活请求的 usage 也计入。
 
 「额度 / 余额」列读的是 `/status` 里每个成员的 `usage` 字段：
 
@@ -46,7 +52,7 @@ auto-router 没跑时面板顶部显示「连不上 auto-router」，不影响 G
 ## 自检
 
 ```bash
-node tests/selftest.cjs   # 校验模块契约、两个 slot 的注册形状与样式令牌约束，不需要浏览器
+node tests/selftest.cjs   # 校验模块契约、两个 slot 的注册形状、样式令牌约束与总览聚合函数（token 格式化 / 最紧窗口 / 周期外推），不需要浏览器
 ```
 
 ## 出处

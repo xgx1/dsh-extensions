@@ -74,4 +74,39 @@ assert.ok(src.includes("'10001': '10003'") && src.includes("'10002': '10004'"), 
 assert.ok(src.includes('const POLL_MS = 3000'), 'poll interval')
 assert.ok(src.includes("data-amounts"), 'usage grid adapts to amount columns')
 
+// 顶部「用量总览」：7 项指标文案 + 响应式样式 + 聚合函数。
+for (const label of ['本小时用量', '上小时用量', '本日用量', '本日预计用量', '昨日用量', '剩余额度', '预计本月消耗额度']) {
+  assert.ok(src.includes(label), 'overview label: ' + label)
+}
+assert.ok(src.includes('usageSummary'), 'reads auto-router usageSummary')
+assert.ok(css.includes('.kp-overview') && css.includes('.kp-ov-kpis') && css.includes('.kp-chip'), 'overview styles present')
+const t = loaded.exports.__test
+assert.equal(t.fmtTokens(423405), '42.3 万', 'fmtTokens 万')
+assert.equal(t.fmtTokens(278625189), '2.79 亿', 'fmtTokens 亿')
+assert.equal(t.fmtTokens(999), '999', 'fmtTokens small')
+const sample = [{
+  id: 'ocgo', label: 'OpenCode Go（3 个 org）',
+  members: [{ id: 'ocgo-1', usage: { status: 'ok', windows: [
+    { key: 'rolling', label: '5 小时', usedPct: 15, resetsAt: '2026-12-16T12:25:06.000Z' },
+    { key: 'weekly', label: '本周', usedPct: 44, resetsAt: '2026-12-21T00:00:00.000Z' },
+    { key: 'monthly', label: '本月', usedPct: 35, resetsAt: '2027-01-08T05:45:53.000Z' },
+  ] } }],
+}, {
+  id: 'odgo', label: 'OpenDesign Go（2 个订阅）',
+  members: [{ id: 'odgo-1', usage: { status: 'ok', windows: [
+    { key: '5h', label: '5 小时', usedPct: 21, remaining: 39239, limit: 50000, unit: 'credits', resetsAt: '2026-12-16T12:15:32.101Z' },
+    { key: '7d', label: '7 天', usedPct: 70, remaining: 44616, limit: 150000, unit: 'credits', resetsAt: '2026-12-21T16:15:32.101Z' },
+  ] } }],
+}]
+const q = t.poolQuotaSummary(sample, Date.parse('2026-12-16T11:00:00Z'))
+assert.equal(q.tightest.length, 2, 'two pools have quota chips')
+assert.equal(q.tightest[0].poolName, 'OpenCode Go', 'pool label strips parenthetical')
+assert.equal(q.tightest[0].windowKey, 'weekly', 'tightest window picked (lowest remaining)')
+assert.equal(Math.round(q.tightest[0].remPct), 56, 'remaining pct')
+assert.equal(q.forecasts[0].windowKey, 'monthly', 'forecast prefers monthly window')
+assert.ok(q.forecasts[0].forecastPct > 100, 'monthly projection exceeds 100 at current pace')
+assert.equal(q.tightest[1].windowKey, '7d', 'second pool tightest is 7d credits')
+assert.equal(q.forecasts[1].windowKey, '7d', 'second pool forecast falls back to longest window')
+assert.ok(q.forecasts[1].forecastPct > Math.round(q.tightest[1].usedPct), 'forecast extrapolates beyond current used pct')
+
 console.log('SELFTEST OK:', JSON.stringify(seen.map((s) => s.opts)))

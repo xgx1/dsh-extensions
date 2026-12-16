@@ -114,6 +114,34 @@ const CLIENT_CSS = `
 .kp-state[data-tone="err"] .kp-state-line{color:var(--kp-error)}
 .kp-state-hint{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--kp-on-variant)}
 .kp-code{display:inline-block;padding:1px 7px;border-radius:6px;background:color-mix(in srgb,var(--kp-on-surface) 8%,transparent);font-family:var(--kp-mono);font-size:12px;color:var(--kp-on-surface)}
+.kp-overview{margin-bottom:14px;padding:12px 16px 13px;border-radius:16px;background:var(--kp-surface-low)}
+.kp-ov-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;margin-bottom:9px}
+.kp-ov-title{font-size:13px;font-weight:600}
+.kp-ov-note{font-size:11.5px;color:var(--kp-on-subtle)}
+.kp-ov-kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+.kp-kpi{min-width:0;padding:8px 10px;border-radius:10px;background:color-mix(in srgb,var(--kp-on-surface) 4%,transparent)}
+.kp-kpi-label{font-size:11.5px;line-height:1.4;color:var(--kp-on-variant);white-space:nowrap}
+.kp-kpi-value{margin-top:1px;font-size:17px;font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kp-ov-quota{margin-top:9px;display:flex;flex-direction:column;gap:5px}
+.kp-ov-quota-row{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.5}
+.kp-ov-quota-label{flex:none;width:112px;padding-top:2px;color:var(--kp-on-variant);white-space:nowrap}
+.kp-ov-chips{display:flex;align-items:center;flex-wrap:wrap;gap:5px 6px;min-width:0}
+.kp-chip{display:inline-flex;align-items:baseline;flex-wrap:wrap;gap:4px;min-height:22px;padding:2px 8px;border-radius:8px;background:color-mix(in srgb,var(--kp-on-surface) 5%,transparent);font-size:12px}
+.kp-chip-name{font-weight:600}
+.kp-chip-win{color:var(--kp-on-variant)}
+.kp-chip-pct{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.kp-chip-pct[data-tone="warn"]{color:var(--kp-warning)}
+.kp-chip-pct[data-tone="err"]{color:var(--kp-error)}
+.kp-chip-amt{color:var(--kp-on-subtle);font-variant-numeric:tabular-nums}
+.kp-ov-empty{font-size:12px;color:var(--kp-on-subtle);padding-top:2px}
+@container (max-width:1120px){
+  .kp-ov-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@container (max-width:640px){
+  .kp-ov-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .kp-ov-quota-row{flex-direction:column;gap:2px}
+  .kp-ov-quota-label{width:auto}
+}
 @container (max-width:1260px){
   .kp-member{grid-template-columns:minmax(180px,280px) 104px 150px minmax(280px,1fr);column-gap:14px}
   .kp-usage[data-amounts="true"] .kp-usage-row{grid-template-columns:156px minmax(56px,1fr) 44px 88px}
@@ -212,6 +240,163 @@ function fmtMoney(b) {
   const amount = b.currency === 'USD' ? '$' + value : value + (b.currency ? ' ' + b.currency : '')
   return (b.label || '余额') + ' ' + amount
 }
+
+// ── 顶部「用量总览」用的格式化与聚合 ─────────────────────────────────────
+const TOKEN_HOUR_MS = 3600000
+const TOKEN_DAY_MS = 86400000
+
+function fmtTokens(n) {
+  if (n == null || !isFinite(Number(n))) return '—'
+  const v = Math.max(0, Math.round(Number(n)))
+  if (v < 10000) return v.toLocaleString('en-US')
+  if (v < 100000000) {
+    const w = v / 10000
+    return (w >= 1000 ? Math.round(w).toLocaleString('en-US') : w.toFixed(w >= 100 ? 0 : 1).replace(/\.0$/, '')) + ' 万'
+  }
+  const y = v / 100000000
+  return (y >= 100 ? Math.round(y).toLocaleString('en-US') : y.toFixed(y >= 10 ? 1 : 2).replace(/\.?0+$/, '')) + ' 亿'
+}
+
+function windowRemainingPct(w) {
+  if (!w) return null
+  if (w.usedPct != null) {
+    const n = Number(w.usedPct)
+    if (isFinite(n)) return Math.max(0, Math.min(100, 100 - n))
+  }
+  if (w.remaining != null && w.limit != null) {
+    const rem = Number(w.remaining), lim = Number(w.limit)
+    if (isFinite(rem) && isFinite(lim) && lim > 0) return Math.max(0, Math.min(100, rem / lim * 100))
+  }
+  return null
+}
+
+function windowUsedPct(w) {
+  if (w && w.usedPct != null) {
+    const n = Number(w.usedPct)
+    if (isFinite(n)) return Math.max(0, Math.min(100, n))
+  }
+  const rem = windowRemainingPct(w)
+  return rem == null ? null : Math.max(0, 100 - rem)
+}
+
+// 窗口周期：按月窗口用「重置时刻往前一个月」，其余按固定 7 天 / 5 小时。
+function windowPeriodOf(w) {
+  const text = String((w && w.key) || '') + ' ' + String((w && w.label) || '')
+  if (/month|本月|近一月|月用量/i.test(text)) return 'month'
+  if (/week|本周|7\s*天|7d|一周/i.test(text)) return 7 * TOKEN_DAY_MS
+  if (/rolling|5\s*小时|5h/i.test(text)) return 5 * TOKEN_HOUR_MS
+  return null
+}
+
+// 按窗口已过时间比例线性外推周期末已用百分比（已过重置点 / 刚开始不足 2% 时不出数）。
+function windowForecastPct(w, usedPct, now) {
+  if (usedPct == null) return null
+  const endD = toDate(w && w.resetsAt)
+  const period = windowPeriodOf(w)
+  if (!endD || period == null) return null
+  const end = endD.getTime()
+  let start
+  if (period === 'month') { const d = new Date(end); d.setMonth(d.getMonth() - 1); start = d.getTime() }
+  else start = end - period
+  const span = end - start
+  const at = now == null ? Date.now() : now
+  if (!(span > 0) || at >= end) return null
+  const frac = (at - start) / span
+  if (!(frac > 0.02)) return null
+  return Math.max(0, Math.round(usedPct / frac))
+}
+
+function poolDisplayName(p) {
+  const s = String((p && p.label) == null ? '' : p.label).replace(/\s*[（(].*$/, '').trim()
+  return s || String((p && p.id) || '')
+}
+
+// 每池取剩余百分比最低的窗口（最紧）显示剩余额度；预测优先该池的月度窗口，其次最长周期窗口。
+function poolQuotaSummary(pools, now) {
+  const tightest = []
+  const forecasts = []
+  for (const p of (Array.isArray(pools) ? pools : [])) {
+    if (!p) continue
+    const name = poolDisplayName(p)
+    let best = null
+    let fc = null
+    for (const m of (Array.isArray(p.members) ? p.members : [])) {
+      const u = m && m.usage
+      if (!u || u.status !== 'ok') continue
+      for (const w of (Array.isArray(u.windows) ? u.windows : [])) {
+        const remPct = windowRemainingPct(w)
+        if (remPct == null) continue
+        const usedPct = windowUsedPct(w)
+        if (!best || remPct < best.remPct) {
+          best = { poolId: p.id, poolName: name, memberId: m.id, windowKey: w.key, windowLabel: w.label || w.key || '', remPct, usedPct, remaining: w.remaining, limit: w.limit, unit: w.unit, resetsAt: w.resetsAt }
+        }
+        const period = windowPeriodOf(w)
+        if (period == null) continue
+        const rank = period === 'month' ? 3 : period >= 7 * TOKEN_DAY_MS ? 2 : 1
+        const cand = { rank, usedPct: usedPct == null ? 0 : usedPct, w, memberId: m.id, windowKey: w.key, windowLabel: w.label || w.key || '', resetsAt: w.resetsAt }
+        if (!fc || cand.rank > fc.rank || (cand.rank === fc.rank && cand.usedPct > fc.usedPct)) fc = cand
+      }
+    }
+    if (best) tightest.push(best)
+    if (fc) {
+      const forecastPct = windowForecastPct(fc.w, fc.usedPct, now)
+      if (forecastPct != null) forecasts.push({ poolId: p.id, poolName: name, memberId: fc.memberId, windowKey: fc.windowKey, windowLabel: fc.windowLabel, usedPct: fc.usedPct, forecastPct, resetsAt: fc.resetsAt })
+    }
+  }
+  return { tightest, forecasts }
+}
+
+function quotaChip(item, kind) {
+  const forecast = kind === 'forecast'
+  const pct = forecast ? item.forecastPct : item.remPct
+  const tone = forecast ? (pct > 100 ? 'err' : pct >= 85 ? 'warn' : 'ok') : usageTone(pct)
+  const resetD = toDate(item.resetsAt)
+  const resetText = resetD ? '，重置 ' + resetD.toLocaleString('zh-CN') : ''
+  const title = forecast
+    ? item.poolName + ' · ' + item.memberId + ' · ' + item.windowLabel + '：当前已用 ' + Math.round(item.usedPct) + '%，按窗口已过时间外推到重置时预计消耗 ' + item.forecastPct + '%' + resetText
+    : item.poolName + ' · ' + item.memberId + ' · ' + item.windowLabel + '：已用 ' + Math.round(item.usedPct) + '%，剩余 ' + Math.round(item.remPct) + '%' + resetText
+  const kids = [
+    h('span', { key: 'name', className: 'kp-chip-name' }, item.poolName),
+    h('span', { key: 'win', className: 'kp-chip-win' }, item.windowLabel),
+    h('span', { key: 'pct', className: 'kp-chip-pct', 'data-tone': tone }, (forecast ? '预计 ' : '剩余 ') + Math.round(pct) + '%'),
+  ]
+  if (!forecast && item.remaining != null && item.limit != null) {
+    kids.push(h('span', { key: 'amt', className: 'kp-chip-amt' }, fmtAmount(item.remaining) + ' / ' + fmtAmount(item.limit) + (item.unit ? ' ' + item.unit : '')))
+  }
+  return h('span', { key: item.poolId + ':' + item.windowKey, className: 'kp-chip', title }, kids)
+}
+
+function UsageOverview({ snap, pools }) {
+  const usage = snap && snap.usageSummary && typeof snap.usageSummary === 'object' ? snap.usageSummary : null
+  const quota = poolQuotaSummary(pools, Date.now())
+  const kpis = [
+    { key: 'hour', label: '本小时用量', value: usage ? usage.hour : null, hint: '当前整点起累计的输入+输出 tokens' },
+    { key: 'prevHour', label: '上小时用量', value: usage ? usage.prevHour : null, hint: '上一个整点小时累计的输入+输出 tokens' },
+    { key: 'today', label: '本日用量', value: usage ? usage.today : null, hint: '今日 00:00 起累计的输入+输出 tokens' },
+    { key: 'todayForecast', label: '本日预计用量', value: usage ? usage.todayForecast : null, hint: '按今日已过时间线性外推：本日用量 × 24 小时 / 已过时间' },
+    { key: 'yesterday', label: '昨日用量', value: usage ? usage.yesterday : null, hint: '昨日 00:00–24:00 累计的输入+输出 tokens' },
+  ]
+  return h('section', { className: 'kp-overview', 'aria-label': '用量总览' },
+    h('div', { className: 'kp-ov-head' },
+      h('span', { className: 'kp-ov-title' }, '用量总览'),
+      h('span', { className: 'kp-ov-note' }, usage ? 'tokens · 输入 + 输出' : 'auto-router 未提供 usageSummary（需要更新 auto-router）')),
+    h('div', { className: 'kp-ov-kpis' },
+      kpis.map((k) => h('div', { key: k.key, className: 'kp-kpi' },
+        h('div', { className: 'kp-kpi-label' }, k.label),
+        h('div', { className: 'kp-kpi-value', title: k.value == null ? k.hint : Number(k.value).toLocaleString('en-US') + ' tokens — ' + k.hint }, fmtTokens(k.value))))),
+    h('div', { className: 'kp-ov-quota' },
+      h('div', { className: 'kp-ov-quota-row' },
+        h('span', { className: 'kp-ov-quota-label' }, '剩余额度'),
+        quota.tightest.length > 0
+          ? h('div', { className: 'kp-ov-chips' }, quota.tightest.map((it) => quotaChip(it, 'tight')))
+          : h('span', { className: 'kp-ov-empty' }, '暂无额度读数')),
+      h('div', { className: 'kp-ov-quota-row' },
+        h('span', { className: 'kp-ov-quota-label' }, '预计本月消耗额度'),
+        quota.forecasts.length > 0
+          ? h('div', { className: 'kp-ov-chips' }, quota.forecasts.map((it) => quotaChip(it, 'forecast')))
+          : h('span', { className: 'kp-ov-empty' }, '暂无可外推的额度窗口'))))
+}
+
 
 function Bar({ value, max, tone, wide }) {
   const pct = Math.max(0, Math.min(100, (value / Math.max(1, max)) * 100))
@@ -389,6 +574,7 @@ function KeyPoolPanel() {
             summary.alerts.map((a) => h('span', { key: a.key, className: 'kp-alert-pill', 'data-tone': a.tone }, a.label))),
           h('span', { className: 'kp-meta-tail' },
             '下次探活 ' + fmtMs(snap.probeInMs) + '后' + (usageAt ? ' · 额度更新 ' + fmtTime(usageAt) : '')))),
+      snap && h(UsageOverview, { snap, pools }),
       err !== null && snap && h('div', { className: 'kp-banner' },
         h('span', { className: 'kp-banner-tag' }, '连接中断'),
         h('span', null, STATUS_ADDR + ' · ' + err + ' · 当前显示 ' + fmtTime(snap.at) + ' 的快照，每 3 秒自动重试')),
@@ -441,5 +627,5 @@ function apply(ctx) {
   }
 }
 
-module.exports = { inject: ['slots'], apply }
+module.exports = { inject: ['slots'], apply, __test: { fmtTokens, poolQuotaSummary, windowForecastPct, windowRemainingPct } }
 return module.exports; } });
