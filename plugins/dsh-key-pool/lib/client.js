@@ -262,16 +262,30 @@ function fmtMoney(b) {
 const TOKEN_HOUR_MS = 3600000
 const TOKEN_DAY_MS = 86400000
 
+const TOKEN_BILLION = 1000000000
+
+function trimZeros(s) {
+  return s.indexOf('.') >= 0 ? s.replace(/0+$/, '').replace(/\.$/, '') : s
+}
+
+// 所有 token 用量统一按 B（十亿 tokens）显示；<0.001 B 时多留几位小数，避免小用量被舍入成 0 B。
 function fmtTokens(n) {
   if (n == null || !isFinite(Number(n))) return '—'
-  const v = Math.max(0, Math.round(Number(n)))
-  if (v < 10000) return v.toLocaleString('en-US')
-  if (v < 100000000) {
-    const w = v / 10000
-    return (w >= 1000 ? Math.round(w).toLocaleString('en-US') : w.toFixed(w >= 100 ? 0 : 1).replace(/\.0$/, '')) + ' 万'
-  }
-  const y = v / 100000000
-  return (y >= 100 ? Math.round(y).toLocaleString('en-US') : y.toFixed(y >= 10 ? 1 : 2).replace(/\.?0+$/, '')) + ' 亿'
+  const count = Math.max(0, Number(n))
+  if (count === 0) return '0 B'
+  const v = count / TOKEN_BILLION
+  if (v >= 100) return Math.round(v).toLocaleString('en-US') + ' B'
+  if (v >= 0.001) return trimZeros(v.toFixed(3)) + ' B'
+  if (v >= 0.000001) return trimZeros(v.toFixed(6)) + ' B'
+  return trimZeros(v.toFixed(9)) + ' B'
+}
+
+// 悬停用精确值：保留到单个 token 精度（1e-9 B）。
+function fmtTokensExact(n) {
+  if (n == null || !isFinite(Number(n))) return '—'
+  const count = Math.max(0, Number(n))
+  if (count === 0) return '0 B'
+  return trimZeros((count / TOKEN_BILLION).toFixed(9)) + ' B'
 }
 
 // 折线图纵轴上限取 1/2/2.5/5×10^n 的整档，避免把最大值精确顶到图顶。
@@ -408,25 +422,25 @@ function UsageOverview({ snap, pools }) {
   const usage = snap && snap.usageSummary && typeof snap.usageSummary === 'object' ? snap.usageSummary : null
   const quota = poolQuotaSummary(pools, Date.now())
   const kpis = [
-    { key: 'hour', label: '本小时用量', value: usage ? usage.hour : null, hint: '当前整点起累计的输入+输出 tokens' },
-    { key: 'prevHour', label: '上小时用量', value: usage ? usage.prevHour : null, hint: '上一个整点小时累计的输入+输出 tokens' },
-    { key: 'today', label: '本日用量', value: usage ? usage.today : null, hint: '今日 00:00 起累计的输入+输出 tokens' },
+    { key: 'hour', label: '本小时用量', value: usage ? usage.hour : null, hint: '当前整点起累计的输入+输出 token' },
+    { key: 'prevHour', label: '上小时用量', value: usage ? usage.prevHour : null, hint: '上一个整点小时累计的输入+输出 token' },
+    { key: 'today', label: '本日用量', value: usage ? usage.today : null, hint: '今日 00:00 起累计的输入+输出 token' },
     { key: 'todayForecast', label: '本日预计用量', value: usage ? usage.todayForecast : null, hint: '按今日已过时间线性外推：本日用量 × 24 小时 / 已过时间' },
-    { key: 'yesterday', label: '昨日用量', value: usage ? usage.yesterday : null, hint: '昨日 00:00–24:00 累计的输入+输出 tokens' },
-    { key: 'month', label: '本月用量', value: usage ? usage.month : null, hint: '本月 1 日 00:00 起累计的输入+输出 tokens' },
-    { key: 'prevMonth', label: '上月用量', value: usage ? usage.prevMonth : null, hint: usage && usage.prevMonth == null ? '开始统计于 ' + fmtDateTime(usage.trackingSince) + '，未覆盖上个完整自然月' : '上个自然月 1 日–月末累计的输入+输出 tokens' },
+    { key: 'yesterday', label: '昨日用量', value: usage ? usage.yesterday : null, hint: '昨日 00:00–24:00 累计的输入+输出 token' },
+    { key: 'month', label: '本月用量', value: usage ? usage.month : null, hint: '本月 1 日 00:00 起累计的输入+输出 token' },
+    { key: 'prevMonth', label: '上月用量', value: usage ? usage.prevMonth : null, hint: usage && usage.prevMonth == null ? '开始统计于 ' + fmtDateTime(usage.trackingSince) + '，未覆盖上个完整自然月' : '上个自然月 1 日–月末累计的输入+输出 token' },
     { key: 'monthForecast', label: '预计本月总用量', value: usage ? usage.monthForecast : null, hint: '按本月已过时间线性外推：本月用量 × 当月总时长 / 已过时间' },
   ]
   return h('section', { className: 'kp-overview', 'aria-label': '用量总览' },
     h('div', { className: 'kp-ov-head' },
       h('span', { className: 'kp-ov-title' }, '用量总览'),
       h('span', { className: 'kp-ov-note' }, usage
-        ? 'tokens · 输入 + 输出' + (usage.trackingSince ? ' · 统计自 ' + fmtDateTime(usage.trackingSince) : '')
+        ? '单位 B · 输入 + 输出' + (usage.trackingSince ? ' · 统计自 ' + fmtDateTime(usage.trackingSince) : '')
         : 'auto-router 未提供 usageSummary（需要更新 auto-router）')),
     h('div', { className: 'kp-ov-kpis' },
       kpis.map((k) => h('div', { key: k.key, className: 'kp-kpi' },
         h('div', { className: 'kp-kpi-label' }, k.label),
-        h('div', { className: 'kp-kpi-value', title: k.value == null ? k.hint : Number(k.value).toLocaleString('en-US') + ' tokens — ' + k.hint }, fmtTokens(k.value))))),
+        h('div', { className: 'kp-kpi-value', title: k.value == null ? k.hint : fmtTokensExact(k.value) + ' — ' + k.hint }, fmtTokens(k.value))))),
     h(DailyUsageChart, { usage }),
     h('div', { className: 'kp-ov-quota' },
       h('div', { className: 'kp-ov-quota-row' },
@@ -479,13 +493,16 @@ function DailyUsageChart({ usage }) {
     body = h('div', { className: 'kp-chart-empty' }, hasUsageData ? '近 30 天暂无用量' : '暂无每日用量数据')
   } else {
     const widthUsed = width > 0 ? width : 760
-    const left = widthUsed < 420 ? 46 : 56
     const right = 12
     const top = 12
     const bottom = 24
+    const yMax = niceCeil(rawMax)
+    const tickValues = [0, yMax / 2, yMax]
+    const tickLabels = tickValues.map((v) => fmtTokens(v))
+    const maxTickChars = tickLabels.reduce((m, s) => Math.max(m, String(s).length), 0)
+    const left = Math.min(140, Math.max(widthUsed < 420 ? 46 : 56, Math.ceil(maxTickChars * 6.4) + 14))
     const plotW = Math.max(40, widthUsed - left - right)
     const plotH = CHART_H - top - bottom
-    const yMax = niceCeil(rawMax)
     const n = series.length
     const xAt = (i) => left + (n <= 1 ? plotW / 2 : (i / (n - 1)) * plotW)
     const yAt = (v) => top + (1 - Math.min(1, Math.max(0, v / yMax))) * plotH
@@ -508,11 +525,11 @@ function DailyUsageChart({ usage }) {
         areaChildren.push(h('path', { key: 'area-' + si, className: 'kp-chart-area', d: area }))
       }
     })
-    const ticks = [0, yMax / 2, yMax].map((v, idx) => {
+    const ticks = tickValues.map((v, idx) => {
       const y = yAt(v)
       return h('g', { key: 'tick-' + idx },
         h('line', { x1: left, x2: left + plotW, y1: y, y2: y, className: 'kp-chart-grid' }),
-        h('text', { x: left - 7, y: y + 3.5, textAnchor: 'end', className: 'kp-chart-tick' }, fmtTokens(v)))
+        h('text', { x: left - 7, y: y + 3.5, textAnchor: 'end', className: 'kp-chart-tick' }, tickLabels[idx]))
     })
     const labelCount = widthUsed < 420 ? 3 : 5
     const labelIdx = []
@@ -529,7 +546,7 @@ function DailyUsageChart({ usage }) {
       return h('text', { key: 'x-' + idx, x: xAt(idx), y: CHART_H - 6, textAnchor: anchor, className: 'kp-chart-tick' }, label)
     })
     const hitDots = points.filter(Boolean).map((pt) => h('circle', { key: 'hit-' + pt.i, cx: pt.x, cy: pt.y, r: 7, className: 'kp-chart-hit' },
-      h('title', null, (pt.date || '') + '：' + Number(pt.tokens).toLocaleString('en-US') + ' tokens')))
+      h('title', null, (pt.date || '') + '：' + fmtTokensExact(pt.tokens))))
     const visibleDots = []
     for (const seg of segments) if (seg.length === 1) visibleDots.push(seg[0])
     const lastPoint = points.filter(Boolean).slice(-1)[0]
@@ -540,7 +557,7 @@ function DailyUsageChart({ usage }) {
   return h('section', { className: 'kp-chart-card', 'aria-label': '每日用量曲线' },
     h('div', { className: 'kp-chart-head' },
       h('span', { className: 'kp-chart-title' }, '每日用量曲线'),
-      h('span', { className: 'kp-chart-note' }, '近 30 天 · tokens（输入 + 输出）')),
+      h('span', { className: 'kp-chart-note' }, '近 30 天 · 单位 B（输入 + 输出）')),
     h('div', { className: 'kp-chart-host', ref: hostRef }, body))
 }
 
@@ -774,5 +791,5 @@ function apply(ctx) {
   }
 }
 
-module.exports = { inject: ['slots'], apply, __test: { fmtTokens, poolQuotaSummary, windowForecastPct, windowRemainingPct, niceCeil, chartSeries, UsageOverview, DailyUsageChart } }
+module.exports = { inject: ['slots'], apply, __test: { fmtTokens, fmtTokensExact, poolQuotaSummary, windowForecastPct, windowRemainingPct, niceCeil, chartSeries, UsageOverview, DailyUsageChart } }
 return module.exports; } });
