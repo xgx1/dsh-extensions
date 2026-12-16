@@ -1,0 +1,20 @@
+{
+  "name": "dsh-auto-evolution",
+  "version": "0.1.0",
+  "description": "DSH 夜间自进化（22:00–05:00）：记忆→技能、今日绘图→技能/预处理/PS2(pstool)工具；固定10并发池；侧边栏「自动化观察台」与每日报表；每次提示词注入 PS2(pstool) 工具清单",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": { "default": "./lib/index.js" },
+    "./client": { "default": "./lib/client.js" },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-sidebar"] }
+  },
+  "files": ["lib", "orchestrator", "cordis.patch.yml", "README.md"],
+  "license": "Apache-2.0",
+  "scripts": { "test": "node tests/selftest.cjs && node --test tests/orchestrator.test.mjs" },
+  "peerDependencies": { "react": "~18.3.1" }
+}

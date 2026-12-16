@@ -1,0 +1,6 @@
+# dsh-auto-evolution bundle patch：把插件行插进 web profile 的 roster。
+# host 半边启动只读观察台 HTTP 服务（默认 127.0.0.1:10030），并向 systemPrompt 注入 PS2(pstool) 工具清单；
+# 浏览器半边注册侧边栏「自动化观察台」入口与主面板。
+- insert:
+    - id: dsh-auto-evolution
+      name: 'dsh-auto-evolution'
