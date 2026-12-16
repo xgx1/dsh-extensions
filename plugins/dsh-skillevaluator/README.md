@@ -15,10 +15,12 @@
 
 ## 验证记录（2026-12-16）
 
-- `node --check index.js` 通过。
-- `skillevaluator harness-check ~/.dsh/skills/tdd --harness dsh --harness-profiles ./profiles` → 退出 0，`✓ dsh`、`1 of 1 load`（用真实受管技能验证了 profile 可被加载和求值）。
-- `dsh.yaml` 的规则只覆盖 3 条通用 frontmatter 规则（缺 frontmatter、重复键、tab 缩进）；DSH 的 listing 截断/软链/项目级发现等行为未实测，待补。`verified` 记录为 0.3.0-rc.1 源码检视，不是行为 canary。
-- `quality-check` / `tier1` / `tier2` 的 CLI 参数来自 `--help` 快照，插件测试未逐一实跑（首次 tier1 可能下载 skillspector wheel）。
+- `node --check index.js` 通过；`dsh --profile web --dump-config` 中该插件行无 `config`，即全部取 `resolveConfig` 默认值。
+- `skillevaluator harness-check <技能目录> --harness dsh --harness-profiles ./profiles`：`tdd`、`skills-vote-local`、`darwin-skill` 均退出 0、`✓ dsh loads`。
+- `skillevaluator quality-check <技能目录> -r cli` 退出 0（darwin-skill 82.2/B、skills-vote-local 80.8/B）；加 `--min-score 90` 退出 1（插件回报 `ok=false`）。
+- `skillevaluator tier1 <技能目录> --no-llm -r cli` 参数被 v1.5.0 接受，但本机停在 `[3/11] security`：SkillSpector 由 `uv tool run --from .../skillspector-2.13.7-py3-none-any.whl` 拉起，需联网下载依赖（如 botocore 16.8MiB），本机网络未完成下载，240s 超时（exit 124）。首次运行已自动把 gitleaks 8.30.0 装到 `~/.local/share/skillevaluator/runtimes/gitleaks/8.30.0/`。
+- `skillevaluator tier2 <技能目录> -r cli` 参数被 v1.5.0 接受，但本机不可用：① 目标是符号链接时直接 exit 2（`Tier 2 target root is a symlink or reparse point`），受管技能 `~/.dsh/skills/<name>` 都是软链，需传真实路径；② 真实路径上因未配置 embedding provider 且 uv tool 环境缺 `openai` 包，退出 1（`The 'openai' package is required for similarity checks`）。
+- `dsh.yaml` 规则只覆盖 3 条通用 frontmatter 规则（缺 frontmatter、重复键、tab 缩进）；实测缺 `name`/`description`、非字符串 description、非法技能名、YAML 语法坏掉（例：库内 `add-data` 的描述含未加引号的冒号）都会报 `loads`，但 DSH 源码会把这些技能丢弃，规则待补。BOM 在本机不会导致丢弃（DSH 读取经 TextDecoder 默认去 BOM）。`roots` 已按 `discover.ts` 补上 `.agents/skills` / `~/.agents/skills`。`verified` 记录为 0.3.0-rc.1 源码检视，不是行为 canary。
 
 ## 安装进 profile
 

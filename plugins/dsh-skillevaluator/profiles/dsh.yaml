@@ -2,8 +2,11 @@ harness: dsh
 display_name: DeepSeek Harness (DSH)
 verified: {version: "0.3.0-rc.1", source: "deepseek-harness checkout (skill loader/listing source)", date: 2026-12-16, method: "source inspection; not yet behavioural canary", os: linux}
 roots:
-  project: [.dsh/skills]
-  user: [~/.dsh/skills]
+  # DSH scans only the direct children of each root: <root>/<skill>/SKILL.md and loose <root>/*.md
+  # (deepseek-harness packages/skill/skill-filesystem/src/discover.ts: scanSkillRoots).
+  # ~/.dsh/skills skips its .system child; custom roots come from skill-filesystem customSkillDirs.
+  project: [.dsh/skills, .agents/skills]
+  user: [~/.dsh/skills, ~/.agents/skills]
 rules:
   - {id: DSH-FRONTMATTER-MISSING, when: "frontmatter_missing", effect: not_loaded, outcome: dropped, message: "Skill dropped: without YAML frontmatter there is no name/description to list.", fix: "Add frontmatter with name and description.", confidence: high}
   - {id: DSH-DUPKEYS, when: "frontmatter_duplicate_keys", effect: not_loaded, outcome: dropped, message: "Skill dropped: duplicate frontmatter keys make the YAML ambiguous.", fix: "Remove the duplicate frontmatter key.", confidence: high}
