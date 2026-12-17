@@ -565,6 +565,11 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
       : null
   const selectedTask = filtered.find((x) => x.id === selectedId) ?? tasks.find((x) => x.id === selectedId) ?? null
   const selectedTaskGates = selectedTask ? linkedGatesForTask(selectedTask, tasks, graphs) : []
+  const linkMenuProp = openUrlMenu === undefined || selectedTask === null ? {} : {
+    onLinkContextMenu: (href: string, point: { x: number; y: number }): boolean => (
+      openUrlMenu(href, point, selectedTask.execSessionId ?? selectedTask.projectSessionId ?? selectedTask.globalSessionId)
+    ),
+  }
   const globalSid = selectedTask?.globalSessionId ?? consoleState.global?.sessionId
   const projectSid = selectedTask ? (selectedTask.projectSessionId ?? consoleState.projects[selectedTask.project]?.sessionId) : undefined
   const execSid = selectedTask?.execSessionId
@@ -940,10 +945,18 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                   <h3 className="dsh-taskm-section-title">{t('questionsTitle')}</h3>
                   {selectedTask.questions.map((q) => (
                     <div key={q.id} className="dsh-taskm-q-card" data-question-id={q.id}>
-                      <p className="dsh-taskm-q-text">{q.text}</p>
-                      {q.recommendation ? <div className="dsh-taskm-q-rec">{`${t('recommendation')}: ${q.recommendation}`}</div> : null}
+                      <div className="dsh-taskm-q-text"><MarkdownView text={q.text} {...linkMenuProp} /></div>
+                      {q.recommendation ? (
+                        <div className="dsh-taskm-q-rec">
+                          <span className="dsh-taskm-q-label">{`${t('recommendation')}: `}</span>
+                          <MarkdownView text={q.recommendation} {...linkMenuProp} />
+                        </div>
+                      ) : null}
                       {q.answer ? (
-                        <div className="dsh-taskm-q-rec">{`${t('answeredLabel')}: ${q.answer.text}`}</div>
+                        <div className="dsh-taskm-q-rec">
+                          <span className="dsh-taskm-q-label">{`${t('answeredLabel')}: `}</span>
+                          <MarkdownView text={q.answer.text} {...linkMenuProp} />
+                        </div>
                       ) : (
                         <div className="dsh-taskm-q-reply">
                           <input className="dsh-taskm-input" data-reply-input={q.id} value={replyDrafts[q.id] ?? ''} placeholder={t('replyPlaceholder')} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
@@ -965,11 +978,6 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                 if (allReports.length === 0) return null
                 const latest = allReports[allReports.length - 1]!
                 const older = allReports.slice(0, -1).reverse()
-                const linkMenuProp = openUrlMenu === undefined ? {} : {
-                  onLinkContextMenu: (href: string, point: { x: number; y: number }): boolean => (
-                    openUrlMenu(href, point, selectedTask.execSessionId ?? selectedTask.projectSessionId ?? selectedTask.globalSessionId)
-                  ),
-                }
                 return (
                   <div className="dsh-taskm-section" data-report-section="">
                     <div className="dsh-taskm-report-head">

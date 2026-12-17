@@ -547,7 +547,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
       makeTask({
         id: 't-run', title: 'Running Job', status: 'running', execSessionId: 'sess-exec-1',
         projectSessionId: 'sess-proj-1', globalSessionId: 'sess-glob-1', source: 'webhook',
-        questions: [{ id: 'q1', text: 'Use strict mode?', recommendation: 'Yes, enable strict', at: 100 }],
+        questions: [{ id: 'q1', text: '**Use strict mode?**\n\n- single quotes\n- no semicolons', recommendation: '**Yes**, enable strict', at: 100 }],
       }),
       makeTask({
         id: 't-done', title: 'Finished Job', status: 'done', acknowledged: false, needsReview: true,
@@ -618,6 +618,11 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     expect(container.querySelector('[data-task-id="t-done"] [data-unread-dot="true"]')).not.toBeNull()
     expect(container.textContent).not.toContain('子步骤')
     expect(container.querySelector('[data-task-source="webhook"]')).not.toBeNull()
+    const qCard = container.querySelector('[data-question-id="q1"]')!
+    expect(qCard.querySelector('.dsh-taskm-q-text .dsh-taskm-md strong')?.textContent).toBe('Use strict mode?')
+    expect(qCard.querySelectorAll('.dsh-taskm-q-text .dsh-taskm-md li').map((el) => el.textContent)).toEqual(['single quotes', 'no semicolons'])
+    expect(qCard.querySelector('.dsh-taskm-q-rec .dsh-taskm-md strong')?.textContent).toBe('Yes')
+    expect(qCard.textContent).not.toContain('**Use strict mode?**')
 
     // Clicking single-line dispatch input opens full multi-line DispatchModal, preserves draft on ESC, and dispatches with workspace
     const dispatchInput = container.querySelector('input[data-dispatch-input]')!
@@ -654,7 +659,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     await clickNode(acceptBtn)
     const answerCall = fetchMock.mock.calls.find((c) => c[0] === '/plugins/dsh-task-manager/answer')
     expect(answerCall).toBeDefined()
-    expect(JSON.parse(String((answerCall![1] as RequestInit).body))).toEqual({ taskId: 't-run', questionId: 'q1', text: 'Yes, enable strict' })
+    expect(JSON.parse(String((answerCall![1] as RequestInit).body))).toEqual({ taskId: 't-run', questionId: 'q1', text: '**Yes**, enable strict' })
 
     // Delete on running task -> 409 TASK_RUNNING localized hint
     const deleteBtn = container.querySelector('button[data-action="delete"]')!
@@ -760,6 +765,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
         makeTask({
           id: 't-run', title: '首屏渲染任务', status: 'running', goalId: 'g-ui', batch: '第1批',
           project: '/p/game', directory: '/p/game', execSessionId: 'exec-ui', model: 'nvidia-nim/moonshotai/kimi-k3.1-pro',
+          questions: [{ id: 'gq1', text: '**Choose** branch?\n\n- `main`\n- `dev`', recommendation: 'Use **dev**', at: 20 }],
         }),
       ],
       projects: [],
@@ -815,6 +821,11 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     // Click Goal circle -> opens Goal Tasks modal showing executing task
     await clickNode(container.querySelector('[data-goal-circle="g-ui"]')!)
     expect(container.querySelector('[data-goal-dialog="g-ui"]')?.textContent).toContain('首屏渲染任务')
+    const goalQuestion = container.querySelector('[data-goal-question="gq1"]')!
+    expect(goalQuestion.querySelector('.dsh-taskm-q-text .dsh-taskm-md strong')?.textContent).toBe('Choose')
+    expect(goalQuestion.querySelector('.dsh-taskm-q-text .dsh-taskm-md code')?.textContent).toBe('main')
+    expect(goalQuestion.querySelector('.dsh-taskm-q-rec .dsh-taskm-md strong')?.textContent).toBe('dev')
+    expect(goalQuestion.textContent).not.toContain('**Choose**')
     await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
     expect(container.querySelector('[data-goal-dialog="g-ui"]')).toBeNull()
 
