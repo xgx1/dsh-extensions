@@ -161,7 +161,9 @@ struct CreateTaskBody {
     #[serde(default)]
     skip_test: Option<bool>,
     #[serde(default)]
-    start_now: bool,
+    start_now: Option<bool>,
+    #[serde(default)]
+    draft: bool,
 }
 
 #[derive(Deserialize)]
@@ -219,7 +221,9 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
     let _ = &req.query;
 
     let allowed = match path {
-        "/plugins/dsh-task-manager/state" | "/plugins/dsh-task-manager/context" => "GET",
+        "/plugins/dsh-task-manager/state"
+        | "/plugins/dsh-task-manager/context"
+        | "/plugins/dsh-task-manager/decisions" => "GET",
         "/plugins/dsh-task-manager/dispatch"
         | "/plugins/dsh-task-manager/tasks"
         | "/plugins/dsh-task-manager/start"
@@ -265,6 +269,10 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
             Ok(ctx) => json_response(200, &ctx),
             Err(e) => orch_error_response(e),
         },
+        ("GET", "/plugins/dsh-task-manager/decisions") => match engine.list_decisions(100) {
+            Ok(decisions) => json_response(200, &json!({ "decisions": decisions })),
+            Err(e) => orch_error_response(e),
+        },
         ("POST", "/plugins/dsh-task-manager/dispatch") => {
             let body: DispatchBody = match parse_json_body(&req.body) {
                 Ok(b) => b,
@@ -296,7 +304,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                         depends_on: body.depends_on,
                         model: body.model,
                         skip_test: body.skip_test,
-                        start_now: body.start_now,
+                        start_now: if body.draft { false } else { body.start_now.unwrap_or_else(|| engine.default_start_now()) },
                         source: None,
                     },
                     None,

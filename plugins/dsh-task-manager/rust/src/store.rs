@@ -12,8 +12,8 @@
 //! (`docs`) are dropped cleanly so old tasks are wiped per ADR-0017.
 
 use crate::models::{
-    ConsoleState, ErrorCode, ManagerEntry, ModelRoutingConfig, OrchestratorError, ProjectGraph,
-    Result, SidebarDoneState, TaskRecord, now_ms,
+    AutoDecision, ConsoleState, ErrorCode, ManagerEntry, ModelRoutingConfig, OrchestratorError,
+    ProjectGraph, Result, SidebarDoneState, TaskRecord, now_ms,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -73,6 +73,18 @@ CREATE TABLE IF NOT EXISTS project_graphs (
   body TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS decisions (
+  id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  project TEXT,
+  task_id TEXT,
+  gate_id TEXT,
+  action TEXT NOT NULL,
+  source TEXT NOT NULL,
+  body TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_decisions_at ON decisions(at DESC);
+CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id);
 ";
 
 pub struct Store {
@@ -476,6 +488,67 @@ impl Store {
             .map_err(|e| db_err("mark_trigger_seen", e))?;
         Ok(n > 0)
     }
+
+    // --- Auto Decision Audit (append-only, never blocks task flow) ---
+
+    pub fn append_decision(&self, decision: &AutoDecision) -> Result<()> {
+        let body = serde_json::to_string(decision).map_err(|e| {
+            OrchestratorError::new(ErrorCode::InternalError, format!("serialize decision: {e}"))
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO decisions (id, at, project, task_id, gate_id, action, source, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                decision.id,
+                decision.at,
+                decision.project,
+                decision.task_id,
+                decision.gate_id,
+                decision.action,
+                decision.source,
+                body,
+            ],
+        )
+        .map_err(|e| db_err("append_decision", e))?;
+        Ok(())
+    }
+
+    /// 最近 `limit` 条审计记录（按时间倒序）。
+    pub fn list_decisions(&self, limit: usize) -> Result<Vec<AutoDecision>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT body FROM decisions ORDER BY at DESC, id DESC LIMIT ?1")
+            .map_err(|e| db_err("prepare list_decisions", e))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| db_err("list_decisions", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let body = row.map_err(|e| db_err("list_decisions row", e))?;
+            if let Ok(decision) = serde_json::from_str::<AutoDecision>(&body) {
+                out.push(decision);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_decisions_for_task(&self, task_id: &str, limit: usize) -> Result<Vec<AutoDecision>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT body FROM decisions WHERE task_id = ?1 ORDER BY at DESC, id DESC LIMIT ?2")
+            .map_err(|e| db_err("prepare list_decisions_for_task", e))?;
+        let rows = stmt
+            .query_map(params![task_id, limit as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| db_err("list_decisions_for_task", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let body = row.map_err(|e| db_err("list_decisions_for_task row", e))?;
+            if let Ok(decision) = serde_json::from_str::<AutoDecision>(&body) {
+                out.push(decision);
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn init_v2_schema(conn: &mut Connection) -> Result<()> {
@@ -512,6 +585,7 @@ fn init_v2_schema(conn: &mut Connection) -> Result<()> {
              DROP TABLE IF EXISTS active_turns;\
              DROP TABLE IF EXISTS processed_triggers;\
              DROP TABLE IF EXISTS project_graphs;\
+             DROP TABLE IF EXISTS decisions;\
              DROP TABLE IF EXISTS meta;",
         )
         .map_err(|e| db_err("drop legacy schema", e))?;
@@ -583,6 +657,12 @@ mod tests {
             needs_review: false,
             acknowledged: false,
             auto_retries: 0,
+            needs_attention: false,
+            attention_reason: None,
+            risk_notes: Vec::new(),
+            assumptions: Vec::new(),
+            next_retry_at: None,
+            retry_budget_used: 0,
             questions: vec![],
             report: None,
             reports: Vec::new(),

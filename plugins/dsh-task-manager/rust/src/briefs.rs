@@ -1,8 +1,8 @@
 //! Plain-text / Markdown prompt builders for two-layer managers and execution sessions.
 
 use crate::models::{
-    AcceptanceGate, GoalNode, ManualAcceptanceGuide, TaskQuestion, TaskRecord, TaskReport,
-    WorkspaceBrief,
+    AcceptanceGate, GoalNode, ManualAcceptanceGuide, QuestionAnswer, TaskQuestion, TaskRecord,
+    TaskReport, WorkspaceBrief,
 };
 use std::fmt::Write;
 
@@ -32,7 +32,7 @@ pub fn global_manager_brief(
     out.push_str(
         "\n## 执行要求\n\
         1. 判断该需求归属的项目目录，调用 `task_dispatch` 转交对应项目管理器。\n\
-        2. 若无法从需求中确定目标项目，请直接向用户确认，不要猜测目录。\n",
+        2. 能从需求与工作区列表判断归属时直接调用 `task_dispatch`；确有多种可能时按最匹配的目录派发并在说明里写明假设，不要停下来等用户确认；仅当需求会触及不可逆操作（删除数据、改生产配置、对外发布、凭据或金钱）时才用 `task_question` 传 `safety` 等人工。\n",
     );
     out
 }
@@ -62,7 +62,7 @@ pub fn project_manager_brief(task: &TaskRecord, reused: bool) -> String {
         2. 用 `task_refactor` 自主重构项目编排图（若发现系统自动生成的 `goal-auto-*` / `gate-auto-accept` 占位节点，可直接用正式功能目标圆圈与软/硬验收圈替换，引擎会自动清理空占位节点）：按功能点合并去重、梳理先后依赖、重排插队顺序并拆分为多执行会话；重构后引擎会自动按依赖链拉起就绪任务。\n\
         3. 代码任务默认走「开发 ↔ 更高一档模型测试 → 验收圈冒烟与人工测试文档」闭环；仅纯文档/配置改动可对任务传 `skipTest: true`，仅免人工验收的门控可传 `skipAcceptance: true`。\n\
         4. 任务与目标标题只写事项本身，不要在标题里追加「（已完成）」「（进行中）」等状态文字（界面会自动展示实时状态徽章）。\n\
-        5. 仅当需求本身存在歧义或冲突时，调用 `task_question`（阻塞问题传 `blocking: true`）挂在卡片上向用户确认。\n",
+        5. 调度核心默认按自治等级自动推进：有歧义时自行选择折中方案并在任务内容/汇报里写明假设，不要停下等用户；确需人工只有两类——(a) 不可逆/安全门（删除数据、改动生产配置、对外发布、凭据、金钱）：`task_question` 传 `safety: \"irreversible\"|\"data-loss\"|\"credentials\"|\"production\"|\"external\"|\"money\"` 且 `blocking: true`，系统不会自动答复；(b) 普通问题：登记时给出 `recommendation`、`defaultAnswer` 或带 `options[].isDefault` 的选项，系统会按默认自动答复并记录，不会阻塞任务。\n",
     );
     out
 }
@@ -99,7 +99,7 @@ pub fn execution_brief(task: &TaskRecord, is_retry: bool) -> String {
         out,
         "## 约束与交付要求\n\
         1. 多步骤拆解与进度请使用官方 `@deepseek-ai/dsh-timeline` 工具管理；任务台只维护任务清单。\n\
-        2. 遇需用户决策的问题调用 `task_question` 挂在卡片上；若问题导致当前及后续依赖无法继续，传 `blocking: true` 暂停当前与下游链条等待用户回复。\n\
+        2. 不要停下来等用户：遇到需要决定的点时自行按最保守可行方案推进，并把假设写进汇报。确有不可逆操作（删除数据、改生产配置、对外发布、凭据、金钱）时调用 `task_question` 并传 `safety: \"irreversible\"|\"data-loss\"|\"credentials\"|\"production\"|\"external\"|\"money\"`（系统只对安全门等人工）；普通问题请带 `recommendation` / `defaultAnswer` / 带 `isDefault` 的 `options`，系统会按默认自动答复并继续，不阻塞。\n\
         3. 全部完成后必须调用 `task_report`（`taskId: \"{}\"`, `status: \"done\" | \"failed\"`）提交 Markdown 汇报（含改动文件、实现要点、已做自检与未做项）；{}本工具支持多次/再次汇报，每次响应返工后都必须再次调用 `task_report`。\n\
         4. 若在 worktree 分支工作，严禁自动 `git merge` 到主分支。",
         task.id,
@@ -126,6 +126,63 @@ pub fn question_answer_brief(task: &TaskRecord, question: &TaskQuestion, answer_
     )
 }
 
+/// Auto-answer handoff delivered when the engine answers a task question on the user's behalf.
+pub fn auto_answer_brief(task: &TaskRecord, question: &TaskQuestion, answer: &QuestionAnswer) -> String {
+    format!(
+        "# 系统已自动答复任务问题（{}）\n\n\
+        - 任务 ID：`{}`\n\
+        - 标题：{}\n\
+        - 问题 ID：`{}`\n\
+        - 原问题：{}\n\n\
+        ## 自动采用的答案\n{}\n\n\
+        这是按自治等级自动做出的默认决策（来源：{}），用户之后仍可覆盖该答案。请直接依据上述答案继续推进，不要停下来等待用户回复。",
+        question.id,
+        task.id,
+        task.title,
+        question.id,
+        question.text,
+        answer.text,
+        answer.source.as_str()
+    )
+}
+
+/// Attention queue notification delivered to the project manager (non-blocking).
+pub fn attention_brief(project: &str, items: &[String]) -> String {
+    let mut out = format!("# 需关注事项（自动编排，非阻塞）\n\n- 项目目录：`{project}`\n\n");
+    for item in items {
+        let _ = writeln!(out, "- {item}");
+    }
+    out.push_str(
+        "\n## 处理要求\n\
+        1. 这些事项由调度核心自动决策后标记为需人工关注（needsAttention），任务流程不会被阻塞。\n\
+        2. 请用 `task_list` 查看对应任务/验收圈，能自行修复的按最保守方案处理并更新汇报；确属不可逆或需用户拍板的，才用 `task_question` 传 `safety` 等人工。\n",
+    );
+    out
+}
+
+/// Manager notification when a gate is auto-accepted under the autonomy policy.
+pub fn acceptance_auto_accepted_pm_brief(
+    project: &str,
+    gate: &AcceptanceGate,
+    guide: Option<&ManualAcceptanceGuide>,
+    review_window_until: Option<i64>,
+) -> String {
+    let window = review_window_until
+        .map(|t| format!("复议窗口截止：{t}（毫秒时间戳），窗口内用户可打回覆写。"))
+        .unwrap_or_else(|| "未保留复议窗口。".to_string());
+    let features = guide
+        .map(|g| g.features.iter().map(|f| format!("- {}", f.name)).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    format!(
+        "# 验收圈已自动接受\n\n\
+        - 项目目录：`{project}`\n\
+        - 验收圈：`{}` · {}\n\
+        - {window}\n\n\
+        验收会话已提交冒烟与人工测试文档，调度核心按自治等级自动接受并放行下游（记录在审计中）。\n\n\
+        ## 功能点\n{}",
+        gate.id, gate.title, features
+    )
+}
 /// Summary notification sent to the project manager when an execution session submits a report.
 pub fn report_notification_brief(task: &TaskRecord, report: &TaskReport) -> String {
     let mut out = format!(
@@ -462,6 +519,12 @@ mod tests {
             needs_review: true,
             acknowledged: false,
             auto_retries: 0,
+            needs_attention: false,
+            attention_reason: None,
+            risk_notes: Vec::new(),
+            assumptions: Vec::new(),
+            next_retry_at: None,
+            retry_budget_used: 0,
             questions: vec![TaskQuestion {
                 id: "q-1".into(),
                 text: "是否保留旧接口？".into(),
@@ -471,7 +534,13 @@ mod tests {
                 answer: Some(QuestionAnswer {
                     text: "删除旧接口".into(),
                     at: 200,
+                    source: crate::models::AnswerSource::User,
+                    overridden_from: None,
                 }),
+                safety: None,
+                default_answer: None,
+                options: Vec::new(),
+                deadline_at: None,
             }],
             report: None,
             reports: Vec::new(),
@@ -522,5 +591,58 @@ mod tests {
         assert!(notif.contains("task-12345678"));
         assert!(notif.contains("全部测试通过"));
         assert!(notif.contains("cargo test: 42 passed"));
+    }
+
+    #[test]
+    fn autonomy_briefs_carry_defaults_safety_and_attention() {
+        let task = sample_task();
+        let pm = project_manager_brief(&task, false);
+        assert!(pm.contains("safety"), "manager brief should explain safety gates");
+        assert!(pm.contains("defaultAnswer"));
+        let exec = execution_brief(&task, false);
+        assert!(exec.contains("不要停下来等用户"), "exec brief should forbid waiting");
+        assert!(exec.contains("recommendation"));
+        assert!(exec.contains("irreversible"));
+
+        let auto = crate::models::QuestionAnswer::auto(
+            "按推荐：删除旧接口",
+            300,
+            crate::models::AnswerSource::Recommendation,
+        );
+        let brief = auto_answer_brief(&task, &task.questions[0], &auto);
+        assert!(brief.contains("自动答复"));
+        assert!(brief.contains("recommendation"));
+        assert!(brief.contains("删除旧接口"));
+
+        let att = attention_brief("/p", &["task-x 重试预算耗尽".to_string()]);
+        assert!(att.contains("needsAttention"));
+        assert!(att.contains("task-x"));
+
+        let gate = AcceptanceGate {
+            id: "gate-1".into(),
+            title: "阶段验收".into(),
+            goal_ids: vec!["g1".into()],
+            blocking: true,
+            decisions: std::collections::BTreeMap::new(),
+            order: 1,
+            acceptance_session_id: None,
+            acceptance_model: None,
+            acceptance_state: crate::models::AcceptanceState::ReadyForHuman,
+            acceptance_round: 0,
+            acceptance_nudge_count: 0,
+            acceptance_auto_retries: 0,
+            acceptance_last_note: None,
+            manual_guide: None,
+            skip_acceptance: false,
+            auto_accept: true,
+            review_window_until: Some(1234),
+            risk_notes: Vec::new(),
+            safety_sensitive: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let auto_gate = acceptance_auto_accepted_pm_brief("/p", &gate, None, gate.review_window_until);
+        assert!(auto_gate.contains("自动接受"));
+        assert!(auto_gate.contains("1234"));
     }
 }

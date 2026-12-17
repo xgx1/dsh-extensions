@@ -23,6 +23,8 @@ pub fn is_auto_only_graph(graph: &ProjectGraph) -> bool {
 /// - Every task without a valid `goal_id` receives a deterministic `goal-auto-*` node.
 /// - Already-active/finished tasks start `finalized = true`; unstarted `queued` tasks stay
 ///   `finalized = false` so `reconcile` never unexpectedly auto-starts manual `startNow: false` cards.
+/// - When `auto_finalize` is true (autonomy L2+), pure-queued auto-goals are finalized immediately
+///   too (S10：草稿目标自动定型), so the scheduler no longer stalls behind draft goals.
 /// - Task-level `depends_on` edges are projected onto auto-goals whenever acyclic.
 /// - When no acceptance gate exists yet, a soft `gate-auto-accept` ("阶段验收") is added covering all goals.
 /// - Empty `goal-auto-*` nodes (whose tasks were deleted) are pruned automatically.
@@ -32,6 +34,7 @@ pub fn sync_graph_with_tasks(
     existing: Option<ProjectGraph>,
     tasks: &[TaskRecord],
     now: i64,
+    auto_finalize: bool,
 ) -> Option<(ProjectGraph, Vec<(String, String)>)> {
     if tasks.is_empty() {
         return None;
@@ -92,7 +95,7 @@ pub fn sync_graph_with_tasks(
         if let Some(existing_gid) = task_to_goal.get(&t.id) {
             // Promote draft auto-goal to finalized once its task is no longer queued.
             if existing_gid.starts_with(AUTO_GOAL_PREFIX)
-                && t.status != Status::Queued
+                && (auto_finalize || t.status != Status::Queued)
                 && let Some(g) = graph.goals.iter_mut().find(|g| g.id == *existing_gid)
                 && !g.finalized
             {
@@ -117,7 +120,7 @@ pub fn sync_graph_with_tasks(
             description: None,
             batch: t.batch.clone(),
             depends_on: Vec::new(),
-            finalized: t.status != Status::Queued,
+            finalized: auto_finalize || t.status != Status::Queued,
             paused: t.status == Status::Paused,
             pause_reason: t.pause_reason.clone(),
             order: next_order,
@@ -180,6 +183,10 @@ pub fn sync_graph_with_tasks(
             acceptance_last_note: None,
             manual_guide: None,
             skip_acceptance: false,
+            auto_accept: true,
+            review_window_until: None,
+            risk_notes: Vec::new(),
+            safety_sensitive: false,
             created_at: now,
             updated_at: now,
         });
@@ -707,6 +714,12 @@ mod tests {
             needs_review: false,
             acknowledged: false,
             auto_retries: 0,
+            needs_attention: false,
+            attention_reason: None,
+            risk_notes: Vec::new(),
+            assumptions: Vec::new(),
+            next_retry_at: None,
+            retry_budget_used: 0,
             questions: Vec::new(),
             report: None,
             reports: Vec::new(),
@@ -744,6 +757,10 @@ mod tests {
                 acceptance_last_note: None,
                 manual_guide: None,
                 skip_acceptance: false,
+                auto_accept: true,
+                review_window_until: None,
+                risk_notes: Vec::new(),
+                safety_sensitive: false,
                 created_at: 1,
                 updated_at: 1,
             }],
@@ -780,6 +797,10 @@ mod tests {
             blocking: true,
             at: 1,
             answer: None,
+            safety: None,
+            default_answer: None,
+            options: Vec::new(),
+            deadline_at: None,
         });
         let t2 = mk_task("t2", Some("g2"), Status::Queued, &[]);
         let t3 = mk_task("t3", Some("g3"), Status::Queued, &[]);
@@ -810,6 +831,10 @@ mod tests {
             acceptance_last_note: None,
             manual_guide: None,
             skip_acceptance: false,
+            auto_accept: true,
+            review_window_until: None,
+            risk_notes: Vec::new(),
+            safety_sensitive: false,
             created_at: 1,
             updated_at: 1,
         };
@@ -834,6 +859,8 @@ mod tests {
                 verdict: GateVerdict::Accepted,
                 note: None,
                 at: 2,
+                source: Some("user".into()),
+                approved_by: Some("test".into()),
             },
         );
         let accepted = ProjectGraph {
@@ -866,7 +893,7 @@ mod tests {
         t3.created_at = 30;
         let mut tasks = vec![t1, t2, t3];
 
-        let (graph, updates) = sync_graph_with_tasks("/p", None, &tasks, 100).expect("must generate");
+        let (graph, updates) = sync_graph_with_tasks("/p", None, &tasks, 100, false).expect("must generate");
         assert!(is_auto_only_graph(&graph));
         assert_eq!(graph.goals.len(), 3);
         assert_eq!(graph.gates.len(), 1);
@@ -884,11 +911,11 @@ mod tests {
                 t.goal_id = Some(gid);
             }
         }
-        assert!(sync_graph_with_tasks("/p", Some(graph.clone()), &tasks, 200).is_none());
+        assert!(sync_graph_with_tasks("/p", Some(graph.clone()), &tasks, 200, false).is_none());
 
         // Deleting t3 prunes its auto-goal and removes it from the auto-gate
         tasks.retain(|t| t.id != "cccccccc-3333");
-        let (pruned, updates2) = sync_graph_with_tasks("/p", Some(graph), &tasks, 300).expect("must prune");
+        let (pruned, updates2) = sync_graph_with_tasks("/p", Some(graph), &tasks, 300, false).expect("must prune");
         assert!(updates2.is_empty());
         assert_eq!(pruned.goals.len(), 2);
         assert_eq!(pruned.gates[0].goal_ids.len(), 2);
@@ -914,5 +941,29 @@ mod tests {
             .map(|g| g.id.as_str())
             .collect();
         assert_eq!(ready, vec!["g-ready"]);
+    }
+
+    #[test]
+    fn sync_graph_with_tasks_auto_finalize_promotes_queued_draft_goals() {
+        let mut t1 = mk_task("dddddddd-4444", None, Status::Queued, &[]);
+        t1.created_at = 10;
+        let mut tasks = vec![t1];
+
+        // L0 fallback: pure-queued auto goals stay draft.
+        let (draft_graph, updates) = sync_graph_with_tasks("/p", None, &tasks, 100, false).expect("generate");
+        assert!(!draft_graph.goals[0].finalized);
+        for (tid, gid) in &updates {
+            if let Some(t) = tasks.iter_mut().find(|x| x.id == *tid) {
+                t.goal_id = Some(gid.clone());
+            }
+        }
+
+        // L2 auto-finalize: the same queued task's auto goal becomes finalized immediately.
+        let (finalized, updates2) = sync_graph_with_tasks("/p", Some(draft_graph), &tasks, 200, true).expect("promote");
+        assert!(updates2.is_empty());
+        assert!(finalized.goals[0].finalized);
+        // select_ready_tasks now sees the queued task as runnable behind a finalized goal.
+        let ready = select_ready_tasks(Some(&finalized), &tasks, 3);
+        assert_eq!(ready, vec!["dddddddd-4444"]);
     }
 }
