@@ -48,15 +48,29 @@ async function main() {
     run: { id: 'demo-run', date: '2026-12-16', status: 'running', trigger: 'timer', startedAt: new Date().toISOString() },
     lines: { memory: { status: 'running', poolSize: 10, totals: { processed: 3 }, message: '判定中' }, drawing: { status: 'done', poolSize: 10, totals: { discovered: 2, callsDone: 10 }, message: '10 路完成' } },
     tasks: [{ id: 'mem-001', line: 'memory', status: 'running', title: '记忆判定：rule.md', startedAt: new Date().toISOString() }, { id: 'draw-01', line: 'drawing', status: 'done', title: '绘图分析' }],
-    outputs: [{ kind: 'skill', line: 'memory', title: 'demo-skill', detail: '个人技能', at: new Date().toISOString() }, { kind: 'toolchain', line: 'drawing', title: 'pstool demo', detail: '提案' }],
+    outputs: [
+      { kind: 'staged', line: 'memory', title: 'demo-staged', detail: '待审/限额 · 质量 85 ← user/memories/demo.md', path: '/tmp/staging/demo-staged/SKILL.md', source: 'user/memories/demo.md', quality: 85, at: new Date().toISOString() },
+      { kind: 'skill', line: 'memory', title: 'demo-skill', detail: '个人技能', at: new Date().toISOString() },
+      { kind: 'toolchain', line: 'drawing', title: 'pstool demo', detail: '提案' },
+    ],
     stats: { llmCalls: 13, llmOk: 13, llmFailed: 0, maxInFlight: 20 },
     report: { latest: { date: '2026-12-16', path: path.join(tmp, 'reports', '2026-12-16.md'), generatedAt: new Date().toISOString() } },
   }))
+  // 候审/已发布技能登记表里的描述与范围应补进产出条目（供观察台显示摘要与徽章）
+  fs.writeFileSync(path.join(tmp, 'staged-skills.json'), JSON.stringify({ items: { 'demo-staged': { description: '演示待审草稿描述', scope: 'generic', projectPath: null } } }))
+  fs.writeFileSync(path.join(tmp, 'generated-skills.json'), JSON.stringify({ skills: { 'demo-skill': { description: '演示已发布描述', scope: 'project', projectPath: '/proj/demo' } } }))
   const snap = obs.collectObservatory({ stateDir: tmp })
   assert.equal(snap.run.id, 'demo-run')
   assert.equal(snap.tasks.active.length, 1)
   assert.equal(snap.tasks.counts.running, 1)
-  assert.equal(snap.outputs.length, 2)
+  assert.equal(snap.outputs.length, 3)
+  const stagedOut = snap.outputs.find((o) => o.kind === 'staged')
+  assert.equal(stagedOut.description, '演示待审草稿描述')
+  assert.equal(stagedOut.scope, 'generic')
+  const skillOut = snap.outputs.find((o) => o.kind === 'skill')
+  assert.equal(skillOut.description, '演示已发布描述')
+  assert.equal(skillOut.scope, 'project')
+  assert.equal(skillOut.projectPath, '/proj/demo')
   assert.match(snap.report.markdown, /自进化日报/)
   assert.ok(snap.report.reports.some((r) => r.date === '2026-12-16'))
   assert.ok(snap.ps2.names.includes('asset'))
@@ -99,9 +113,89 @@ async function main() {
   assert.match(client, /sidebar\.panellist/)
   assert.match(client, /'自动化观察台'/)
   assert.match(client, /name: 'main', key: PANEL_ID/)
-  assert.match(client, /module\.exports = \{ inject: \['slots'\], apply \}/)
+  assert.match(client, /module\.exports = \{\s*inject: \['slots'\],\s*apply,/)
   // 用最小 vm 校验收敛（括号/引号平衡）
   new Function(client.replace('window.__ModuleLoader__.load', 'void ((x) => x)'))
+
+  // client bundle 装载：模块契约、slot 注册、样式令牌、聚合与日报解析 helper
+  const fakeReact = {
+    createElement: (type, props, ...kids) => ({ type, props, kids }),
+    useState: (v) => [v, () => {}],
+    useEffect: () => {},
+    useCallback: (f) => f,
+    useRef: (v) => ({ current: v }),
+  }
+  const appended = []
+  const styleEl = { textContent: '', attrs: {}, setAttribute(k, v) { this.attrs[k] = v } }
+  global.document = {
+    head: { querySelector: () => null, appendChild: (el) => { appended.push(el) } },
+    createElement: () => styleEl,
+  }
+  let loaded = null
+  global.window = { __ModuleLoader__: { load: ({ id, factory }) => { loaded = { id, exports: factory((n) => (n === 'react' ? fakeReact : {})) } } } }
+  require(path.join(root, 'lib', 'client.js'))
+  assert.equal(loaded.id, 'dsh-auto-evolution')
+  assert.deepEqual(loaded.exports.inject, ['slots'])
+  assert.equal(typeof loaded.exports.apply, 'function')
+  assert.equal(typeof loaded.exports.__test.groupOutputs, 'function')
+  const seen = []
+  const ctx = { slots: { entries: () => [], inject: (_slot, fn) => fn(), register: (opts, render) => { seen.push({ opts, render }); return opts } } }
+  loaded.exports.apply(ctx)
+  assert.equal(seen.length, 2, 'registers two slots, got ' + seen.length)
+  assert.equal(seen[0].opts.name, 'main')
+  assert.equal(seen[0].opts.key, 'auto-observatory')
+  assert.equal(seen[1].opts.name, 'sidebar.panellist')
+  assert.equal(seen[1].opts.order, 17)
+  assert.equal(typeof seen[0].render, 'function')
+  const panelTree = seen[0].render()
+  assert.equal(typeof panelTree.type, 'function')
+  assert.equal(appended.length, 1, 'injects one style tag, got ' + appended.length)
+  const css = appended[0].textContent
+  assert.ok(css.includes('.ao-root'), 'style contains panel root rule')
+  assert.ok(css.includes('container-type:inline-size'), 'style uses container queries')
+  assert.ok((css.match(/@container/g) || []).length >= 3, 'style has responsive breakpoints')
+  assert.ok(css.includes('--md-sys-color-'), 'style uses theme tokens')
+  const cssNoFallbacks = css.replace(/light-dark\([^)]*\)/g, '')
+  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(cssNoFallbacks), false, 'no raw hex colors outside light-dark fallback')
+  assert.equal(/transition|animation|@keyframes|backdrop-filter/.test(css), false, 'no motion/backdrop effects')
+
+  const t = loaded.exports.__test
+  assert.equal(t.fmtDuration('2026-12-16T14:00:00.360Z', '2026-12-16T14:01:27.972Z'), '1 分 28 秒')
+  assert.equal(t.buildSkillCommand('publish', 'demo-skill'), '~/.dsh/bin/dsh-auto-evolution.sh skills publish demo-skill')
+  assert.equal(t.buildSkillCommand('reject', 'bad name'), "~/.dsh/bin/dsh-auto-evolution.sh skills reject 'bad name'")
+  assert.deepEqual(t.splitLegacySkillDetail('待审/限额 · 质量 85 ← user/memories/demo.md'), { scope: null, projectPath: null, source: 'user/memories/demo.md' })
+  assert.deepEqual(t.splitLegacySkillDetail('项目技能 · /proj/demo ← peer/demo.md'), { scope: 'project', projectPath: '/proj/demo', source: 'peer/demo.md' })
+
+  const grouped = t.groupOutputs([
+    { kind: 'archive', title: '记忆归档 3 个文件', detail: '/tmp/index.json' },
+    { kind: 'staged', line: 'memory', title: 'b-staged', detail: '待审/限额 · 质量 75 ← src/b.md', source: 'src/b.md', quality: 75, description: '乙描述', scope: 'generic' },
+    { kind: 'staged', line: 'memory', title: 'a-staged', detail: '待审/限额 · 质量 95 ← src/a.md', source: 'src/a.md', quality: 95, description: '甲描述', scope: 'project', projectPath: '/proj/x' },
+    { kind: 'skill', line: 'memory', title: 'pub-skill', detail: '个人技能 ← src/p.md', quality: 95 },
+    { kind: 'issue', line: 'drawing', title: '某问题', detail: '某视角的问题' },
+  ])
+  assert.equal(grouped.total, 5)
+  assert.deepEqual(grouped.groups.map((g) => g.kind), ['staged', 'skill', 'issue', 'archive'])
+  const stagedGroup = grouped.groups[0]
+  assert.equal(stagedGroup.count, 2)
+  assert.deepEqual(stagedGroup.items.map((x) => x.title), ['a-staged', 'b-staged'])
+  assert.equal(stagedGroup.quality.label, '95×1 · 75×1')
+  assert.equal(stagedGroup.quality.avg, 85)
+  assert.equal(stagedGroup.scopes.generic, 1)
+  assert.equal(stagedGroup.scopes.project, 1)
+  assert.equal(grouped.groups[1].items[0].scope, 'generic')
+  assert.equal(grouped.counts.archive, 1)
+
+  const doc = t.parseReport('# 日报 · 2026-12-16\n\n区间：22:00–05:00\n\n## 运行概况\n\n- 状态：completed\n- 耗时 1 分钟\n\n## 昨天晚上完成的优化\n\n' + Array.from({ length: 20 }, (_, i) => '- 条目 ' + i).join('\n') + '\n\n## 需要关注\n\n- 最近错误：无\n')
+  assert.equal(doc.title, '日报 · 2026-12-16')
+  assert.deepEqual(doc.sections.map((s) => s.title), ['运行概况', '昨天晚上完成的优化', '需要关注'])
+  assert.equal(doc.sections[0].blocks[0].items.length, 2)
+  assert.equal(t.reportSectionBulletCount(doc.sections[1]), 20)
+  assert.equal(t.reportSectionOpen(doc.sections[0]), true)
+  assert.equal(t.reportSectionOpen(doc.sections[1]), false, 'large bullet section should default collapsed')
+  assert.equal(t.reportSectionOpen(doc.sections[2]), true, 'attention section should stay open')
+
+  delete global.document
+  delete global.window
 
   fs.rmSync(tmp, { recursive: true, force: true })
   console.log('dsh-auto-evolution selftest: PASS')

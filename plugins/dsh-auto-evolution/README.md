@@ -24,8 +24,8 @@ DSH 夜间自进化（默认 22:00–05:00）：两条线 + 自动化观察台 +
 
 ## 自动化观察台
 
-- 宿主半边启动只读 HTTP：`GET http://127.0.0.1:10030/observatory`（JSON）、`/report/latest`、`/report?date=YYYY-MM-DD`、`/health`。端口可用 `port` 配置或 `DSH_AUTO_EVOLUTION_PORT` 覆盖。
-- 浏览器半边注册侧边栏「自动化观察台」入口与主面板：正在进行的优化（两条线状态 + 活动任务）、本轮优化产出、每日报表（可按日期切换）、两条线功能清单、PS2 工具清单。10 秒轮询 + 手动刷新。
+- 宿主半边启动只读 HTTP：`GET http://127.0.0.1:10030/observatory`（JSON）、`/report/latest`、`/report?date=YYYY-MM-DD`、`/health`。端口可用 `port` 配置或 `DSH_AUTO_EVOLUTION_PORT` 覆盖。输出中的 `skill` / `staged` 条目会从 `generated-skills.json` / `staged-skills.json` 只读补齐 `description`、`scope`、`projectPath`，供面板展示摘要与范围徽章。
+- 浏览器半边注册侧边栏「自动化观察台」入口与主面板（10 秒轮询 + 手动刷新，只读展示）：头部状态条与摘要 KPI（本轮产出、待审技能及质量分布、AI 调用、最近运行耗时）→ 两条线运行状态卡（状态徽章 + 并发路数 + 关键计数，仅在有进行中任务时展开任务列表）→ 本轮优化产出（按类型分组卡片：待审技能 / 新技能 / 工具提案 / DSH bug / 其他问题 / 记忆归档；组头给出数量、质量分布、通用/项目分布；支持类型筛选、名称/描述/来源搜索、每组默认前 8 条可展开；条目折叠后可复制发布 / 丢弃命令与文件路径）→ 每日报表（Markdown 渲染为标题/列表/行内强调与代码，>12 条的小节默认折叠并显示条数，可切回原始 Markdown）→ 默认折叠的两条线功能清单与 PS2 工具清单。样式走 `--md-sys-color-*` 角色令牌、单次 `<style>` 注入、容器查询断点（960 / 720 / 640 / 520），无动画。
 - 日报：`~/.dsh/auto-evolution/reports/<日期>.md`（同时写 `latest.md`），包含运行概况、两条线统计、昨天晚上完成的优化、现在正在进行的优化、需要关注。
 
 ## 每次提示词注入 PS2(pstool) 工具清单
@@ -44,7 +44,7 @@ DSH 夜间自进化（默认 22:00–05:00）：两条线 + 自动化观察台 +
 
 ## 测试
 
-- `node tests/selftest.cjs`：包契约、观察台采集/HTTP、PS2 解析与提示词、client bundle 契约。
+- `node tests/selftest.cjs`：包契约、观察台采集/HTTP（含技能登记表元数据补齐）、PS2 解析与提示词、client bundle 契约（slot 注册、样式令牌/断点/无动画断言、产出分组聚合与日报解析 helper）。
 - `node --test tests/orchestrator.test.mjs`：假 LLM 端到端 + 单元测试（窗口外跳过、归档、候选漏斗、最大并发=10、绘图恰好 10 次、元数据门槛 0 调用、按视角挑选、技能 staging/相似去重/限额发布/发布驳回回滚 CLI、日报、二次运行去重）。
 
 ## 文件
