@@ -7,13 +7,14 @@ description: 在不打断人的前提下操作另一批 GUI 应用：把别人�
 
 ## 这套东西到底是什么
 
-- **niri fork**（`/home/sx/projects/niri`，分支 `scoped-input-poc`）在 26.04 上加了：
+- **niri fork**（`/mnt/Storage/projects/System/repos/niri`，即 `/mnt/Video2/System/repos/niri`，分支 `scoped-input-poc`）在 26.04 上加了：
   - 额外的 `agent-0` 席位（虚拟键盘/指针，投递到被 pin 的一个窗口）；
   - IPC `ScopedTarget{window}`（`none` 清除）和 `ScopedScreenshot{window,path}`；
   - 被 pin 的窗口豁免 focus-follows-mouse（`b55b7334`），未知 target 失败关闭（`0647becb`）。
-- 小工具在 `/home/sx/projects/agent-seat-probe`（私有仓 `xgx1/agent-seat-probe`，
-  `Cargo.toml` 的 `niri-ipc` 走 `../niri` 相对路径，clone 时与 niri 检出放同级）：
+- 小工具在 `/mnt/Storage/projects/System/repos/agent-seat-probe`（origin 本地 gitserver `agent-seat-probe.git`，
+  上游 `xgx1/agent-seat-probe`；`Cargo.toml` 的 `niri-ipc` 走 `../niri` 相对路径，clone 时与 niri 检出放同级）：
   `agent-seat-probe`（席位输入）、`scoped-target`、`scoped-shot`、`sink`（按座位归属验证投递）。
+  二进制稳定安装目录 `~/.local/lib/agent-seat-probe/bin`（`~/.local/bin` 有四个软链；不再依赖 System 副本的 target/debug 路径）。
 - **能力只在 fork 二进制起的实例里成立**：嵌套环境用 `target/debug/niri`；生产桌面自 2026-11-05
   起跑 `target/release/niri`，且**上游 `niri` 包已卸载**（`/usr/bin/niri` 已不存在）：
   - 单元 `~/.config/systemd/user/niri.service`（整份本地 unit，不再有 drop-in）；
@@ -38,9 +39,11 @@ description: 在不打断人的前提下操作另一批 GUI 应用：把别人�
 
 ## 0. 落点：GUI 默认在自己的 agent 桌面（2026-11-06 起）
 
-`dsh-web` 的 bash 工具命令启动时会 source `~/.dsh/bin/agent-shell-env.sh`（systemd drop-in 里的
-`BASH_ENV`），按工作区 key 找/拉起一个嵌套 niri 桌面，并把 `WAYLAND_DISPLAY` / `DISPLAY` / `NIRI_SOCKET`
-指过去。所以：
+`dsh-web` 的 bash 工具命令启动时会 source `~/.dsh/bin/agent-shell-env.sh`（`dsh-web-launch.sh` 在固定好
+生产桌面环境、`exec dsh web` 之前 export 的 `BASH_ENV`；systemd unit 用 `env -u BASH_ENV` 起 launcher，
+旧 drop-in `agent-desktop.conf` 已删），按工作区 key 找/拉起一个嵌套 niri 桌面，并把 `WAYLAND_DISPLAY` /
+`DISPLAY` / `NIRI_SOCKET` 指过去。git worktree 归一到主仓根共用一个桌面；`$HOME` 不是工作区，钩子不建桌面
+（导出 `AGENT_DESKTOP=0`）。所以：
 
 - 直接跑任何 GUI（Unity、Unreal、Electron、GTK）**默认落在自己的 agent 桌面**，不是人的桌面；
   `niri msg ...` 也操作自己的桌面（`agent-niri` 等价）。
@@ -48,9 +51,13 @@ description: 在不打断人的前提下操作另一批 GUI 应用：把别人�
   `PROD_DISPLAY` / `PROD_WAYLAND_DISPLAY`。`PROD_NIRI_SOCKET` 指向**当前活着的**生产 socket，
   不要用从 dsh-web 进程继承下来的旧值（可能停在已结束的会话上）。
 - 单条命令要留在人的桌面：`AGENT_DESKTOP=0 <命令>`。
-- 桌面管理：`~/.dsh/bin/agent-desktop.py list | up | down --all | env | run -- CMD`；30 分钟没命令没窗口自动收。
-  key 是工作区根目录（向上找 `.git`/`AGENTS.md`/`.dsh`）md5 前 8 位，形如 `ws-6f1aa0a4`。
-- 看/接手别人的桌面：http://127.0.0.1:8793/ 的「其他桌面」区，或
+- **会话工具（2026-12-17 起）**：`dsh-scoped-input` 插件挂在 `all` / `task-exec` / `task-console-global` /
+  `task-console-project`，提供 `desktop_list`、`window_list`、`window_info`、`window_shot`、`window_pin`、
+  `window_unpin`、`seat_input`；默认操作本会话的 agent 桌面，`desktop:"prod"` 显式才碰生产；不暴露剪贴板/前台/杀应用。
+- 桌面管理：`~/.dsh/bin/agent-desktop.py list | up | down --all | env | run -- CMD`；无窗口且 idle > 15 分钟自动收，
+  有窗口最长保活 2 小时，LRU 软上限 16 个（只淘汰空闲 > 5 分钟且无窗口的），死桌面目录 24 小时后清。
+  key 是工作区根目录（向上找 `.git`/`AGENTS.md`/`.dsh`；worktree 归一到主仓根）md5 前 8 位，形如 `ws-6f1aa0a4`。
+- 看/接手别人的桌面：http://127.0.0.1:10005/ 的「其他桌面」区，或
   `dsh-desktops.py action <桌面> type --text ... | key --combo ... | click --x X --y Y | focus-window --window N`。
 - **真 GPU（2026-11-06 起）**：agent 桌面是生产合成器的 **Wayland 客户端**（父表面 = 生产 niri 的 Wayland，
   不再套 Xvfb），所以嵌套 niri 和里面的客户端直接拿到 `/dev/dri/renderD128`，UE/Unity 的 GPU 部分能跑。
@@ -70,7 +77,7 @@ description: 在不打断人的前提下操作另一批 GUI 应用：把别人�
 ## 1. 起环境（默认方式）
 
 ```bash
-cd /home/sx/projects/MyAI/.scratch/background-window-control/regression-visibility
+cd /mnt/Storage/projects/MyAI/.scratch/background-window-control/regression-visibility
 python3 cycle.py 1 smoke.py
 ```
 
@@ -119,6 +126,9 @@ niri msg action move-floating-window --id <WIN> -x 800 -y 80
 ## 3. 把键鼠定向送进一个窗口
 
 ### 3.1 原生 Wayland 或 satellite 的 X11 窗口 → agent-0 席位
+
+会话里优先用 `dsh-scoped-input` 的 `window_pin` + `seat_input`（自动校验窗口、先钉再投，参数见插件 README）；
+以下是手工等价命令：
 
 ```bash
 niri msg action focus-window --id <WIN>   # 先让它在**自己的桌面里**获得焦点（见下）
@@ -213,16 +223,16 @@ python3 cycle.py 2 suite.py      # 期望 13 PASS / 0 FAIL / 1 LIMITATION（XSen
 python3 cycle.py 2 suite2.py     # 期望  7 PASS / 0 FAIL / 1 LIMITATION（XSendEvent）
 ```
 
-证据与背景（都在 `/home/sx/projects/MyAI/.scratch/background-window-control/`，注意该目录目前
+证据与背景（都在 `/mnt/Storage/projects/MyAI/.scratch/background-window-control/`，注意该目录目前
 不进 MyAI 仓库）：`regression-evidence.md`（逐项实测）、`xwayland-visibility-research.md`、
 `xwayland-isolation-research.md`、`xwayland-local-source-verification.md`、`spec.md`。
 
 ## 7. 改代码时
 
-- niri fork：`/home/sx/projects/niri`，分支 `scoped-input-poc`；提交前
+- niri fork：`/mnt/Storage/projects/System/repos/niri`，分支 `scoped-input-poc`；提交前
   `cargo build --bin niri` + `cargo test --lib`（期望 `204 passed`）；席位状态机在
   `src/agent_seat.rs`，IPC 在 `src/ipc/server.rs`，FFM 豁免在 `src/niri.rs`。
-- 探针仓：`/home/sx/projects/agent-seat-probe`（私有 `xgx1/agent-seat-probe`，`main`）——
+- 探针仓：`/mnt/Storage/projects/System/repos/agent-seat-probe`（origin 本地 gitserver，上游 `xgx1/agent-seat-probe`，`main`）——
   改完 `cargo build --bins` 验证再提交推送。退出码是契约：非 0 = 没做成（未知窗口 / IPC 错 /
   意外响应），且失败时**不动**原 pin，脚本里必须检查。
-- 已知未做：视频录制、相对鼠标/pointer-lock；agent-desktop 的端到端验收要等生产 `dsh-web` 重启（钩子才生效）。
+- 已知未做：视频录制、相对鼠标/pointer-lock；agent-desktop 钩子改动要等生产 `dsh-web` 重启后生效。
