@@ -143,6 +143,8 @@ export function TaskAttachmentPicker({ localeId = 'zh', disabled = false, onChan
   const t: Translate = (key) => lookupTranslation(localeId, key)
   const inputId = useId()
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const dropzoneRef = useRef<HTMLDivElement | null>(null)
+  const addFilesRef = useRef<(files: readonly File[]) => void>(() => {})
   const [items, setItems] = useState<PickerItem[]>([])
   const [pickerError, setPickerError] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
@@ -232,6 +234,24 @@ export function TaskAttachmentPicker({ localeId = 'zh', disabled = false, onChan
     setItems((prev) => [...prev, ...created])
     for (const item of created) startUpload(item.key, item.file, item.kind)
   }
+  addFilesRef.current = addFiles
+
+  // Allow pasting images/files anywhere while the picker is open (e.g. while the
+  // modal textarea has focus), skipping pastes the dropzone already handled.
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent): void => {
+      if (disabled || event.defaultPrevented) return
+      const files = event.clipboardData?.files
+      if (files === undefined || files === null || files.length === 0) return
+      const target = event.target as Node | null
+      const zone = dropzoneRef.current
+      if (zone !== null && target !== null && typeof zone.contains === 'function' && zone.contains(target)) return
+      event.preventDefault()
+      addFilesRef.current(Array.from(files))
+    }
+    document.addEventListener('paste', onPaste as unknown as EventListener)
+    return () => { document.removeEventListener('paste', onPaste as unknown as EventListener) }
+  }, [disabled])
 
   const retryItem = (key: string): void => {
     const target = itemsRef.current.find((item) => item.key === key)
@@ -310,6 +330,7 @@ export function TaskAttachmentPicker({ localeId = 'zh', disabled = false, onChan
         }}
       />
       <div
+        ref={dropzoneRef}
         className={dragOver ? 'dsh-taskm-attach-drop is-drag' : 'dsh-taskm-attach-drop'}
         data-attachment-dropzone=""
         role="button"
@@ -356,16 +377,20 @@ export interface TaskAttachmentsProps {
 export function TaskAttachments({ task, localeId = 'zh' }: TaskAttachmentsProps) {
   const t: Translate = (key) => lookupTranslation(localeId, key)
   const attachments = task.attachments ?? []
-  const [lightbox, setLightbox] = useState<{ url: string; name: string } | null>(null)
+  const [lightbox, setLightbox] = useState<{ taskId: string; url: string; name: string } | null>(null)
+  const activeLightbox = lightbox !== null && lightbox.taskId === task.id ? lightbox : null
+
+  // Switching tasks must drop any open preview so a stale image never leaks across tasks.
+  useEffect(() => { setLightbox(null) }, [task.id])
 
   useEffect(() => {
-    if (lightbox === null) return
+    if (activeLightbox === null) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') { event.preventDefault(); setLightbox(null) }
     }
     document.addEventListener('keydown', onKey)
     return () => { document.removeEventListener('keydown', onKey) }
-  }, [lightbox])
+  }, [activeLightbox])
 
   if (attachments.length === 0) return null
 
@@ -389,7 +414,7 @@ export function TaskAttachments({ task, localeId = 'zh' }: TaskAttachmentsProps)
                 data-attachment-kind="image"
                 title={title}
                 aria-label={`${t('attachLightboxLabel')}: ${name}`}
-                onClick={() => setLightbox({ url, name })}
+                onClick={() => setLightbox({ taskId: task.id, url, name })}
               >
                 <img className="dsh-taskm-attach-img" loading="lazy" src={url} alt={name || t('attachImageAlt')} />
                 <span className="dsh-taskm-attach-meta">
@@ -439,19 +464,19 @@ export function TaskAttachments({ task, localeId = 'zh' }: TaskAttachmentsProps)
           )
         })}
       </div>
-      {lightbox !== null ? (
+      {activeLightbox !== null ? (
         <div
           className="dsh-taskm-lightbox"
           data-image-lightbox=""
           role="dialog"
           aria-modal="true"
-          aria-label={lightbox.name}
+          aria-label={activeLightbox.name}
           onClick={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}
         >
           <button type="button" className="dsh-taskm-btn dsh-taskm-lightbox-close" aria-label={t('close')} onClick={() => setLightbox(null)}>
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" /></svg>
           </button>
-          <img className="dsh-taskm-lightbox-img" src={lightbox.url} alt={lightbox.name} />
+          <img className="dsh-taskm-lightbox-img" src={activeLightbox.url} alt={activeLightbox.name} />
         </div>
       ) : null}
     </div>

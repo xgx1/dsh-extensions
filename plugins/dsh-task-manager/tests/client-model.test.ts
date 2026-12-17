@@ -671,4 +671,18 @@ describe('Task attachment helpers & metadata', () => {
     expect(DICTS.zh['attachLargeVideoHint']).toContain('50 MiB')
     expect(DICTS.en['attachLargeVideoHint']).toContain('50 MiB')
   })
+
+  it('handles byte formatting boundaries, blank image names and every supported video extension', () => {
+    expect(formatBytes(-5)).toBe('0 B')
+    expect(formatBytes(Number.NaN)).toBe('0 B')
+    expect(formatBytes(1024 * 1024 * 1024)).toBe('1.0 GB')
+    for (const ext of ['.mp4', '.webm', '.m4v', '.mov', '.mkv', '.avi', '.ogv']) {
+      expect(isVideoFileName('clip' + ext)).toBe(true)
+    }
+    expect(isVideoFileName('clip.mp4.txt')).toBe(false)
+    expect(attachmentDisplayName({
+      kind: 'image',
+      attachment: { attachmentId: 'sha256:cc', mediaType: 'image/png', bytes: 1, width: 1, height: 1, name: '   ' },
+    })).toBe('sha256:cc')
+  })
 })

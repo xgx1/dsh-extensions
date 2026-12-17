@@ -1668,3 +1668,284 @@ describe('Task attachment picker & detail previews', () => {
     expect(section.querySelector('[data-attachment-kind="file"]')?.textContent).toContain('notes.txt')
   })
 })
+
+describe('Task attachment picker edge cases & detail preview regressions', () => {
+  it('maps image/network upload failures to localized retryable errors and handles malformed success payloads', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const xhr = installXhrMock(); cleanups.push(xhr.restore)
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    const seen: Array<{ attachments: TaskAttachment[]; uploading: boolean }> = []
+    await act(async () => { root.render(<TaskAttachmentPicker localeId="zh" onChange={(s: { attachments: TaskAttachment[]; uploading: boolean }) => seen.push(s)} />) })
+    const input = container.querySelector('input[data-attachment-input]')!
+    await pickFiles(input, [
+      { name: 'big.png', size: 100, type: 'image/png' },
+      { name: 'wrong.png', size: 100, type: 'image/png' },
+      { name: 'drop.png', size: 100, type: 'image/png' },
+    ])
+    expect(xhr.requests).toHaveLength(3)
+    await respondXhr(xhr.requests[0]!, 413, { error: 'too large', code: 'IMAGE_TOO_LARGE' })
+    await respondXhr(xhr.requests[1]!, 415, { error: 'bad type', code: 'UNSUPPORTED_IMAGE_TYPE' })
+    await act(async () => { xhr.requests[2]!.onerror?.() })
+    const errors = container.querySelectorAll('[data-attachment-error]').map((n) => n.textContent)
+    expect(errors).toEqual([
+      DICTS.zh['attachImageTooLarge'],
+      DICTS.zh['attachUnsupportedImage'],
+      DICTS.zh['attachFailed'],
+    ])
+    expect(container.querySelectorAll('[data-attachment-status="error"]')).toHaveLength(3)
+    expect(container.querySelectorAll('button[data-attachment-retry]')).toHaveLength(3)
+    expect(seen[seen.length - 1]).toEqual({ attachments: [], uploading: false })
+
+    await clickNode(container.querySelector('button[data-attachment-retry="att-1"]')!)
+    expect(xhr.requests).toHaveLength(4)
+    await respondXhr(xhr.requests[3]!, 413, { error: 'batch too large', code: 'IMAGES_TOO_LARGE' })
+    expect(container.querySelector('[data-attachment-item="att-1"] [data-attachment-error]')?.textContent).toBe(DICTS.zh['attachImageTooLarge'])
+
+    await clickNode(container.querySelector('button[data-attachment-retry="att-2"]')!)
+    expect(xhr.requests).toHaveLength(5)
+    await respondXhr(xhr.requests[4]!, 200, { kind: 'image' })
+    const malformed = container.querySelector('[data-attachment-item="att-2"]')!
+    expect(malformed.querySelector('[data-attachment-error]')?.textContent).toBe('invalid upload response')
+    expect(container.querySelectorAll('[data-attachment-status="error"]')).toHaveLength(3)
+  })
+
+  it('aborts in-flight uploads on remove and unmount while revoking previews and skipping late state updates', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const xhr = installXhrMock(); cleanups.push(xhr.restore)
+    const urls = installPreviewUrlStub(); cleanups.push(urls.restore)
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    const seen: Array<{ attachments: TaskAttachment[]; uploading: boolean }> = []
+    await act(async () => { root.render(<TaskAttachmentPicker localeId="zh" onChange={(s: { attachments: TaskAttachment[]; uploading: boolean }) => seen.push(s)} />) })
+    const input = container.querySelector('input[data-attachment-input]')!
+    await pickFiles(input, [
+      { name: 'first.png', size: 10, type: 'image/png' },
+      { name: 'second.png', size: 20, type: 'image/png' },
+    ])
+    expect(xhr.requests).toHaveLength(2)
+    await clickNode(container.querySelector('[data-attachment-item="att-1"] button[data-attachment-remove]')!)
+    expect(xhr.requests[0]!.aborted).toBe(true)
+    expect(urls.revoked).toContain('blob:preview-1')
+    expect(container.querySelectorAll('[data-attachment-item]')).toHaveLength(1)
+    expect(seen[seen.length - 1]).toEqual({ attachments: [], uploading: true })
+    await act(async () => { await Promise.resolve() })
+    expect(container.querySelectorAll('[data-attachment-item]')).toHaveLength(1)
+
+    await act(async () => { root.unmount() })
+    expect(xhr.requests[1]!.aborted).toBe(true)
+    expect(urls.revoked).toContain('blob:preview-2')
+    const eventCount = seen.length
+    await act(async () => { await Promise.resolve() })
+    expect(seen.length).toBe(eventCount)
+  })
+
+  it('handles dropzone keyboard activation, drag state, and disabled guards', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const xhr = installXhrMock(); cleanups.push(xhr.restore)
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskAttachmentPicker localeId="zh" />) })
+    const input = container.querySelector('input[data-attachment-input]') as unknown as { click?: () => void }
+    let clicks = 0
+    input.click = () => { clicks += 1 }
+    const dropzone = container.querySelector('[data-attachment-dropzone]')!
+    await act(async () => { (reactProps(dropzone).onDragOver as (e: unknown) => void)({ preventDefault() {} }) })
+    expect(attrOf(dropzone, 'class')).toContain('is-drag')
+    await act(async () => { (reactProps(dropzone).onDragLeave as (e: unknown) => void)({}) })
+    expect(attrOf(dropzone, 'class')).not.toContain('is-drag')
+    await act(async () => { (reactProps(dropzone).onKeyDown as (e: unknown) => void)({ key: 'Enter', preventDefault() {} }) })
+    expect(clicks).toBe(1)
+    await act(async () => { (reactProps(dropzone).onKeyDown as (e: unknown) => void)({ key: ' ', preventDefault() {} }) })
+    expect(clicks).toBe(2)
+    await clickNode(dropzone)
+    expect(clicks).toBe(3)
+
+    await act(async () => { root.render(<TaskAttachmentPicker localeId="zh" disabled />) })
+    const disabledDropzone = container.querySelector('[data-attachment-dropzone]')!
+    const disabledInput = container.querySelector('input[data-attachment-input]') as unknown as { click?: () => void }
+    let disabledClicks = 0
+    disabledInput.click = () => { disabledClicks += 1 }
+    expect(disabledDropzone.getAttribute('aria-disabled')).toBe('true')
+    await clickNode(disabledDropzone)
+    await act(async () => { (reactProps(disabledDropzone).onKeyDown as (e: unknown) => void)({ key: 'Enter', preventDefault() {} }) })
+    expect(disabledClicks).toBe(0)
+    await act(async () => {
+      (reactProps(disabledDropzone).onDrop as (e: unknown) => void)({
+        preventDefault() {},
+        dataTransfer: { files: [{ name: 'ignored.png', size: 1, type: 'image/png' }] },
+      })
+    })
+    expect(xhr.requests).toHaveLength(0)
+  })
+
+  it('shows the large-video hint only at or above 50 MiB and falls back to attachmentId when image has no name', () => {
+    const makeVideo = (bytes: number, name: string): TaskAttachment => ({
+      kind: 'file',
+      attachment: { attachmentId: 'sha256:' + 'd'.repeat(64), name, bytes },
+    })
+    const smallHtml = renderToStaticMarkup(<TaskAttachments task={{ id: 't-v', attachments: [makeVideo(50 * 1024 * 1024 - 1, 'small.MP4')] }} localeId="en" />)
+    expect(smallHtml).toContain('data-attachment-kind="video"')
+    expect(smallHtml).not.toContain('data-large-video-hint')
+    expect(smallHtml).toContain(DICTS.en['attachVideoPlaybackHint'])
+    const edgeHtml = renderToStaticMarkup(<TaskAttachments task={{ id: 't-v', attachments: [makeVideo(50 * 1024 * 1024, 'exact.mp4')] }} localeId="en" />)
+    expect(edgeHtml).toContain('data-large-video-hint')
+    expect(edgeHtml).toContain(DICTS.en['attachLargeVideoHint'])
+    const unnamed: TaskAttachment = {
+      kind: 'image',
+      attachment: { attachmentId: 'sha256:' + 'e'.repeat(64), mediaType: 'image/png', bytes: 9, width: 2, height: 2 },
+    }
+    const imageHtml = renderToStaticMarkup(<TaskAttachments task={{ id: 't-i', attachments: [unnamed] }} localeId="en" />)
+    const displayName = 'sha256:' + 'e'.repeat(64)
+    expect(imageHtml).toContain('alt="' + displayName + '"')
+    expect(imageHtml).toContain('aria-label="View full image: ' + displayName + '"')
+    expect(imageHtml).toContain('title="' + displayName + ' · 9 B (9 B)"')
+    expect(imageHtml).toContain('data-attachment-kind="image"')
+  })
+
+  it('closes the image lightbox via close button and backdrop, ignoring clicks on the image itself', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskAttachments task={{ id: 'task-lb', attachments: [imageRef] }} localeId="zh" />) })
+    const imageButton = (): StubNode => container.querySelector('button[data-attachment-kind="image"]')!
+    await clickNode(imageButton())
+    let lightbox = container.querySelector('[data-image-lightbox]')!
+    expect(lightbox.getAttribute('role')).toBe('dialog')
+    expect(lightbox.getAttribute('aria-modal')).toBe('true')
+    expect(lightbox.querySelector('img')!.getAttribute('src'))
+      .toBe('/plugins/dsh-task-manager/attachment?taskId=task-lb&id=' + encodeURIComponent(imageRef.attachment.attachmentId))
+    const img = lightbox.querySelector('img')!
+    await act(async () => { (reactProps(lightbox).onClick as (e: unknown) => void)({ target: img, currentTarget: lightbox }) })
+    expect(container.querySelector('[data-image-lightbox]')).not.toBeNull()
+    await clickNode(container.querySelector('.dsh-taskm-lightbox-close')!)
+    expect(container.querySelector('[data-image-lightbox]')).toBeNull()
+    await clickNode(imageButton())
+    lightbox = container.querySelector('[data-image-lightbox]')!
+    await clickNode(lightbox)
+    expect(container.querySelector('[data-image-lightbox]')).toBeNull()
+  })
+
+  it('keeps the create-task payload unchanged without attachments and blocks direct submit while a file is uploading', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const xhr = installXhrMock(); cleanups.push(xhr.restore)
+    const g = globalThis as Record<string, unknown>
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.endsWith('/tasks')) return jsonResp(makeTask({ id: 't-new', title: 'New', content: 'Hello', project: '/home/sx/projects/MyAI' }), 201)
+      return jsonResp({}, 404)
+    })
+    g.fetch = fetchMock
+    const context: ContextInfo = { defaultDirectory: '/home/sx/projects/MyAI', workspaces: [{ title: 'MyAI', path: '/home/sx/projects/MyAI' }] }
+    const created: TaskRecord[] = []
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<CreateTaskModal localeId="zh" context={context} onClose={() => {}} onCreated={(t) => created.push(t)} />) })
+    await changeNode(container.querySelector('textarea[data-create-content]')!, 'Hello')
+    const form = container.querySelector('form[data-create-form]')!
+    await submitForm(form)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const body = JSON.parse(String((fetchMock.mock.calls[0]![1] as RequestInit).body)) as Record<string, unknown>
+    expect(Object.prototype.hasOwnProperty.call(body, 'attachments')).toBe(false)
+    expect(body['content']).toBe('Hello')
+    expect(body['project']).toBe('/home/sx/projects/MyAI')
+    expect(created).toHaveLength(1)
+
+    const input = container.querySelector('input[data-attachment-input]')!
+    await pickFiles(input, [{ name: 'slow.png', size: 10, type: 'image/png' }])
+    expect((findSubmitButton(form) as unknown as { disabled: boolean }).disabled).toBe(true)
+    await submitForm(form)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(DICTS.zh['attachUploadingBlocked'])
+    await respondXhr(xhr.requests[0]!, 200, { kind: 'image', attachment: imageRef.attachment })
+    expect((findSubmitButton(form) as unknown as { disabled: boolean }).disabled).toBe(false)
+  })
+
+  it('closes an open image lightbox when the user switches tasks and never resurrects a stale preview', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const g = globalThis as Record<string, unknown>
+    const imageA: TaskAttachment = {
+      kind: 'image',
+      attachment: { attachmentId: 'sha256:' + '1'.repeat(64), mediaType: 'image/png', bytes: 10, width: 2, height: 2, name: 'a.png' },
+    }
+    const imageB: TaskAttachment = {
+      kind: 'image',
+      attachment: { attachmentId: 'sha256:' + '2'.repeat(64), mediaType: 'image/png', bytes: 20, width: 2, height: 2, name: 'b.png' },
+    }
+    g.fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/state')) {
+        const snap: StateSnapshot = {
+          tasks: [
+            makeTask({ id: 't-a', title: 'Task A', attachments: [imageA], updatedAt: 30 }),
+            makeTask({ id: 't-b', title: 'Task B', attachments: [imageB], updatedAt: 20 }),
+            makeTask({ id: 't-empty', title: 'Task Empty', updatedAt: 10 }),
+          ],
+          projects: [],
+          console: { global: { sessionId: 'sess-glob-1', cwd: '/home/sx/projects/MyAI', preset: 'task-console-global', createdAt: 1, updatedAt: 1 }, projects: {} },
+        }
+        return jsonResp(snap)
+      }
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/home/sx/projects/MyAI', workspaces: [{ title: 'MyAI', path: '/home/sx/projects/MyAI' }] })
+      return jsonResp({}, 404)
+    })
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" />) })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 15)) })
+    const lightboxSrc = (): string => container.querySelector('[data-image-lightbox] img')?.getAttribute('src') ?? ''
+    await clickNode(container.querySelector('button[data-task-id="t-a"]')!)
+    await clickNode(container.querySelector('[data-task-attachments="t-a"] button[data-attachment-kind="image"]')!)
+    expect(lightboxSrc()).toContain('taskId=t-a')
+    await clickNode(container.querySelector('button[data-task-id="t-b"]')!)
+    expect(container.querySelector('[data-task-attachments="t-b"]')).not.toBeNull()
+    expect(lightboxSrc()).toBe('')
+    await clickNode(container.querySelector('[data-task-attachments="t-b"] button[data-attachment-kind="image"]')!)
+    expect(lightboxSrc()).toContain('taskId=t-b')
+    await clickNode(container.querySelector('button[data-task-id="t-empty"]')!)
+    expect(lightboxSrc()).toBe('')
+    await clickNode(container.querySelector('button[data-task-id="t-a"]')!)
+    expect(lightboxSrc()).toBe('')
+  })
+})
+
+describe('Task attachment picker document-level paste', () => {
+  it('pastes clipboard images while focus is outside the dropzone and ignores them when disabled', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const xhr = installXhrMock(); cleanups.push(xhr.restore)
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskAttachmentPicker localeId="zh" />) })
+    const textarea = env.doc.createElement('textarea')
+    env.doc.body.appendChild(textarea)
+    await act(async () => {
+      textarea.dispatchEvent({
+        type: 'paste',
+        clipboardData: { files: [{ name: 'pasted.png', size: 32, type: 'image/png' }] },
+      })
+    })
+    expect(xhr.requests).toHaveLength(1)
+    expect(xhr.requests[0]!.url).toBe('/plugins/dsh-task-manager/attachments/upload?name=pasted.png&kind=image')
+    await respondXhr(xhr.requests[0]!, 200, { kind: 'image', attachment: imageRef.attachment })
+
+    await act(async () => { root.render(<TaskAttachmentPicker localeId="zh" disabled />) })
+    await act(async () => {
+      textarea.dispatchEvent({
+        type: 'paste',
+        clipboardData: { files: [{ name: 'ignored.png', size: 6, type: 'image/png' }] },
+      })
+    })
+    expect(xhr.requests).toHaveLength(1)
+  })
+})
