@@ -4,6 +4,9 @@
   "description": "DSH host tool plugin wrapping the NVIDIA SkillEvaluator CLI (tier1/tier2/quality/harness-check), bundled with a DSH harness profile",
   "type": "module",
   "main": "./index.js",
+  "scripts": {
+    "test": "node test/selftest.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json"

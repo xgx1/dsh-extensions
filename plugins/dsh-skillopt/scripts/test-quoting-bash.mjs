@@ -3,11 +3,13 @@
 //
 // The review asked for "Bash and pwsh tests for spaces, quotes, and
 // metacharacters". This runs the plugin's quoteArgv() output through a REAL
-// bash (Git Bash on Windows) and asserts the shell sees exactly one argument
-// per argv element — spaces stay inside one argument, embedded quotes are
-// preserved, and metacharacters cannot break out.
+// bash (Git Bash on Windows, PATH `bash` on Linux/macOS) and asserts the shell
+// sees exactly one argument per argv element — spaces stay inside one argument,
+// embedded quotes are preserved, and metacharacters cannot break out.
 //
-// Usage: node scripts/test-quoting-bash.mjs   (requires Git Bash)
+// Usage: node scripts/test-quoting-bash.mjs   (BASH_PATH overrides the shell)
+//   Windows: needs Git Bash (default C:/Program Files/Git/bin/bash.exe)
+//   Linux/macOS: uses `bash` from PATH
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -15,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const require = createRequire(import.meta.url)
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
-const BASH = process.env.BASH_PATH || 'C:/Program Files/Git/bin/bash.exe'
+const BASH = process.env.BASH_PATH || (process.platform === 'win32' ? 'C:/Program Files/Git/bin/bash.exe' : 'bash')
 
 const { quoteArgv } = await import(pathToFileURL(join(root, 'src/index.js')).href)
 
