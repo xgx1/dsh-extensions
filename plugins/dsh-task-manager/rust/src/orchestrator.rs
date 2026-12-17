@@ -655,6 +655,38 @@ impl TaskManagerEngine {
         Ok(normalized)
     }
 
+    /// Apply the manager session model: the configured `managerModel` when usable, otherwise
+    /// the first host-offered route in the escalation ladder (explicit + logged), never a
+    /// silent host default outside the configured models.
+    async fn apply_manager_model(&self, session_id: &str, configured: Option<&str>) -> Result<()> {
+        let routing = self.store.load_routing().unwrap_or_default();
+        if let Some(route) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+            match self.apply_session_model(session_id, route).await {
+                Ok(()) => return Ok(()),
+                Err(err) => eprintln!(
+                    "[routing] manager session {session_id} could not apply configured managerModel {route}: {}",
+                    err.message
+                ),
+            }
+        }
+        let catalog = self.bridge.list_model_catalog().await.unwrap_or_default();
+        if let Some(fallback) = routing
+            .escalation_ladder
+            .iter()
+            .find(|route| catalog.is_empty() || catalog.iter().any(|entry| &entry.route == *route))
+        {
+            eprintln!(
+                "[routing] manager session {session_id} using ladder fallback model {fallback}"
+            );
+            self.apply_session_model(session_id, fallback).await?;
+            return Ok(());
+        }
+        Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            "no usable manager model: configure managerModel or an offered escalationLadder route",
+        ))
+    }
+
     async fn apply_session_model(&self, session_id: &str, route: &str) -> Result<()> {
         let (provider, model) = split_model_route(route).ok_or_else(|| {
             OrchestratorError::new(
@@ -662,9 +694,50 @@ impl TaskManagerEngine {
                 format!("invalid model route {route:?}; expected provider/model"),
             )
         })?;
+        let canonical = format!("{provider}/{model}");
+        let routing = self.store.load_routing().unwrap_or_default();
+        if !Self::route_is_configured(&routing, &canonical) {
+            eprintln!(
+                "[routing] refused to dispatch session {session_id} with unconfigured model {canonical}; ladder=[{}]",
+                routing.escalation_ladder.join(" -> ")
+            );
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "model route {canonical:?} is not configured in model routing; allowed ladder=[{}]",
+                    routing.escalation_ladder.join(" -> ")
+                ),
+            ));
+        }
+        let catalog = self.bridge.list_model_catalog().await.unwrap_or_default();
+        if !catalog.is_empty() && !catalog.iter().any(|entry| entry.route == canonical) {
+            eprintln!(
+                "[routing] refused to dispatch session {session_id} with model {canonical} not offered by host catalog"
+            );
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("model route {canonical:?} is not offered by this host; pick one from availableModels"),
+            ));
+        }
         self.bridge
             .select_model(session_id.to_string(), provider.to_string(), model.to_string())
             .await
+    }
+
+    /// Canonicalize a `provider/model` route (trimming both halves while preserving model slashes).
+    fn canonical_model_route(raw: &str) -> Option<String> {
+        split_model_route(raw).map(|(provider, model)| format!("{provider}/{model}"))
+    }
+
+    /// Whether `route` is one the user configured: a ladder entry, or an explicit manager/acceptance model.
+    fn route_is_configured(routing: &ModelRoutingConfig, route: &str) -> bool {
+        let Some(canonical) = Self::canonical_model_route(route) else {
+            return false;
+        };
+        let matches = |raw: &str| Self::canonical_model_route(raw).as_deref() == Some(canonical.as_str());
+        routing.escalation_ladder.iter().any(|r| matches(r))
+            || routing.manager_model.as_deref().is_some_and(matches)
+            || routing.acceptance_model.as_deref().is_some_and(matches)
     }
 
     /// Apply a route to a live session and fold the outcome into the model_history reason,
@@ -696,10 +769,63 @@ impl TaskManagerEngine {
         Ok(route)
     }
 
+    /// Validate a per-task execution model chosen by AI/user: it must be inside the configured
+    /// escalation ladder and offered by the host catalog. `aiAutoSelect` gating is caller's job.
+    async fn check_task_model_route(&self, raw: &str, routing: &ModelRoutingConfig) -> Result<String> {
+        let route = Self::canonical_model_route(raw).ok_or_else(|| {
+            OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid model route {raw:?}; expected provider/model"),
+            )
+        })?;
+        if !routing.escalation_ladder.iter().any(|r| r == &route) {
+            eprintln!(
+                "[routing] rejected per-task model {route} outside escalationLadder=[{}]",
+                routing.escalation_ladder.join(" -> ")
+            );
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "model route {route:?} is not in the configured escalationLadder [{}]; per-task models must be chosen from the ladder",
+                    routing.escalation_ladder.join(" -> ")
+                ),
+            ));
+        }
+        self.check_model_route(&route).await
+    }
+
     fn resolve_initial_model(&self, task: &TaskRecord) -> Result<(Option<String>, u32)> {
         let routing = self.store.load_routing().unwrap_or_default();
+        let ladder = &routing.escalation_ladder;
+        let explicit = task
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(Self::canonical_model_route);
+        // A per-task model only counts when AI auto-select is on and the route is inside the ladder.
+        let explicit_pos = if routing.ai_auto_select {
+            explicit
+                .as_deref()
+                .and_then(|route| ladder.iter().position(|r| r == route))
+        } else {
+            None
+        };
+        if let Some(route) = explicit.as_deref()
+            && explicit_pos.is_none()
+        {
+            eprintln!(
+                "[routing] ignoring task {} model {route} on start: {}",
+                task.id,
+                if routing.ai_auto_select {
+                    "route is outside the configured escalationLadder"
+                } else {
+                    "aiAutoSelect is off"
+                }
+            );
+        }
         if !task.skip_test {
-            if routing.escalation_ladder.len() < 2 {
+            if ladder.len() < 2 {
                 return Err(OrchestratorError::new(
                     ErrorCode::InvalidInput,
                     "模型升级阶梯至少需要配置 2 档模型，才能为测试会话分配严格高于开发会话一档的模型",
@@ -708,35 +834,28 @@ impl TaskManagerEngine {
             // Initial Dev ceiling keeps >= 1 higher tier for Test; once escalated (rework/error failover), allow up to ladder top.
             let already_escalated = !task.model_history.is_empty() || task.escalation_index > 0;
             let max_dev_idx = if already_escalated {
-                routing.escalation_ladder.len() - 1
+                ladder.len() - 1
             } else {
-                routing.escalation_ladder.len() - 2
+                ladder.len() - 2
             };
-            if let Some(explicit) = task.model.as_deref().and_then(|m| split_model_route(m).map(|(p, id)| format!("{p}/{id}"))) {
-                if let Some(pos) = routing.escalation_ladder.iter().position(|r| r == &explicit) {
-                    let clamped = pos.min(max_dev_idx);
-                    return Ok((Some(routing.escalation_ladder[clamped].clone()), clamped as u32));
-                }
-                let idx = (task.escalation_index as usize).min(max_dev_idx);
-                return Ok((Some(explicit), idx as u32));
+            if let Some(pos) = explicit_pos {
+                let clamped = pos.min(max_dev_idx);
+                return Ok((Some(ladder[clamped].clone()), clamped as u32));
             }
             let idx = (task.escalation_index as usize).min(max_dev_idx);
-            return Ok((Some(routing.escalation_ladder[idx].clone()), idx as u32));
+            return Ok((Some(ladder[idx].clone()), idx as u32));
         }
-        if let Some(explicit) = task.model.as_deref().and_then(|m| split_model_route(m).map(|(p, id)| format!("{p}/{id}"))) {
-            let idx = routing
-                .escalation_ladder
-                .iter()
-                .position(|r| r == &explicit)
-                .map(|i| i as u32)
-                .unwrap_or(task.escalation_index);
-            return Ok((Some(explicit), idx));
+        if ladder.is_empty() {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "模型升级阶梯为空，无法为执行会话分配模型；请先在模型路由中配置 escalationLadder",
+            ));
         }
-        if !routing.escalation_ladder.is_empty() {
-            let idx = (task.escalation_index as usize).min(routing.escalation_ladder.len() - 1);
-            return Ok((Some(routing.escalation_ladder[idx].clone()), idx as u32));
+        if let Some(pos) = explicit_pos {
+            return Ok((Some(ladder[pos].clone()), pos as u32));
         }
-        Ok((None, task.escalation_index))
+        let idx = (task.escalation_index as usize).min(ladder.len() - 1);
+        Ok((Some(ladder[idx].clone()), idx as u32))
     }
 
     /// Resolve the Test Session model: strictly one tier above Dev (clamped to ladder top after repeat dev escalations).
@@ -758,15 +877,27 @@ impl TaskManagerEngine {
     }
 
     /// Resolve the Acceptance Session model: explicit override or highest test tier among the gate's tasks.
-    fn resolve_acceptance_model(&self, gate_tasks: &[&TaskRecord]) -> Option<String> {
+    fn resolve_acceptance_model(&self, gate_tasks: &[&TaskRecord]) -> Result<String> {
         let routing = self.store.load_routing().unwrap_or_default();
-        if let Some(explicit) = routing.acceptance_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(explicit.to_string());
+        if let Some(explicit) = routing
+            .acceptance_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let canonical = Self::canonical_model_route(explicit).ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid acceptanceModel route {explicit:?}; expected provider/model"),
+                )
+            })?;
+            return Ok(canonical);
         }
         let mut best_idx: Option<usize> = None;
         for t in gate_tasks {
             if let Some(tm) = t.test_model.as_deref()
-                && let Some(pos) = routing.escalation_ladder.iter().position(|r| r == tm)
+                && let Some(pos) = Self::canonical_model_route(tm)
+                    .and_then(|route| routing.escalation_ladder.iter().position(|r| r == &route))
             {
                 best_idx = Some(best_idx.map_or(pos, |b| b.max(pos)));
             } else if let Ok(tm) = self.resolve_test_model(t)
@@ -776,45 +907,55 @@ impl TaskManagerEngine {
             }
         }
         if let Some(idx) = best_idx {
-            return routing.escalation_ladder.get(idx).cloned();
+            if let Some(route) = routing.escalation_ladder.get(idx) {
+                return Ok(route.clone());
+            }
         }
         routing
             .escalation_ladder
             .get(1)
             .or_else(|| routing.escalation_ladder.first())
             .cloned()
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::InvalidInput,
+                    "模型升级阶梯为空且未配置 acceptanceModel，无法为验收会话分配模型",
+                )
+            })
     }
 
     fn resolve_next_escalated_model(&self, task: &TaskRecord, explicit_next: Option<&str>) -> Option<(String, u32)> {
         let routing = self.store.load_routing().unwrap_or_default();
-        if let Some(raw) = explicit_next.map(str::trim).filter(|s| !s.is_empty())
-            && let Some((p, m)) = split_model_route(raw)
-        {
-            let canonical = format!("{p}/{m}");
-            let idx = routing
-                .escalation_ladder
-                .iter()
-                .position(|r| r == &canonical)
-                .map(|i| i as u32)
-                .unwrap_or_else(|| task.escalation_index.saturating_add(1));
-            return Some((canonical, idx));
+        let ladder = &routing.escalation_ladder;
+        if let Some(raw) = explicit_next.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(canonical) = Self::canonical_model_route(raw)
+                && let Some(idx) = ladder.iter().position(|r| r == &canonical)
+            {
+                return Some((canonical, idx as u32));
+            }
+            eprintln!(
+                "[routing] ignoring explicit next model {raw:?} outside escalationLadder=[{}]",
+                ladder.join(" -> ")
+            );
         }
-        if routing.escalation_ladder.is_empty() {
-            return task.model.clone().map(|m| (m, task.escalation_index));
+        if ladder.is_empty() {
+            return None;
         }
         let cur_idx = task
             .model
             .as_deref()
-            .and_then(|m| routing.escalation_ladder.iter().position(|r| r == m))
+            .and_then(Self::canonical_model_route)
+            .and_then(|route| ladder.iter().position(|r| r == &route))
             .unwrap_or(task.escalation_index as usize);
-        let next_idx = (cur_idx + 1).min(routing.escalation_ladder.len() - 1);
-        Some((routing.escalation_ladder[next_idx].clone(), next_idx as u32))
+        let next_idx = (cur_idx + 1).min(ladder.len() - 1);
+        Some((ladder[next_idx].clone(), next_idx as u32))
     }
 
 
     fn model_ladder_rank(&self, route: &str) -> Option<usize> {
         let routing = self.store.load_routing().unwrap_or_default();
-        routing.escalation_ladder.iter().position(|r| r == route)
+        let canonical = Self::canonical_model_route(route)?;
+        routing.escalation_ladder.iter().position(|r| r == &canonical)
     }
 
     fn task_error_key(task_id: &str, phase: TaskPhase) -> String {
@@ -985,9 +1126,7 @@ impl TaskManagerEngine {
             .ok()
             .and_then(|r| r.manager_model);
         if let Some(entry) = existing {
-            if let Some(route) = manager_model.as_deref() {
-                let _ = self.apply_session_model(&entry.session_id, route).await;
-            }
+            self.apply_manager_model(&entry.session_id, manager_model.as_deref()).await?;
             return Ok(entry);
         }
         let cwd_str = git::ensure_project_dir(cwd).await?;
@@ -998,9 +1137,7 @@ impl TaskManagerEngine {
                 agent_preset: preset.to_string(),
             })
             .await?;
-        if let Some(route) = manager_model.as_deref() {
-            let _ = self.apply_session_model(&created.session_id, route).await;
-        }
+        self.apply_manager_model(&created.session_id, manager_model.as_deref()).await?;
         let stamp = now_ms();
         let entry = ManagerEntry {
             session_id: created.session_id.clone(),
@@ -1229,12 +1366,15 @@ impl TaskManagerEngine {
             .map(ToString::to_string)
             .unwrap_or_else(|| auto_title(content));
         // Only an explicit model under AI auto-select is honored, and never one the host no longer
-        // offers: a dead route silently falls back to the host default.
-        let model = match input.model {
-            Some(raw) if self.store.load_routing().unwrap_or_default().ai_auto_select => {
-                Some(self.check_model_route(&raw).await?)
+        // offers or one outside the configured escalation ladder.
+        let routing = self.store.load_routing().unwrap_or_default();
+        let model = match input.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) if routing.ai_auto_select => Some(self.check_task_model_route(raw, &routing).await?),
+            Some(raw) => {
+                eprintln!("[routing] ignoring per-task model {raw:?} on task_create because aiAutoSelect is off");
+                None
             }
-            _ => None,
+            None => None,
         };
         let task = TaskRecord {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1408,7 +1548,17 @@ impl TaskManagerEngine {
             }
         };
         let model_reason = match chosen_model.as_deref() {
-            Some(route) => self.apply_model_reason(&created.session_id, route, "首次执行".into()).await,
+            Some(route) => match self.apply_session_model(&created.session_id, route).await {
+                Ok(()) => "首次执行".to_string(),
+                Err(err) => {
+                    self.rollback_worktree(created_worktree).await;
+                    eprintln!(
+                        "[routing] task {} start aborted: model {route} could not be applied: {}",
+                        task.id, err.message
+                    );
+                    return Err(err);
+                }
+            },
             None => "首次执行".to_string(),
         };
 
@@ -1714,11 +1864,22 @@ impl TaskManagerEngine {
         let task = self.load_task(task_id)?;
         let resolved_model = self.resolve_test_model(&task)?;
         let test_model = match model_override {
-            Some(m) => m,
-            None => match task.test_model.as_deref() {
-                Some(cur) if self.model_ladder_rank(cur) > self.model_ladder_rank(&resolved_model) => cur.to_string(),
-                _ => resolved_model,
+            Some(m) => match Self::canonical_model_route(&m) {
+                Some(route) if self.model_ladder_rank(&route).is_some() => route,
+                _ => {
+                    eprintln!(
+                        "[routing] ignoring test model override {m:?} outside escalationLadder; using {resolved_model}"
+                    );
+                    resolved_model
+                }
             },
+            None => {
+                let cur = task.test_model.as_deref().and_then(Self::canonical_model_route);
+                match cur {
+                    Some(cur) if self.model_ladder_rank(&cur) > self.model_ladder_rank(&resolved_model) => cur,
+                    _ => resolved_model,
+                }
+            }
         };
         let diff = git::diff_summary(Path::new(&task.directory)).await;
         let is_followup = !force_new_session && task.test_session_id.is_some();
@@ -1730,7 +1891,13 @@ impl TaskManagerEngine {
                 None => self.create_exec_session(&task.directory).await?.session_id,
             }
         };
-        let _ = self.apply_session_model(&test_sid, &test_model).await;
+        if let Err(err) = self.apply_session_model(&test_sid, &test_model).await {
+            eprintln!(
+                "[routing] test session {test_sid} model {test_model} could not be applied: {}",
+                err.message
+            );
+            return Err(err);
+        }
         let mut prospective = task.clone();
         prospective.test_session_id = Some(test_sid.clone());
         prospective.test_model = Some(test_model.clone());
@@ -1960,7 +2127,13 @@ impl TaskManagerEngine {
                         None => self.create_exec_session(&existing.directory).await?.session_id,
                     };
                     if let Some(route) = escalated_route.as_deref() {
-                        let _ = self.apply_session_model(&dev_sid, route).await;
+                        if let Err(err) = self.apply_session_model(&dev_sid, route).await {
+                            eprintln!(
+                                "[routing] dev session {dev_sid} escalation model {route} could not be applied: {}",
+                                err.message
+                            );
+                            return Err(err);
+                        }
                     }
                     self.bridge
                         .deliver_message(DeliverMessageRequest {
@@ -2827,10 +3000,17 @@ impl TaskManagerEngine {
                 }
             }
 
-            // 6.5 Reject per-task model routes the host does not offer before any mutation.
+            // 6.5 Reject per-task model routes outside the ladder or not offered by the host before any mutation.
+            let routing_for_models = self.store.load_routing().unwrap_or_default();
             for t_in in &input.upsert_tasks {
-                if let Some(raw) = t_in.model.as_deref() {
-                    self.check_model_route(raw).await?;
+                if let Some(raw) = t_in.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if routing_for_models.ai_auto_select {
+                        self.check_task_model_route(raw, &routing_for_models).await?;
+                    } else {
+                        eprintln!(
+                            "[routing] ignoring per-task model {raw:?} on task_refactor because aiAutoSelect is off"
+                        );
+                    }
                 }
             }
 
@@ -2867,9 +3047,9 @@ impl TaskManagerEngine {
                     if let Some(ref raw_model) = t_in.model {
                         let routing = self.store.load_routing().unwrap_or_default();
                         if routing.ai_auto_select
-                            && let Some((p, m)) = split_model_route(raw_model)
+                            && let Some(canonical) = Self::canonical_model_route(raw_model)
                         {
-                            existing.model = Some(format!("{p}/{m}"));
+                            existing.model = Some(canonical);
                         }
                     }
                     if let Some(paused) = t_in.paused {
@@ -2952,7 +3132,7 @@ impl TaskManagerEngine {
                             model: {
                                 let routing = self.store.load_routing().unwrap_or_default();
                                 if routing.ai_auto_select {
-                                    t_in.model.and_then(|m| split_model_route(&m).map(|(p, id)| format!("{p}/{id}")))
+                                    t_in.model.as_deref().and_then(Self::canonical_model_route)
                                 } else {
                                     None
                                 }
@@ -3210,12 +3390,29 @@ impl TaskManagerEngine {
             } else {
                 (project_root.clone(), wt_lines)
             };
-            let resolved_model = self.resolve_acceptance_model(&gate_tasks);
+            let resolved_model = self.resolve_acceptance_model(&gate_tasks)?;
             let acc_model = match model_override {
-                Some(m) => Some(m),
-                None => match (gate.acceptance_model.as_deref(), resolved_model.as_deref()) {
-                    (Some(cur), Some(res)) if self.model_ladder_rank(cur) > self.model_ladder_rank(res) => Some(cur.to_string()),
-                    _ => resolved_model,
+                Some(m) => match Self::canonical_model_route(&m) {
+                    Some(route)
+                        if Self::route_is_configured(
+                            &self.store.load_routing().unwrap_or_default(),
+                            &route,
+                        ) =>
+                    {
+                        Some(route)
+                    }
+                    _ => {
+                        eprintln!(
+                            "[routing] ignoring acceptance model override {m:?}; using {resolved_model}"
+                        );
+                        Some(resolved_model)
+                    }
+                },
+                None => match gate.acceptance_model.as_deref() {
+                    Some(cur) if self.model_ladder_rank(cur) > self.model_ladder_rank(&resolved_model) => {
+                        Some(cur.to_string())
+                    }
+                    _ => Some(resolved_model),
                 },
             };
             let is_followup = !force_new_session && gate.acceptance_session_id.is_some();
@@ -3238,7 +3435,13 @@ impl TaskManagerEngine {
             }
         };
         if let Some(route) = acc_model.as_deref() {
-            let _ = self.apply_session_model(&acc_sid, route).await;
+            if let Err(err) = self.apply_session_model(&acc_sid, route).await {
+                eprintln!(
+                    "[routing] acceptance session {acc_sid} model {route} could not be applied: {}",
+                    err.message
+                );
+                return Err(err);
+            }
         }
         let base_brief = briefs::acceptance_session_brief(
             &project_root,
@@ -5468,15 +5671,6 @@ mod tests {
             Box::pin(async move { Ok(Vec::new()) })
         }
 
-        fn select_model(&self, _session_id: String, _provider: String, _model: String) -> BoxFuture<'_, Result<()>> {
-            Box::pin(async move {
-                match *self.fail_select_model.lock().unwrap() {
-                    Some(code) => Err(OrchestratorError::new(code, "host refused the model")),
-                    None => Ok(()),
-                }
-            })
-        }
-
         fn list_model_catalog(&self) -> BoxFuture<'_, Result<Vec<ModelCatalogEntry>>> {
             Box::pin(async move { Ok(self.catalog.lock().unwrap().clone()) })
         }
@@ -5489,6 +5683,9 @@ mod tests {
 
         fn select_model(&self, session_id: String, provider: String, model: String) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move {
+                if let Some(code) = *self.fail_select_model.lock().unwrap() {
+                    return Err(OrchestratorError::new(code, "host refused the model"));
+                }
                 self.selected_models.lock().unwrap().push((session_id, format!("{provider}/{model}")));
                 Ok(())
             })
@@ -5639,31 +5836,44 @@ mod tests {
             batch: None,
             depends_on: Vec::new(),
             model: model.map(ToString::to_string),
+            skip_test: None,
             start_now: false,
             source: None,
         }
     }
 
     #[tokio::test]
-    async fn per_task_model_route_must_be_in_the_host_catalog() {
+    async fn per_task_model_route_must_be_in_ladder_and_host_catalog() {
         let (tmp, bridge, engine) = make_engine();
         let proj = tmp.path().join("catalog");
         let path = proj.to_string_lossy().to_string();
 
         // An empty catalog means the host cannot answer, so the write is allowed.
         let unknown = engine
-            .create_task(per_task_input(&path, Some("ghost/some-model")), None)
+            .create_task(per_task_input(&path, Some("sensenova/deepseek-flash")), None)
             .await
             .unwrap();
-        assert_eq!(unknown.model.as_deref(), Some("ghost/some-model"));
+        assert_eq!(unknown.model.as_deref(), Some("sensenova/deepseek-flash"));
 
-        // With a real catalog a route it does not list is rejected instead of stored.
-        *bridge.catalog.lock().unwrap() = vec![model_entry("sensenova/deepseek-flash")];
+        // Even when the host lists it, a route outside the escalation ladder is rejected.
+        *bridge.catalog.lock().unwrap() = vec![
+            model_entry("sensenova/deepseek-flash"),
+            model_entry("deepseek-account/deepseek-v4-pro"),
+        ];
         let err = engine
-            .create_task(per_task_input(&path, Some("ghost/some-model")), None)
+            .create_task(per_task_input(&path, Some("deepseek-account/deepseek-v4-pro")), None)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("escalationLadder"), "{}", err.message);
+
+        // A ladder route the host does not offer is rejected too.
+        let err = engine
+            .create_task(per_task_input(&path, Some("agy-acp/claude-opus-5-5")), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("not offered"), "{}", err.message);
 
         let ok = engine
             .create_task(per_task_input(&path, Some(" sensenova/deepseek-flash ")), None)
@@ -5673,7 +5883,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_model_is_recorded_in_the_task_history() {
+    async fn refused_model_blocks_start_instead_of_dispatching_on_unknown_default() {
         let (tmp, bridge, engine) = make_engine();
         let proj = tmp.path().join("refused");
         *bridge.catalog.lock().unwrap() = vec![model_entry("sensenova/deepseek-flash")];
@@ -5686,20 +5896,294 @@ mod tests {
         .unwrap();
 
         *bridge.fail_select_model.lock().unwrap() = Some(ErrorCode::InternalError);
-        let started = engine.start_execution(&task.id, None).await.unwrap();
-        let reason = started.task.model_history.first().unwrap().reason.clone();
-        assert!(reason.contains("模型未生效"), "reason: {reason}");
+        let err = engine.start_execution(&task.id, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(bridge.delivered.lock().unwrap().is_empty());
 
         *bridge.fail_select_model.lock().unwrap() = None;
-        let clean = engine
-            .create_task(
-            per_task_input(&proj.to_string_lossy(), Some("sensenova/deepseek-flash")),
-            None,
-        )
-        .await
-        .unwrap();
-        let started = engine.start_execution(&clean.id, None).await.unwrap();
+        let started = engine.start_execution(&task.id, None).await.unwrap();
         assert_eq!(started.task.model_history.first().unwrap().reason, "首次执行");
+    }
+
+    #[tokio::test]
+    async fn ai_auto_select_off_ignores_task_models_and_legacy_cards() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("auto-off");
+        let path = proj.to_string_lossy().to_string();
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some("sensenova/deepseek-flash".into()),
+                acceptance_model: None,
+                ai_auto_select: false,
+                escalation_ladder: vec![
+                    "sensenova/deepseek-flash".into(),
+                    "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
+                ],
+            })
+            .unwrap();
+        let tier2 = "nvidia-nim/moonshotai/kimi-k3.1-pro";
+        let created = engine
+            .create_task(per_task_input(&path, Some(tier2)), None)
+            .await
+            .unwrap();
+        assert_eq!(created.model, None, "aiAutoSelect=false must ignore task_create model");
+
+        let refactored = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: path.clone(),
+                    upsert_tasks: vec![TaskUpsertInput {
+                        id: Some(created.id.clone()),
+                        title: None,
+                        content: None,
+                        goal_id: None,
+                        batch: None,
+                        depends_on: None,
+                        run_mode: None,
+                        needs_review: None,
+                        paused: None,
+                        pause_reason: None,
+                        model: Some(tier2.into()),
+                        skip_test: None,
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let updated = refactored.tasks.iter().find(|t| t.id == created.id).unwrap();
+        assert_eq!(updated.model, None, "aiAutoSelect=false must ignore task_refactor model");
+
+        // Legacy cards carrying an explicit model are ignored too while auto-select is off.
+        engine
+            .store
+            .mutate_task(&created.id, |t| {
+                t.model = Some(tier2.to_string());
+                Ok(())
+            })
+            .unwrap();
+        let started = engine.start_execution(&created.id, None).await.unwrap();
+        assert_eq!(started.task.model.as_deref(), Some("sensenova/deepseek-flash"));
+        assert!(!bridge
+            .selected_models
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, route)| route == tier2));
+    }
+
+    #[tokio::test]
+    async fn legacy_task_model_outside_ladder_is_never_selected() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("legacy");
+        let path = proj.to_string_lossy().to_string();
+        let rogue = "deepseek-account/deepseek-v4-pro";
+
+        let skipped = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        engine
+            .store
+            .mutate_task(&skipped.id, |t| {
+                t.model = Some(rogue.to_string());
+                t.skip_test = true;
+                t.escalation_index = 99;
+                Ok(())
+            })
+            .unwrap();
+        let started = engine.start_execution(&skipped.id, None).await.unwrap();
+        assert_eq!(started.task.model.as_deref(), Some("agy-acp/claude-opus-5-5"));
+        assert_eq!(started.task.escalation_index, 4);
+
+        let tested = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        engine
+            .store
+            .mutate_task(&tested.id, |t| {
+                t.model = Some(rogue.to_string());
+                Ok(())
+            })
+            .unwrap();
+        let started = engine.start_execution(&tested.id, None).await.unwrap();
+        assert_eq!(started.task.model.as_deref(), Some("sensenova/deepseek-flash"));
+        assert_eq!(started.task.escalation_index, 0);
+
+        let selected = bridge.selected_models.lock().unwrap().clone();
+        assert!(selected.iter().any(|(_, route)| route == "agy-acp/claude-opus-5-5"));
+        assert!(selected.iter().any(|(_, route)| route == "sensenova/deepseek-flash"));
+        assert!(selected.iter().all(|(_, route)| route != rogue), "selected: {selected:?}");
+    }
+
+    #[tokio::test]
+    async fn empty_ladder_rejects_execution_and_single_tier_only_allows_skip_test() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("ladders");
+        let path = proj.to_string_lossy().to_string();
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: None,
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec![],
+            })
+            .unwrap();
+        let task = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        engine
+            .store
+            .mutate_task(&task.id, |t| {
+                t.skip_test = true;
+                Ok(())
+            })
+            .unwrap();
+        let err = engine.start_execution(&task.id, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(bridge.delivered.lock().unwrap().is_empty());
+        assert_eq!(
+            engine.resolve_acceptance_model(&[]).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some("sensenova/deepseek-flash".into()),
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec!["sensenova/deepseek-flash".into()],
+            })
+            .unwrap();
+        let tested = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let err = engine.start_execution(&tested.id, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("至少需要配置 2 档"), "{}", err.message);
+
+        let skipped = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        engine
+            .store
+            .mutate_task(&skipped.id, |t| {
+                t.skip_test = true;
+                t.escalation_index = 42;
+                Ok(())
+            })
+            .unwrap();
+        let started = engine.start_execution(&skipped.id, None).await.unwrap();
+        assert_eq!(started.task.model.as_deref(), Some("sensenova/deepseek-flash"));
+        assert_eq!(started.task.escalation_index, 0);
+        assert!(!bridge.delivered.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn next_escalated_route_ignores_explicit_model_outside_ladder() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("next-route");
+        let path = proj.to_string_lossy().to_string();
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some("sensenova/deepseek-flash".into()),
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec![
+                    "sensenova/deepseek-flash".into(),
+                    "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
+                ],
+            })
+            .unwrap();
+        let task = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let mut task = engine.store.get_task(&task.id).unwrap().unwrap();
+        task.model = Some("sensenova/deepseek-flash".into());
+        assert_eq!(
+            engine.resolve_next_escalated_model(&task, Some("deepseek-account/deepseek-v4-pro")),
+            Some(("nvidia-nim/moonshotai/kimi-k3.1-pro".to_string(), 1))
+        );
+
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: None,
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec![],
+            })
+            .unwrap();
+        task.model = Some("deepseek-account/deepseek-v4-pro".into());
+        assert_eq!(engine.resolve_next_escalated_model(&task, None), None);
+    }
+
+    #[tokio::test]
+    async fn dispatch_layer_refuses_unconfigured_models_and_honors_acceptance_config() {
+        let (_tmp, bridge, engine) = make_engine();
+        let rogue = "deepseek-account/deepseek-v4-pro";
+        let err = engine.apply_session_model("guard-sid", rogue).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("not configured"), "{}", err.message);
+        assert!(bridge.selected_models.lock().unwrap().is_empty());
+
+        *bridge.catalog.lock().unwrap() = vec![model_entry("sensenova/deepseek-flash")];
+        let err = engine
+            .apply_session_model("guard-sid", "agy-acp/gemini-4-neon")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("not offered"), "{}", err.message);
+
+        engine
+            .apply_session_model("guard-sid", "sensenova/deepseek-flash")
+            .await
+            .unwrap();
+        assert_eq!(
+            bridge.selected_models.lock().unwrap().as_slice(),
+            &[("guard-sid".to_string(), "sensenova/deepseek-flash".to_string())]
+        );
+
+        bridge.catalog.lock().unwrap().clear();
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: None,
+                acceptance_model: Some(" deepseek-account/deepseek-v4-pro ".into()),
+                ai_auto_select: true,
+                escalation_ladder: vec!["sensenova/deepseek-flash".into()],
+            })
+            .unwrap();
+        assert_eq!(engine.resolve_acceptance_model(&[]).unwrap(), rogue);
+        engine.apply_session_model("acceptance-sid", rogue).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manager_session_applies_configured_model_or_logged_ladder_fallback() {
+        let (tmp, bridge, engine) = make_engine();
+        let cwd = tmp.path().join("pm");
+        *bridge.catalog.lock().unwrap() = vec![model_entry("auto-router/auto")];
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some("sensenova/deepseek-flash".into()),
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec![
+                    "auto-router/auto".into(),
+                    "sensenova/deepseek-flash".into(),
+                ],
+            })
+            .unwrap();
+        let entry = engine
+            .ensure_manager_session("global", &cwd, PROJECT_MANAGER_PRESET, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            bridge.selected_models.lock().unwrap().as_slice(),
+            &[(entry.session_id.clone(), "auto-router/auto".to_string())]
+        );
+
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some("auto-router/auto".into()),
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec!["auto-router/auto".into()],
+            })
+            .unwrap();
+        let reused = engine
+            .ensure_manager_session("global", &cwd, PROJECT_MANAGER_PRESET, None)
+            .await
+            .unwrap();
+        assert_eq!(reused.session_id, entry.session_id);
+        assert_eq!(bridge.selected_models.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

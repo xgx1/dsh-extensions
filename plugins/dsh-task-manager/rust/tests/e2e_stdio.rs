@@ -106,7 +106,7 @@ impl Harness {
             "listArchivedSessions" => json!({ "ids": [] }),
             "getGoalPhase" => json!({ "phase": null }),
             "readTimelineProgress" => json!({ "summaries": {} }),
-            "selectModel" => json!({}),
+            "selectModel" => json!({ "ok": true }),
             "listModelCatalog" => json!({ "models": [] }),
             other => panic!("unexpected host_req method: {other}"),
         }

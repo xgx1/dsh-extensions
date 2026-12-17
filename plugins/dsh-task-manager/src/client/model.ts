@@ -699,10 +699,10 @@ export function shortModelName(route: string): string {
   return slash >= 0 ? rest.slice(slash + 1) : rest
 }
 export function nextEscalatedModel(task: Pick<TaskRecord, 'model' | 'escalationIndex'>, ladder: readonly string[]): string | undefined {
-  if (ladder.length === 0) return task.model
+  if (ladder.length === 0) return undefined
   const curIdx = task.model ? ladder.indexOf(task.model) : -1
   const baseIdx = curIdx >= 0 ? curIdx : (task.escalationIndex ?? 0)
-  return ladder[Math.min(baseIdx + 1, ladder.length - 1)]
+  return ladder[Math.min(Math.max(baseIdx + 1, 0), ladder.length - 1)]
 }
 export function shortPath(p: string): string {
   const parts = p.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean)

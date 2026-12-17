@@ -817,6 +817,17 @@ fn format_task_list_text(
             rv.routing.ai_auto_select,
             rv.routing.escalation_ladder.join(" -> ")
         );
+        if rv.routing.ai_auto_select {
+            let _ = write!(
+                out,
+                "\n任务 `model` 只能从 escalationLadder 选择（阶梯外路由会被拒绝）：[{}]",
+                rv.routing.escalation_ladder.join(", ")
+            );
+        } else {
+            out.push_str(
+                "\nAI 自动选模已关闭：task_create/task_refactor 传入的 model 会被忽略，执行模型仅按 ladder 决定",
+            );
+        }
         let routes: Vec<&str> = rv
             .available_models
             .iter()
@@ -825,7 +836,12 @@ fn format_task_list_text(
         if !routes.is_empty() {
             let shown = routes.len().min(20);
             let extra = if routes.len() > shown { format!(" (+{})", routes.len() - shown) } else { String::new() };
-            let _ = write!(out, "\n可用模型：[{}]{}", routes[..shown].join(", "), extra);
+            let _ = write!(
+                out,
+                "\n宿主可用模型（仅配置参考，不等同允许集合）：[{}]{}",
+                routes[..shown].join(", "),
+                extra
+            );
         }
     }
     out

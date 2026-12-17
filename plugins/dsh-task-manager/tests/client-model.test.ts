@@ -560,6 +560,10 @@ describe('Project DAG layout, official Timeline projection, and model escalation
     expect(nextEscalatedModel({ model: 'sensenova/deepseek-flash' }, ladder)).toBe('nvidia-nim/moonshotai/kimi-k3.1-pro')
     expect(nextEscalatedModel({ model: 'nvidia-nim/moonshotai/kimi-k3.1-pro' }, ladder)).toBe('agy-acp/gemini-3-pro')
     expect(nextEscalatedModel({ model: 'agy-acp/gemini-3-pro' }, ladder)).toBe('agy-acp/gemini-3-pro')
+    // Out-of-ladder task cards must never be re-selected; empty ladder yields no model at all.
+    expect(nextEscalatedModel({ model: 'deepseek-account/deepseek-v4-pro' }, ladder)).toBe('nvidia-nim/moonshotai/kimi-k3.1-pro')
+    expect(nextEscalatedModel({ model: 'sensenova/deepseek-flash' }, [])).toBeUndefined()
+    expect(nextEscalatedModel({ model: 'deepseek-account/deepseek-v4-pro', escalationIndex: 99 }, ladder)).toBe('agy-acp/gemini-3-pro')
   })
 
   it('marks finalized dependency-met goal with zero tasks as empty instead of misleading ready', () => {
