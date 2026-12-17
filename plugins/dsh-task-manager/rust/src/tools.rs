@@ -3,7 +3,7 @@
 use crate::graph;
 use crate::models::{
     ErrorCode, GateVerdict, OrchestratorError, ProjectGraph, Result, RunMode, Status,
-    TaskRecord, ToolRole, summarize_projects,
+    TaskAttachment, TaskRecord, ToolRole, summarize_projects,
 };
 use crate::orchestrator::RoutingView;
 use std::fmt::Write;
@@ -88,7 +88,21 @@ fn all_specs() -> Vec<ToolSpec> {
                     "batch": { "type": "string", "description": "所属批次标识（如 第1批）" },
                     "dependsOn": { "type": "array", "items": { "type": "string" }, "description": "前置依赖任务 ID 列表" },
                     "model": { "type": "string", "description": "可选执行模型路由（provider/model，开启 AI 自动选模时生效）" },
-                    "skipTest": { "type": "boolean", "description": "仅纯文档/配置类任务传 true 跳过独立测试会话；代码任务请保持默认 false" }
+                    "skipTest": { "type": "boolean", "description": "仅纯文档/配置类任务传 true 跳过独立测试会话；代码任务请保持默认 false" },
+                    "attachments": {
+                        "type": "array",
+                        "description": "可选任务附件引用（来自上传接口/简报的 {kind:'image'|'file', attachment:{...}, addedAt} 对象数组，最多 20 个，按 attachmentId 去重）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["image", "file"] },
+                                "attachment": { "type": "object", "description": "ImageAttachmentRef 或 FileAttachmentRef（attachmentId 为 sha256:<64hex>）" },
+                                "addedAt": { "type": "integer" }
+                            },
+                            "required": ["kind", "attachment"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
                 "required": ["project", "text"],
                 "additionalProperties": false
@@ -161,7 +175,21 @@ fn all_specs() -> Vec<ToolSpec> {
                                 "paused": { "type": "boolean" },
                                 "pauseReason": { "type": "string" },
                                 "model": { "type": "string", "description": "可选执行模型路由（provider/model）" },
-                                "skipTest": { "type": "boolean", "description": "仅纯文档/配置任务传 true 跳过独立测试会话" }
+                                "skipTest": { "type": "boolean", "description": "仅纯文档/配置任务传 true 跳过独立测试会话" },
+                                "attachments": {
+                                    "type": "array",
+                                    "description": "可选任务附件引用（提供则替换该任务附件列表，按 attachmentId 去重；不传则保留原附件）",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "kind": { "type": "string", "enum": ["image", "file"] },
+                                            "attachment": { "type": "object" },
+                                            "addedAt": { "type": "integer" }
+                                        },
+                                        "required": ["kind", "attachment"],
+                                        "additionalProperties": false
+                                    }
+                                }
                             },
                             "additionalProperties": false
                         }
@@ -389,6 +417,8 @@ struct CreateArgs {
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
+    attachments: Vec<TaskAttachment>,
+    #[serde(default)]
     run_mode: Option<RunMode>,
     #[serde(default)]
     needs_review: Option<bool>,
@@ -526,6 +556,7 @@ pub async fn call(
                         title: a.title,
                         content: a.text,
                         project: a.project,
+                        attachments: a.attachments,
                         run_mode: a.run_mode,
                         needs_review: a.needs_review,
                         goal_id: a.goal_id,
@@ -731,6 +762,12 @@ fn format_task_list_text(
             .map(|g| format!(" [goal:{g}]"))
             .unwrap_or_default();
         let _ = write!(out, "\n- [{}] {} ({}){} — {}", t.status, t.title, t.id, goal_tag, t.project);
+        let attach_tag = if t.attachments.is_empty() {
+            String::new()
+        } else {
+            format!(" [附件:{}]", t.attachments.len())
+        };
+        let _ = write!(out, "{attach_tag}");
     }
     for g in graphs {
         let proj_tasks: Vec<TaskRecord> = all_tasks
@@ -1041,5 +1078,94 @@ mod tests {
         assert!(list_text.contains("g-present"), "task_list text must include empty goal g-present: {list_text}");
         assert!(list_text.contains("0/0"), "task_list text must include 0/0 count for empty goal: {list_text}");
         assert!(list_text.contains("gate-final"), "task_list text must include acceptance gates: {list_text}");
+    }
+
+    #[tokio::test]
+    async fn task_create_and_refactor_accept_attachments_and_task_list_shows_counts() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let engine = TaskManagerEngine::new(
+            store,
+            Arc::new(DummyBridge(AtomicUsize::new(0))),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: None,
+            },
+        );
+        let proj = tmp.path().join("attach-tools").to_string_lossy().to_string();
+        let file_hex = "a".repeat(64);
+        let created = call(
+            &engine,
+            "task_create",
+            json!({
+                "project": proj,
+                "text": "带视频附件的任务",
+                "attachments": [{
+                    "kind": "file",
+                    "attachment": { "attachmentId": format!("sha256:{file_hex}"), "name": "clip.mp4", "bytes": 2048 },
+                    "addedAt": 123
+                }]
+            }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        let tid = created.data["taskId"].as_str().unwrap().to_string();
+        assert_eq!(created.data["task"]["attachments"][0]["kind"], "file");
+        assert_eq!(created.data["task"]["attachments"][0]["attachment"]["name"], "clip.mp4");
+
+        let listed = call(&engine, "task_list", json!({ "project": proj }), None, ToolRole::Project)
+            .await
+            .unwrap();
+        let text = listed.data["text"].as_str().unwrap();
+        assert!(text.contains("[附件:1]"), "task_list text must show attachment count: {text}");
+
+        let image_hex = "b".repeat(64);
+        let refactored = call(
+            &engine,
+            "task_refactor",
+            json!({
+                "project": proj,
+                "autoStart": false,
+                "upsertTasks": [{
+                    "id": tid,
+                    "attachments": [{
+                        "kind": "image",
+                        "attachment": {
+                            "attachmentId": format!("sha256:{image_hex}"),
+                            "mediaType": "image/png",
+                            "bytes": 99,
+                            "width": 10,
+                            "height": 20
+                        },
+                        "addedAt": 456
+                    }]
+                }]
+            }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        let task = &refactored.data["tasks"][0];
+        assert_eq!(task["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(task["attachments"][0]["kind"], "image");
+        assert_eq!(task["attachments"][0]["attachment"]["width"], 10);
+
+        let bad = call(
+            &engine,
+            "task_create",
+            json!({
+                "project": proj,
+                "text": "坏附件",
+                "attachments": [{ "kind": "file", "attachment": { "attachmentId": "nope", "name": "x", "bytes": 1 } }]
+            }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad.code, ErrorCode::InvalidInput);
     }
 }

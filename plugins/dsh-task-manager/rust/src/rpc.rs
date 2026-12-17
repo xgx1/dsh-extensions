@@ -576,6 +576,15 @@ struct ResumeCheckLiveParams {
     status: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskAttachmentRefParams {
+    #[serde(default)]
+    task_id: String,
+    #[serde(default, alias = "id")]
+    attachment_id: String,
+}
+
 fn parse_role(raw: Option<&str>) -> Result<ToolRole> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(ToolRole::General),
@@ -625,6 +634,11 @@ pub async fn dispatch_rpc(
             let req: HttpRequest = parse_params(method, params)?;
             let res = http::handle_http(engine, req).await;
             serde_json::to_value(res).map_err(internal)
+        }
+        "task.attachment_ref" => {
+            let p: TaskAttachmentRefParams = parse_params(method, params)?;
+            let attachment = engine.attachment_ref(&p.task_id, &p.attachment_id)?;
+            Ok(json!({ "attachment": attachment }))
         }
         "resume.event" => {
             let p: ResumeEventParams = parse_params(method, params)?;

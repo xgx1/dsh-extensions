@@ -1,7 +1,9 @@
 //! Exact 13 HTTP routes under `/plugins/dsh-task-manager` with strict method,
 //! body-size (413), content-type (415), JSON validation (400), and `Cache-Control: no-store`.
 
-use crate::models::{ErrorCode, ModelRoutingConfig, OrchestratorError, RunMode, SidebarDoneState};
+use crate::models::{
+    ErrorCode, ModelRoutingConfig, OrchestratorError, RunMode, SidebarDoneState, TaskAttachment,
+};
 use crate::orchestrator::{CreateTaskInput, GraphActionInput, TaskManagerEngine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -147,6 +149,8 @@ struct CreateTaskBody {
     content: String,
     project: String,
     #[serde(default)]
+    attachments: Vec<TaskAttachment>,
+    #[serde(default)]
     run_mode: Option<RunMode>,
     #[serde(default)]
     needs_review: Option<bool>,
@@ -289,6 +293,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                         title: body.title,
                         content: body.content,
                         project: body.project,
+                        attachments: body.attachments,
                         run_mode: body.run_mode,
                         needs_review: body.needs_review,
                         goal_id: body.goal_id,
@@ -582,5 +587,65 @@ mod tests {
         let mut rec = req("POST", "/plugins/dsh-task-manager/reconcile", "");
         rec.content_type = None;
         assert_eq!(handle_http(&engine, rec).await.status, 200);
+    }
+
+    #[tokio::test]
+    async fn create_task_accepts_attachments_and_rejects_invalid_ones() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let engine = TaskManagerEngine::new(
+            store,
+            Arc::new(StubBridge(AtomicUsize::new(0))),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: None,
+            },
+        );
+        let proj = tmp.path().join("proj").to_string_lossy().to_string();
+        let hex = "a".repeat(64);
+        let valid = json!({
+            "content": "带附件任务",
+            "project": proj,
+            "attachments": [
+                {
+                    "kind": "image",
+                    "attachment": {
+                        "attachmentId": format!("sha256:{hex}"),
+                        "mediaType": "image/png",
+                        "bytes": 1234,
+                        "width": 640,
+                        "height": 480,
+                        "name": "shot.png"
+                    },
+                    "addedAt": 100
+                },
+                {
+                    "kind": "file",
+                    "attachment": {
+                        "attachmentId": format!("sha256:{}", "b".repeat(64)),
+                        "name": "demo.mp4",
+                        "bytes": 52_428_800
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let created = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/tasks", &valid)).await;
+        assert_eq!(created.status, 201);
+        let body: Value = serde_json::from_str(&created.body).unwrap();
+        assert_eq!(body["attachments"].as_array().unwrap().len(), 2);
+        assert_eq!(body["attachments"][0]["kind"], "image");
+        assert_eq!(body["attachments"][1]["attachment"]["name"], "demo.mp4");
+
+        let bad = json!({
+            "content": "坏附件任务",
+            "project": proj,
+            "attachments": [{ "kind": "file", "attachment": { "attachmentId": "bad", "name": "x.bin", "bytes": 1 } }]
+        })
+        .to_string();
+        let rejected = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/tasks", &bad)).await;
+        assert_eq!(rejected.status, 400);
+        let err_body: Value = serde_json::from_str(&rejected.body).unwrap();
+        assert_eq!(err_body["code"], "INVALID_INPUT");
     }
 }

@@ -18,9 +18,9 @@ use crate::models::{
     MAX_CONCURRENT_PER_PROJECT, MAX_TEST_ROUNDS, MAX_VERDICT_NUDGES, ManagerEntry,
     ManualAcceptanceGuide, ModelAttempt, ModelCatalogEntry, ModelRoutingConfig, OrchestratorError,
     PROJECT_MANAGER_PRESET, ProjectGraph, QuestionAnswer, Result, RunMode, SidebarDoneState,
-    StateSnapshot, Status, TaskPhase, TaskQuestion, TaskRecord, TaskReport, ToolRole, auto_title,
-    normalize_routing_config, now_ms, split_model_route, strip_done_title_suffix,
-    summarize_projects, validate_session_ids,
+    StateSnapshot, Status, TaskAttachment, TaskPhase, TaskQuestion, TaskRecord, TaskReport, ToolRole,
+    auto_title, merge_task_attachments, normalize_routing_config, now_ms, split_model_route,
+    strip_done_title_suffix, summarize_projects, validate_session_ids, validate_task_attachments,
 };
 use crate::resume::{self, EventDecision, LiveAgent, ResumeSelection, StoredHeader};
 use crate::store::Store;
@@ -91,6 +91,7 @@ pub struct CreateTaskInput {
     pub title: Option<String>,
     pub content: String,
     pub project: String,
+    pub attachments: Vec<TaskAttachment>,
     pub run_mode: Option<RunMode>,
     pub needs_review: Option<bool>,
     pub goal_id: Option<String>,
@@ -147,6 +148,8 @@ pub struct TaskUpsertInput {
     pub title: Option<String>,
     #[serde(default)]
     pub content: Option<String>,
+    #[serde(default)]
+    pub attachments: Option<Vec<TaskAttachment>>,
     #[serde(default)]
     pub goal_id: Option<String>,
     #[serde(default)]
@@ -1123,6 +1126,7 @@ impl TaskManagerEngine {
                 id: uuid::Uuid::new_v4().to_string(),
                 title,
                 content: content.to_string(),
+                attachments: Vec::new(),
                 status: Status::Queued,
                 project: project_root.clone(),
                 directory: dir,
@@ -1196,6 +1200,22 @@ impl TaskManagerEngine {
 
     // --- Direct Task Creation & Execution ---
 
+    /// 查询某任务上登记的附件（TS 读取路由据此校验归属）；不存在返回 None。
+    pub fn attachment_ref(&self, task_id: &str, attachment_id: &str) -> Result<Option<TaskAttachment>> {
+        let task_id = task_id.trim();
+        let attachment_id = attachment_id.trim();
+        if task_id.is_empty() || attachment_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(task) = self.store.get_task(task_id)? else {
+            return Ok(None);
+        };
+        Ok(task
+            .attachments
+            .into_iter()
+            .find(|item| item.attachment_id() == attachment_id))
+    }
+
     pub async fn create_task(
         &self,
         input: CreateTaskInput,
@@ -1205,6 +1225,7 @@ impl TaskManagerEngine {
         if content.is_empty() {
             return Err(OrchestratorError::new(ErrorCode::InvalidInput, "task content is required"));
         }
+        let attachments = validate_task_attachments(input.attachments)?;
         let resolved = self.resolve_path(&input.project)?;
         let dir = git::ensure_project_dir(&resolved).await?;
         let project_root = git::git_root_of(Path::new(&dir)).await;
@@ -1240,6 +1261,7 @@ impl TaskManagerEngine {
             id: uuid::Uuid::new_v4().to_string(),
             title,
             content: content.to_string(),
+            attachments,
             status: Status::Queued,
             project: project_root,
             directory: dir,
@@ -2761,6 +2783,7 @@ impl TaskManagerEngine {
                     ));
                 }
                 let mut appended = Vec::new();
+                let mut merged_attachments: Vec<TaskAttachment> = Vec::new();
                 for raw_from in merge.merge_from_task_ids {
                     let from_id = raw_from.trim().to_string();
                     if from_id.is_empty() || from_id == target_id {
@@ -2779,6 +2802,7 @@ impl TaskManagerEngine {
                         ));
                     }
                     appended.push(format!("[合并自 {}] {}", from_task.title, from_task.content));
+                    merged_attachments.extend(from_task.attachments.iter().cloned());
                     proj_tasks.remove(&from_id);
                     deleted_ids.push(from_id.clone());
                     merged_count += 1;
@@ -2801,6 +2825,9 @@ impl TaskManagerEngine {
                     } else if !appended.is_empty() {
                         target.content.push_str("\n\n");
                         target.content.push_str(&appended.join("\n"));
+                    }
+                    if !merged_attachments.is_empty() {
+                        target.attachments = merge_task_attachments(&target.attachments, &merged_attachments)?;
                     }
                     target.updated_at = stamp;
                 }
@@ -2845,6 +2872,9 @@ impl TaskManagerEngine {
                     }
                     if let Some(content) = t_in.content.and_then(trim_opt) {
                         existing.content = content;
+                    }
+                    if let Some(atts) = t_in.attachments {
+                        existing.attachments = validate_task_attachments(atts)?;
                     }
                     if let Some(gid) = t_in.goal_id {
                         existing.goal_id = trim_opt(gid);
@@ -2896,6 +2926,7 @@ impl TaskManagerEngine {
                             "new task in upsertTasks requires content",
                         )
                     })?;
+                    let attachments = validate_task_attachments(t_in.attachments.unwrap_or_default())?;
                     let title = t_in
                         .title
                         .and_then(trim_opt)
@@ -2917,6 +2948,7 @@ impl TaskManagerEngine {
                             id: tid,
                             title,
                             content,
+                            attachments,
                             status: if is_paused { Status::Paused } else { Status::Queued },
                             project: project_root.clone(),
                             directory: dir.clone(),
@@ -5362,6 +5394,7 @@ async fn move_inbox_file(src: &Path, dest_dir: &Path, file_name: &str) {
 mod tests {
     use super::*;
     use crate::bridge::{BoxFuture, DeliverMessageResponse, ProbeSessionResponse};
+    use crate::models::{FileAttachmentRef, ImageAttachmentRef};
     use crate::workspaces::RawWorkspace;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5468,15 +5501,6 @@ mod tests {
             Box::pin(async move { Ok(Vec::new()) })
         }
 
-        fn select_model(&self, _session_id: String, _provider: String, _model: String) -> BoxFuture<'_, Result<()>> {
-            Box::pin(async move {
-                match *self.fail_select_model.lock().unwrap() {
-                    Some(code) => Err(OrchestratorError::new(code, "host refused the model")),
-                    None => Ok(()),
-                }
-            })
-        }
-
         fn list_model_catalog(&self) -> BoxFuture<'_, Result<Vec<ModelCatalogEntry>>> {
             Box::pin(async move { Ok(self.catalog.lock().unwrap().clone()) })
         }
@@ -5489,6 +5513,9 @@ mod tests {
 
         fn select_model(&self, session_id: String, provider: String, model: String) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move {
+                if let Some(code) = *self.fail_select_model.lock().unwrap() {
+                    return Err(OrchestratorError::new(code, "host refused the model"));
+                }
                 self.selected_models.lock().unwrap().push((session_id, format!("{provider}/{model}")));
                 Ok(())
             })
@@ -5591,6 +5618,7 @@ mod tests {
                     skip_test: None,
                     start_now: false,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -5639,8 +5667,10 @@ mod tests {
             batch: None,
             depends_on: Vec::new(),
             model: model.map(ToString::to_string),
+            skip_test: None,
             start_now: false,
             source: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -5721,6 +5751,7 @@ mod tests {
                     skip_test: None,
                     start_now: false,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -5746,6 +5777,7 @@ mod tests {
                     skip_test: None,
                     start_now: false,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -5904,6 +5936,7 @@ mod tests {
                     skip_test: None,
                     start_now: true,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -5996,6 +6029,7 @@ mod tests {
                     skip_test: None,
                     start_now: true,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -6020,6 +6054,7 @@ mod tests {
                     skip_test: None,
                     start_now: false,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -6053,6 +6088,7 @@ mod tests {
                     skip_test: Some(true),
                     start_now: true,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -6166,6 +6202,7 @@ mod tests {
                             pause_reason: None,
                             model: None,
                             skip_test: Some(true),
+                            attachments: None,
                         },
                         TaskUpsertInput {
                             id: Some("t-a".into()),
@@ -6180,6 +6217,7 @@ mod tests {
                             pause_reason: None,
                             model: None,
                             skip_test: Some(true),
+                            attachments: None,
                         },
                         TaskUpsertInput {
                             id: Some("t-a-dup".into()),
@@ -6194,6 +6232,7 @@ mod tests {
                             pause_reason: None,
                             model: None,
                             skip_test: Some(true),
+                            attachments: None,
                         },
                         TaskUpsertInput {
                             id: Some("t-b".into()),
@@ -6208,6 +6247,7 @@ mod tests {
                             pause_reason: None,
                             model: None,
                             skip_test: Some(true),
+                            attachments: None,
                         },
                         TaskUpsertInput {
                             id: Some("t-rel".into()),
@@ -6222,6 +6262,7 @@ mod tests {
                             pause_reason: None,
                             model: None,
                             skip_test: Some(true),
+                            attachments: None,
                         },
                     ],
                     auto_start: Some(true),
@@ -6364,6 +6405,7 @@ mod tests {
                     depends_on: Vec::new(),
                     model: None,
                     skip_test: Some(true),
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -6467,6 +6509,7 @@ mod tests {
                         pause_reason: None,
                         model: None,
                         skip_test: None,
+                        attachments: None,
                     }],
                     merge_tasks: vec![],
                     remove_task_ids: vec![],
@@ -6500,6 +6543,7 @@ mod tests {
                     depends_on: Vec::new(),
                     model: None,
                     skip_test: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -6532,6 +6576,7 @@ mod tests {
                     depends_on: Vec::new(),
                     model: None,
                     skip_test: Some(true),
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -6664,12 +6709,14 @@ mod tests {
                             id: Some(base_tid.clone()), title: None, content: None,
                             goal_id: Some("g-flow".into()), batch: None, depends_on: None,
                             run_mode: None, needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true),
+                            attachments: None,
                         },
                         TaskUpsertInput {
                             id: Some("t-menus".into()), title: Some("Splash与主菜单".into()),
                             content: Some("补做画面".into()), goal_id: Some("g-present".into()),
                             batch: Some("第2批".into()), depends_on: Some(vec![base_tid.clone()]),
                             run_mode: None, needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true),
+                            attachments: None,
                         },
                     ],
                     auto_start: Some(false),
@@ -6770,6 +6817,7 @@ mod tests {
                     skip_test: None,
                     start_now: false,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -6795,6 +6843,7 @@ mod tests {
                     skip_test: None,
                     start_now: true,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -6835,6 +6884,7 @@ mod tests {
                     skip_test: None,
                     start_now: true,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -6855,6 +6905,7 @@ mod tests {
                     skip_test: Some(true),
                     start_now: false,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -7213,8 +7264,8 @@ mod tests {
                         blocking: Some(true), skip_acceptance: Some(false), order: Some(1),
                     }],
                     upsert_tasks: vec![
-                        TaskUpsertInput { id: Some("tw1".into()), title: Some("W1".into()), content: Some("开发1".into()), goal_id: Some("g1".into()), batch: None, depends_on: None, run_mode: Some(RunMode::Worktree), needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true) },
-                        TaskUpsertInput { id: Some("tw2".into()), title: Some("W2".into()), content: Some("开发2".into()), goal_id: Some("g2".into()), batch: None, depends_on: None, run_mode: Some(RunMode::Worktree), needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true) },
+                        TaskUpsertInput { id: Some("tw1".into()), title: Some("W1".into()), content: Some("开发1".into()), goal_id: Some("g1".into()), batch: None, depends_on: None, run_mode: Some(RunMode::Worktree), needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true) , attachments: None},
+                        TaskUpsertInput { id: Some("tw2".into()), title: Some("W2".into()), content: Some("开发2".into()), goal_id: Some("g2".into()), batch: None, depends_on: None, run_mode: Some(RunMode::Worktree), needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true) , attachments: None},
                     ],
                     auto_start: Some(true),
                     ..Default::default()
@@ -7256,6 +7307,7 @@ mod tests {
                     skip_test: None,
                     start_now: true,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -7334,6 +7386,7 @@ mod tests {
                     skip_test: None,
                     start_now: true,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -7455,6 +7508,7 @@ mod tests {
                     skip_test: None,
                     start_now: true,
                     source: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -7550,6 +7604,7 @@ mod tests {
                         skip_test: None,
                         start_now: true,
                         source: None,
+                        attachments: Vec::new(),
                     },
                     None,
                 )
@@ -7593,5 +7648,225 @@ mod tests {
             }
             let _ = bridge.delivered.lock().unwrap().len();
         }
+    }
+
+    fn test_image_attachment(hex: &str) -> TaskAttachment {
+        TaskAttachment::Image {
+            attachment: ImageAttachmentRef {
+                attachment_id: format!("sha256:{hex}"),
+                media_type: "image/png".into(),
+                bytes: 1234,
+                width: 640,
+                height: 480,
+                name: Some("shot.png".into()),
+            },
+            added_at: 10,
+        }
+    }
+
+    fn test_file_attachment(hex: &str, name: &str) -> TaskAttachment {
+        TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{hex}"),
+                name: name.into(),
+                bytes: 4096,
+            },
+            added_at: 20,
+        }
+    }
+
+    fn attach_create_input(project: &str, title: &str, content: &str, attachments: Vec<TaskAttachment>) -> CreateTaskInput {
+        CreateTaskInput {
+            title: Some(title.into()),
+            content: content.into(),
+            project: project.into(),
+            attachments,
+            run_mode: Some(RunMode::Cwd),
+            needs_review: None,
+            goal_id: None,
+            batch: None,
+            depends_on: Vec::new(),
+            model: None,
+            skip_test: Some(true),
+            start_now: false,
+            source: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_task_persists_deduped_attachments_and_attachment_ref_lookups() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("attach-proj");
+        let proj_str = proj.to_string_lossy().to_string();
+        let image = test_image_attachment(&"a".repeat(64));
+        let file = test_file_attachment(&"b".repeat(64), "clip.mp4");
+
+        let created = engine
+            .create_task(
+                attach_create_input(&proj_str, "带附件", "做一件事", vec![image.clone(), file.clone(), image.clone()]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.attachments, vec![image.clone(), file.clone()]);
+        let loaded = engine.load_task(&created.id).unwrap();
+        assert_eq!(loaded.attachments.len(), 2);
+        assert_eq!(engine.attachment_ref(&created.id, image.attachment_id()).unwrap(), Some(image.clone()));
+        assert_eq!(engine.attachment_ref(&created.id, file.attachment_id()).unwrap(), Some(file.clone()));
+        assert_eq!(engine.attachment_ref(&created.id, &format!("sha256:{}", "f".repeat(64))).unwrap(), None);
+        assert_eq!(engine.attachment_ref("missing-task", image.attachment_id()).unwrap(), None);
+
+        let bad = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: "not-a-digest".into(),
+                name: "x.bin".into(),
+                bytes: 1,
+            },
+            added_at: 1,
+        };
+        let err = engine
+            .create_task(attach_create_input(&proj_str, "坏附件", "不该创建", vec![bad]), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert_eq!(engine.list_tasks(Some(&proj_str), None, None).unwrap().len(), 1);
+    }
+
+    fn attach_upsert(id: Option<&str>, attachments: Option<Vec<TaskAttachment>>) -> TaskUpsertInput {
+        TaskUpsertInput {
+            id: id.map(str::to_string),
+            title: None,
+            content: None,
+            attachments,
+            goal_id: None,
+            batch: None,
+            depends_on: None,
+            run_mode: None,
+            needs_review: None,
+            paused: None,
+            pause_reason: None,
+            model: None,
+            skip_test: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn refactor_upsert_replaces_or_keeps_and_merge_unions_attachments() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("attach-refactor");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let a = test_image_attachment(&"a".repeat(64));
+        let b = test_file_attachment(&"b".repeat(64), "one.mp4");
+        let c = test_file_attachment(&"c".repeat(64), "two.webm");
+
+        let t1 = engine
+            .create_task(attach_create_input(&proj_str, "T1", "任务一", vec![a.clone()]), None)
+            .await
+            .unwrap();
+        let t2 = engine
+            .create_task(attach_create_input(&proj_str, "T2", "任务二", vec![b.clone(), a.clone()]), None)
+            .await
+            .unwrap();
+
+        // upsert provides attachments -> replaces; new task in upsert also carries attachments
+        let mut new_task = attach_upsert(Some("t-new"), Some(vec![c.clone(), c.clone()]));
+        new_task.title = Some("T3".into());
+        new_task.content = Some("任务三".into());
+        let res = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![attach_upsert(Some(&t1.id), Some(vec![a.clone(), c.clone(), c.clone()])), new_task],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let t1_after = res.tasks.iter().find(|t| t.id == t1.id).unwrap();
+        assert_eq!(t1_after.attachments, vec![a.clone(), c.clone()]);
+        let t_new = res.tasks.iter().find(|t| t.id == "t-new").unwrap();
+        assert_eq!(t_new.attachments, vec![c.clone()]);
+
+        // upsert omits attachments (None) -> keeps existing attachments
+        let mut keep = attach_upsert(Some(&t1.id), None);
+        keep.batch = Some("B2".into());
+        let res2 = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![keep],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.tasks.iter().find(|t| t.id == t1.id).unwrap().attachments, vec![a.clone(), c.clone()]);
+
+        // merge t2 into t1 -> union preserving target order and dedup by attachmentId
+        let res3 = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    merge_tasks: vec![TaskMergeInput {
+                        target_task_id: t1.id.clone(),
+                        merge_from_task_ids: vec![t2.id.clone()],
+                        title: None,
+                        content: None,
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let merged = res3.tasks.iter().find(|t| t.id == t1.id).unwrap();
+        assert_eq!(merged.attachments, vec![a.clone(), c.clone(), b.clone()]);
+        assert!(engine.load_task(&t2.id).is_err());
+    }
+
+    #[tokio::test]
+    async fn rpc_task_attachment_ref_returns_owned_attachment_or_null() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("attach-rpc");
+        let proj_str = proj.to_string_lossy().to_string();
+        let image = test_image_attachment(&"d".repeat(64));
+        let created = engine
+            .create_task(attach_create_input(&proj_str, "RPC", "查附件", vec![image.clone()]), None)
+            .await
+            .unwrap();
+
+        let found = crate::rpc::dispatch_rpc(
+            &engine,
+            "task.attachment_ref",
+            serde_json::json!({ "taskId": created.id, "attachmentId": image.attachment_id() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found["attachment"]["kind"], "image");
+        assert_eq!(found["attachment"]["attachment"]["attachmentId"], image.attachment_id());
+
+        let alias_lookup = crate::rpc::dispatch_rpc(
+            &engine,
+            "task.attachment_ref",
+            serde_json::json!({ "taskId": created.id, "id": image.attachment_id() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alias_lookup["attachment"]["kind"], "image");
+
+        let missing = crate::rpc::dispatch_rpc(
+            &engine,
+            "task.attachment_ref",
+            serde_json::json!({ "taskId": created.id, "attachmentId": format!("sha256:{}", "e".repeat(64)) }),
+        )
+        .await
+        .unwrap();
+        assert!(missing["attachment"].is_null());
     }
 }

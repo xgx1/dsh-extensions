@@ -934,8 +934,16 @@ describe('HTTP forwarding & 60s reconcile timer', () => {
     try {
       await applyHost(ctx as never, { stateDir: dir, resumeEnabled: false })
       expect(provided.has(TASK_MANAGER_SERVICE)).toBe(true)
-      expect(registeredPaths).toEqual(['/plugins/dsh-task-manager/state', '/plugins/dsh-task-manager/reconcile'])
-      expect(intervals).toHaveLength(1)
+      await vi.waitFor(() => {
+        expect(registeredPaths).toHaveLength(4)
+        expect(intervals).toHaveLength(1)
+      }, { timeout: 3000, interval: 10 })
+      expect(registeredPaths).toEqual(expect.arrayContaining([
+        '/plugins/dsh-task-manager/state',
+        '/plugins/dsh-task-manager/reconcile',
+        '/plugins/dsh-task-manager/attachments/upload',
+        '/plugins/dsh-task-manager/attachment',
+      ]))
       expect(intervals[0]!.ms).toBe(60_000)
       expect(intervals[0]!.unrefCalled).toBe(true)
 
@@ -1343,7 +1351,12 @@ describe('host boundary edge cases', () => {
       const paths: string[] = []
       // Provide webServer AFTER applyHost -> ctx.inject registers routes once.
       ctx.provide('webServer', { register: (r: { path: string }) => { paths.push(r.path); return () => {} } })
-      expect(paths).toEqual(['/plugins/dsh-task-manager/state'])
+      await vi.waitFor(() => { expect(paths).toHaveLength(3) }, { timeout: 3000, interval: 10 })
+      expect(paths).toEqual(expect.arrayContaining([
+        '/plugins/dsh-task-manager/state',
+        '/plugins/dsh-task-manager/attachments/upload',
+        '/plugins/dsh-task-manager/attachment',
+      ]))
       fireReady()
       await new Promise((r) => setTimeout(r, 80))
       expect(resumed).toEqual(['s-auto'])

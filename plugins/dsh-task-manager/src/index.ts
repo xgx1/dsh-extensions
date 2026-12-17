@@ -11,6 +11,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { CoreError, leaseCore, type CoreCaller } from './core.ts'
+import {
+  ATTACHMENT_READ_PATH,
+  ATTACHMENT_UPLOAD_PATH,
+  createAttachmentReadHandler,
+  createAttachmentUploadHandler,
+} from './attachments.ts'
 import { createHostBridge, hostServicesFromContext } from './host-bridge.ts'
 import { createTaskManagerProxy, TASK_MANAGER_SERVICE } from './service.ts'
 
@@ -491,6 +497,7 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
 
   let routes: string[] = []
   let registered = false
+  let attachmentRoutesRegistered = false
   const startReconcile = (): void => {
     const reconcilePath = routes.find((path) => path.endsWith('/reconcile'))
     if (reconcilePath === undefined) return
@@ -511,11 +518,34 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
       return () => clearInterval(timer)
     }, 'task-manager: reconcile timer')
   }
+  type WebServerLike = {
+    register(route: { kind: 'exact'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void }): () => void
+  }
+  const resolveWebServer = (): WebServerLike | undefined =>
+    (ctx.get('webServer') ?? ctx.get('httpServer')) as WebServerLike | undefined
+  const registerAttachmentRoutes = (): void => {
+    if (attachmentRoutesRegistered) return
+    const webServer = resolveWebServer()
+    if (webServer === undefined) return
+    attachmentRoutesRegistered = true
+    const view = ctx as unknown as { get(key: string): unknown }
+    const uploadHandler = createAttachmentUploadHandler(view, (detail) => logWarn(ctx, detail))
+    const readHandler = createAttachmentReadHandler(view, core, (detail) => logWarn(ctx, detail))
+    ctx.effect(
+      () => webServer.register({ kind: 'exact', path: ATTACHMENT_UPLOAD_PATH, handler: uploadHandler }),
+      `task-manager: ${ATTACHMENT_UPLOAD_PATH}`,
+    )
+    ctx.effect(
+      () => webServer.register({ kind: 'exact', path: ATTACHMENT_READ_PATH, handler: readHandler }),
+      `task-manager: ${ATTACHMENT_READ_PATH}`,
+    )
+  }
   const registerRoutes = (): void => {
-    if (registered || routes.length === 0) return
-    const webServer = (ctx.get('webServer') ?? ctx.get('httpServer')) as
-      | { register(route: { kind: 'exact'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }): () => void }
-      | undefined
+    if (registered || routes.length === 0) {
+      registerAttachmentRoutes()
+      return
+    }
+    const webServer = resolveWebServer()
     if (webServer === undefined) return
     registered = true
     const handle = forwarder(core, (detail) => logError(ctx, detail))
@@ -523,6 +553,7 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
       ctx.effect(() => webServer.register({ kind: 'exact', path, handler: handle }), `task-manager: ${path}`)
     }
     startReconcile()
+    registerAttachmentRoutes()
   }
   ctx.inject(['webServer'], registerRoutes)
   // The core shares one state db with the other instances and can answer http.routes well past the 5s RPC timeout; without a retry the routes never land and the panel 404s.
