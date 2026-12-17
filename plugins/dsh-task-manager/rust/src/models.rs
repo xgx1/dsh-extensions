@@ -1191,4 +1191,46 @@ mod tests {
         let back: TaskRecord = serde_json::from_str(&raw).unwrap();
         assert_eq!(back.attachments, with_attachments.attachments);
     }
+
+    #[test]
+    fn validate_task_attachments_accepts_the_exact_limit_and_rejects_control_chars_and_blank_names() {
+        let exact: Vec<TaskAttachment> = (0..MAX_TASK_ATTACHMENTS)
+            .map(|i| file_attachment(&format!("{i:064x}")))
+            .collect();
+        let validated = validate_task_attachments(exact).unwrap();
+        assert_eq!(validated.len(), MAX_TASK_ATTACHMENTS);
+
+        let control = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{}", "a".repeat(64)),
+                name: "bad\nname.mp4".into(),
+                bytes: 1,
+            },
+            added_at: 1,
+        };
+        assert!(validate_task_attachments(vec![control]).is_err());
+
+        let blank_image_name = TaskAttachment::Image {
+            attachment: ImageAttachmentRef {
+                attachment_id: format!("sha256:{}", "b".repeat(64)),
+                media_type: "image/png".into(),
+                bytes: 1,
+                width: 1,
+                height: 1,
+                name: Some("   ".into()),
+            },
+            added_at: 1,
+        };
+        assert!(validate_task_attachments(vec![blank_image_name]).is_err());
+
+        let missing_added_at: TaskAttachment = serde_json::from_value(serde_json::json!({
+            "kind": "file",
+            "attachment": { "attachmentId": format!("sha256:{}", "c".repeat(64)), "name": "a.bin", "bytes": 3 }
+        }))
+        .unwrap();
+        match missing_added_at {
+            TaskAttachment::File { added_at, .. } => assert!(added_at > 0),
+            TaskAttachment::Image { .. } => panic!("expected a file attachment"),
+        }
+    }
 }

@@ -7807,6 +7807,34 @@ mod tests {
             .unwrap();
         assert_eq!(res2.tasks.iter().find(|t| t.id == t1.id).unwrap().attachments, vec![a.clone(), c.clone()]);
 
+        // invalid attachments in an upsert are rejected before anything is persisted
+        let bad_ref = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: "bad-id".into(),
+                name: "x.bin".into(),
+                bytes: 1,
+            },
+            added_at: 1,
+        };
+        let mut bad_upsert = attach_upsert(Some(&t1.id), Some(vec![bad_ref]));
+        bad_upsert.title = Some("应被拒绝".into());
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![bad_upsert],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        let reloaded = engine.load_task(&t1.id).unwrap();
+        assert_eq!(reloaded.title, "T1");
+        assert_eq!(reloaded.attachments, vec![a.clone(), c.clone()]);
+
         // merge t2 into t1 -> union preserving target order and dedup by attachmentId
         let res3 = engine
             .refactor_project_plan(
