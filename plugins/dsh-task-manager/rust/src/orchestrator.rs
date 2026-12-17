@@ -906,10 +906,10 @@ impl TaskManagerEngine {
                 best_idx = Some(best_idx.map_or(pos, |b| b.max(pos)));
             }
         }
-        if let Some(idx) = best_idx {
-            if let Some(route) = routing.escalation_ladder.get(idx) {
-                return Ok(route.clone());
-            }
+        if let Some(idx) = best_idx
+            && let Some(route) = routing.escalation_ladder.get(idx)
+        {
+            return Ok(route.clone());
         }
         routing
             .escalation_ladder
@@ -2126,14 +2126,14 @@ impl TaskManagerEngine {
                         Some(sid) => sid,
                         None => self.create_exec_session(&existing.directory).await?.session_id,
                     };
-                    if let Some(route) = escalated_route.as_deref() {
-                        if let Err(err) = self.apply_session_model(&dev_sid, route).await {
-                            eprintln!(
-                                "[routing] dev session {dev_sid} escalation model {route} could not be applied: {}",
-                                err.message
-                            );
-                            return Err(err);
-                        }
+                    if let Some(route) = escalated_route.as_deref()
+                        && let Err(err) = self.apply_session_model(&dev_sid, route).await
+                    {
+                        eprintln!(
+                            "[routing] dev session {dev_sid} escalation model {route} could not be applied: {}",
+                            err.message
+                        );
+                        return Err(err);
                     }
                     self.bridge
                         .deliver_message(DeliverMessageRequest {
@@ -3434,14 +3434,14 @@ impl TaskManagerEngine {
                 None => self.create_exec_session(&acc_dir).await?.session_id,
             }
         };
-        if let Some(route) = acc_model.as_deref() {
-            if let Err(err) = self.apply_session_model(&acc_sid, route).await {
-                eprintln!(
-                    "[routing] acceptance session {acc_sid} model {route} could not be applied: {}",
-                    err.message
-                );
-                return Err(err);
-            }
+        if let Some(route) = acc_model.as_deref()
+            && let Err(err) = self.apply_session_model(&acc_sid, route).await
+        {
+            eprintln!(
+                "[routing] acceptance session {acc_sid} model {route} could not be applied: {}",
+                err.message
+            );
+            return Err(err);
         }
         let base_brief = briefs::acceptance_session_brief(
             &project_root,
@@ -6184,6 +6184,91 @@ mod tests {
             .unwrap();
         assert_eq!(reused.session_id, entry.session_id);
         assert_eq!(bridge.selected_models.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn task_refactor_rejects_ladder_outside_model_before_mutating() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("refactor-route");
+        let path = proj.to_string_lossy().to_string();
+        let task = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let rogue = "deepseek-account/deepseek-v4-pro";
+        *bridge.catalog.lock().unwrap() = vec![model_entry(rogue), model_entry("sensenova/deepseek-flash")];
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: path.clone(),
+                    upsert_tasks: vec![TaskUpsertInput {
+                        id: Some(task.id.clone()),
+                        title: Some("标题不应被改写".into()),
+                        content: Some("内容不应被改写".into()),
+                        goal_id: None,
+                        batch: None,
+                        depends_on: None,
+                        run_mode: None,
+                        needs_review: None,
+                        paused: None,
+                        pause_reason: None,
+                        model: Some(rogue.into()),
+                        skip_test: None,
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("escalationLadder"), "{}", err.message);
+        let reloaded = engine.load_task(&task.id).unwrap();
+        assert_eq!(reloaded.title, task.title);
+        assert_eq!(reloaded.content, task.content);
+        assert_eq!(reloaded.model, None);
+    }
+
+    #[tokio::test]
+    async fn test_and_acceptance_sessions_never_select_out_of_ladder_routes() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("test-route");
+        let path = proj.to_string_lossy().to_string();
+        let task = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let rogue = "deepseek-account/deepseek-v4-pro";
+        engine
+            .store
+            .mutate_task(&task.id, |t| {
+                t.model = Some(rogue.into());
+                t.test_model = Some(rogue.into());
+                t.escalation_index = 999;
+                Ok(())
+            })
+            .unwrap();
+        let loaded = engine.load_task(&task.id).unwrap();
+        assert_eq!(engine.resolve_test_model(&loaded).unwrap(), "agy-acp/claude-opus-5-5");
+        assert_eq!(
+            engine.resolve_acceptance_model(&[&loaded]).unwrap(),
+            "agy-acp/claude-opus-5-5"
+        );
+
+        let test_task = engine
+            .launch_or_wake_test_session_inner_locked(
+                &task.id,
+                None,
+                None,
+                true,
+                Some(rogue.to_string()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_task.test_model.as_deref(), Some("agy-acp/claude-opus-5-5"));
+        let test_sid = test_task.test_session_id.clone().unwrap();
+        let selected = bridge.selected_models.lock().unwrap().clone();
+        assert!(
+            selected.contains(&(test_sid.clone(), "agy-acp/claude-opus-5-5".to_string())),
+            "selected: {selected:?}"
+        );
+        assert!(selected.iter().all(|(_, route)| route != rogue), "selected: {selected:?}");
     }
 
     #[tokio::test]
