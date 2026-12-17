@@ -731,6 +731,8 @@ describe('tools & tools-entry (role filtering & degradation)', () => {
     expect(guards).toHaveLength(1)
     expect(guards[0]!({ name: 'task_refactor' })).toBeUndefined()
     expect(guards[0]!({ name: 'timeline_tree' })).toBeUndefined()
+    // PTC 模式下管理会话只能经 run_code 调任务工具：run_code 本体必须放行（嵌套仍由同一 guard 检查）。
+    expect(guards[0]!({ name: 'run_code' })).toBeUndefined()
     expect(guards[0]!({ name: 'terminal_open' })).toMatchObject({ reason: expect.stringContaining('已被禁用') })
     expect(guards[0]!({ name: 'ego_wait' })).toMatchObject({ reason: expect.stringContaining('已被禁用') })
 
@@ -749,14 +751,16 @@ describe('tools & tools-entry (role filtering & degradation)', () => {
     const { ctx: globCtx } = makeFakeHostCtx({ [TASK_MANAGER_SERVICE]: makeHost(['task_dispatch', 'task_list']) })
     ;(globCtx as Record<string, unknown>)['tools'] = {
       register: () => () => {},
-      getAll: () => [{ name: 'timeline_tree' }, { name: 'terminal_open' }],
+      getAll: () => [{ name: 'run_code' }, { name: 'timeline_tree' }, { name: 'terminal_open' }],
       restrict: (f: { deny?: readonly string[] }) => { globalRestricts.push([...(f.deny ?? [])]); return () => {} },
       guard: (fn: (exec: { name: string }) => unknown) => { globalGuards.push(fn); return () => {} },
     }
     await applyTools(globCtx as never, { role: 'global' })
     expect(globalRestricts[0]).toContain('timeline_tree')
     expect(globalRestricts[0]).toContain('terminal_open')
+    expect(globalRestricts[0]).not.toContain('run_code')
     expect(globalGuards[0]!({ name: 'task_dispatch' })).toBeUndefined()
+    expect(globalGuards[0]!({ name: 'run_code' })).toBeUndefined()
     expect(globalGuards[0]!({ name: 'timeline_tree' })).toMatchObject({ reason: expect.stringContaining('已被禁用') })
 
     // Exec & general roles: no restrict or guard installed.
