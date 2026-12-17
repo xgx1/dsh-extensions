@@ -37,12 +37,14 @@ import {
   type RunMode,
   type StateSnapshot,
   type Status,
+  type TaskAttachment,
   type TaskRecord,
   type TimelineSessionSummary,
   type Translate,
 } from './model.ts'
 import { ModelRoutingModal, ProjectGraphView } from './ProjectGraphView.tsx'
 import { GateAcceptanceDetail, TaskGateAcceptanceSection } from './AcceptancePanel.tsx'
+import { TaskAttachmentPicker, TaskAttachments } from './attachments.tsx'
 
 const POLL_MS = 5000
 const FILTER_TABS: readonly FilterTab[] = ['all', 'queued', 'running', 'waiting', 'awaitingAcceptance', 'paused', 'done', 'failed']
@@ -139,7 +141,7 @@ export interface DispatchModalProps {
   onTextChange: (value: string) => void
   onProjectChange: (value: string) => void
   onClose: () => void
-  onSubmit: () => Promise<boolean>
+  onSubmit: (attachments: TaskAttachment[]) => Promise<boolean>
 }
 
 export function DispatchModal({
@@ -149,6 +151,8 @@ export function DispatchModal({
   const t: Translate = (k) => lookupTranslation(localeId, k)
   const headingId = useId()
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const [attachments, setAttachments] = useState<TaskAttachment[]>([])
+  const [attachmentsUploading, setAttachmentsUploading] = useState(false)
 
   useEffect(() => {
     textareaRef.current?.focus()
@@ -165,8 +169,8 @@ export function DispatchModal({
 
   const handleSubmit = async (ev: FormEvent): Promise<void> => {
     ev.preventDefault()
-    if (text.trim() === '' || submitting) return
-    const ok = await onSubmit()
+    if (text.trim() === '' || submitting || attachmentsUploading) return
+    const ok = await onSubmit(attachments)
     if (ok) onClose()
   }
 
@@ -202,20 +206,24 @@ export function DispatchModal({
                 placeholder={t('fieldContentPh')}
                 onChange={(e) => onTextChange(e.target.value)}
                 onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && text.trim() !== '' && !submitting) {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && text.trim() !== '' && !submitting && !attachmentsUploading) {
                     e.preventDefault()
-                    void onSubmit().then((ok) => { if (ok) onClose() })
+                    void onSubmit(attachments).then((ok) => { if (ok) onClose() })
                   }
                 }}
                 required
               />
             </div>
+            <TaskAttachmentPicker
+              localeId={localeId}
+              onChange={(state) => { setAttachments(state.attachments); setAttachmentsUploading(state.uploading) }}
+            />
           </div>
           <div className="dsh-taskm-dialog-foot dsh-taskm-dialog-foot-split">
             <span className="dsh-taskm-hint-inline">{t('dispatchHint')}</span>
             <div className="dsh-taskm-top-actions">
               <button type="button" className="dsh-taskm-btn" onClick={onClose}>{t('cancel')}</button>
-              <button type="submit" data-dispatch-modal-submit="" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={submitting || text.trim() === ''}>
+              <button type="submit" data-dispatch-modal-submit="" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={submitting || text.trim() === '' || attachmentsUploading}>
                 {submitting ? t('dispatching') : t('dispatch')}
               </button>
             </div>
@@ -248,6 +256,8 @@ export function CreateTaskModal({ localeId, context, onClose, onCreated }: Creat
   const [needsReview, setNeedsReview] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [formErr, setFormErr] = useState<string | null>(null)
+  const [attachments, setAttachments] = useState<TaskAttachment[]>([])
+  const [attachmentsUploading, setAttachmentsUploading] = useState(false)
 
   useEffect(() => {
     if (selectedWs === '' && customDir === '' && defaultDir !== '') {
@@ -268,6 +278,7 @@ export function CreateTaskModal({ localeId, context, onClose, onCreated }: Creat
     ev.preventDefault()
     if (content.trim() === '') { setFormErr(t('errContentRequired')); return }
     if (projectDir === '') { setFormErr(t('errProjectRequired')); return }
+    if (attachmentsUploading) { setFormErr(t('attachUploadingBlocked')); return }
     setSubmitting(true); setFormErr(null)
     try {
       const created = await apiJson<TaskRecord>('/tasks', {
@@ -276,6 +287,7 @@ export function CreateTaskModal({ localeId, context, onClose, onCreated }: Creat
           ...(title.trim() !== '' ? { title: title.trim() } : {}),
           content: content.trim(),
           project: projectDir,
+          ...(attachments.length > 0 ? { attachments } : {}),
           runMode,
           needsReview,
         }),
@@ -308,6 +320,10 @@ export function CreateTaskModal({ localeId, context, onClose, onCreated }: Creat
               <label htmlFor="tm-new-content">{t('fieldContent')}</label>
               <textarea id="tm-new-content" data-create-content="" className="dsh-taskm-textarea" value={content} placeholder={t('fieldContentPh')} onChange={(e) => setContent(e.target.value)} required />
             </div>
+            <TaskAttachmentPicker
+              localeId={localeId}
+              onChange={(state) => { setAttachments(state.attachments); setAttachmentsUploading(state.uploading) }}
+            />
             <div className="dsh-taskm-field">
               <label htmlFor="tm-new-project">{t('fieldProject')}</label>
               {workspaces.length > 0 ? (
@@ -332,7 +348,7 @@ export function CreateTaskModal({ localeId, context, onClose, onCreated }: Creat
           </div>
           <div className="dsh-taskm-dialog-foot">
             <button type="button" className="dsh-taskm-btn" onClick={onClose}>{t('cancel')}</button>
-            <button type="submit" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={submitting}>
+            <button type="submit" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={submitting || attachmentsUploading}>
               {submitting ? t('creating') : t('create')}
             </button>
           </div>
@@ -462,14 +478,18 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
     })
   }, [])
 
-  const submitDispatch = async (): Promise<boolean> => {
+  const submitDispatch = async (attachments: TaskAttachment[] = []): Promise<boolean> => {
     if (dispatchText.trim() === '' || dispatching) return false
     setDispatching(true); setError(null); setDispatchErr(null)
     pollGuardRef.current.invalidate()
     try {
       const res = await apiJson<{ managerSessionId: string; delivered: boolean }>('/dispatch', {
         method: 'POST',
-        body: JSON.stringify({ text: dispatchText.trim(), ...(dispatchProject ? { project: dispatchProject } : {}) }),
+        body: JSON.stringify({
+          text: dispatchText.trim(),
+          ...(dispatchProject ? { project: dispatchProject } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
+        }),
       })
       setDispatchText('')
       setDispatchNotice(res)
@@ -791,6 +811,9 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                       {task.batch ? <span className="dsh-taskm-pill">{task.batch}</span> : null}
                       {task.model ? <span className="dsh-taskm-pill" title={task.model}>{shortModelName(task.model)}</span> : null}
                       {task.testModel ? <span className="dsh-taskm-pill" title={task.testModel}>{`${t('openTest')}: ${shortModelName(task.testModel)}`}</span> : null}
+                      {(task.attachments?.length ?? 0) > 0 ? (
+                        <span className="dsh-taskm-pill" data-task-attachments-count={task.attachments!.length}>{`${t('attachCountLabel')} ${task.attachments!.length}`}</span>
+                      ) : null}
                       {openQ.length > 0 ? <span className="dsh-taskm-pill is-warn" data-open-questions={openQ.length}>{`${t('questionsTitle')} ${openQ.length}`}</span> : null}
                       {awaitingAcceptance ? (
                         <span className={task.needsReview && readyGateCount === 0 ? 'dsh-taskm-pill is-warn' : 'dsh-taskm-pill is-await-accept'} data-awaiting-acceptance="true">
@@ -933,6 +956,8 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
               <div className="dsh-taskm-section">
                 <p className="dsh-taskm-content">{selectedTask.content}</p>
               </div>
+
+              <TaskAttachments task={selectedTask} localeId={localeId} />
 
 
               {selectedTask.questions.length > 0 ? (

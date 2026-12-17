@@ -23,6 +23,7 @@ import {
 import { mountSidebarBar } from './sidebar-mount.tsx'
 import { CLIENT_CSS, installStyles, resetStyleMounts } from './styles.ts'
 import { CreateTaskModal, MarkdownView, StatusBadge, TaskPanel } from './TaskPanel.tsx'
+import { TaskAttachmentPicker, TaskAttachments } from './attachments.tsx'
 import { SidebarBar, SidebarGroup } from './SidebarBar.tsx'
 
 /** Required DSH client services (`uiSession.sessionStatus` MUST be declared in 0.2.2+). */
@@ -144,4 +145,4 @@ export function apply(ctx: ClientContext): void {
   }
 }
 
-export { CLIENT_CSS, CreateTaskModal, DICTS, MarkdownView, SidebarBar, SidebarGroup, StatusBadge, TaskPanel, installStyles, mountSidebarBar }
+export { CLIENT_CSS, CreateTaskModal, DICTS, MarkdownView, SidebarBar, SidebarGroup, StatusBadge, TaskAttachmentPicker, TaskAttachments, TaskPanel, installStyles, mountSidebarBar }

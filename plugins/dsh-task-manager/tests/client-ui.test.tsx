@@ -9,6 +9,8 @@ import {
   SidebarBar,
   SidebarGroup,
   StatusBadge,
+  TaskAttachmentPicker,
+  TaskAttachments,
   TaskPanel,
   apply,
   inject,
@@ -17,6 +19,8 @@ import {
   resetClientModuleState,
 } from '../src/client/index.tsx'
 import {
+  DICTS,
+  MAX_TASK_ATTACHMENTS,
   SIDEBAR_CHANNEL,
   SIDEBAR_DONE_PATH,
   STATUSES,
@@ -30,6 +34,7 @@ import {
   type SessionSummary,
   type SidebarSessions,
   type StateSnapshot,
+  type TaskAttachment,
   type TaskRecord,
 } from '../src/client/model.ts'
 
@@ -1342,5 +1347,324 @@ describe('Client plugin entry (src/client/index.tsx)', () => {
     expect(btn).not.toBeNull()
     await clickNode(btn)
     expect(opened).toEqual(['s-full'])
+  })
+})
+
+// --- Task attachment picker & detail preview tests ---
+interface FakeXhrRequest {
+  method: string
+  url: string
+  headers: Record<string, string>
+  body: unknown
+  status: number
+  responseText: string
+  aborted: boolean
+  upload: { onprogress: ((e: { loaded: number; total: number }) => void) | null }
+  onload: (() => void) | null
+  onerror: (() => void) | null
+  onabort: (() => void) | null
+}
+function installXhrMock() {
+  const g = globalThis as Record<string, unknown>
+  const saved = g.XMLHttpRequest
+  const requests: FakeXhrRequest[] = []
+  class FakeXhr implements FakeXhrRequest {
+    method = ''
+    url = ''
+    headers: Record<string, string> = {}
+    body: unknown = null
+    status = 0
+    responseText = ''
+    aborted = false
+    upload = { onprogress: null as ((e: { loaded: number; total: number }) => void) | null }
+    onload: (() => void) | null = null
+    onerror: (() => void) | null = null
+    onabort: (() => void) | null = null
+    open(method: string, url: string): void { this.method = method; this.url = url }
+    setRequestHeader(name: string, value: string): void { this.headers[name.toLowerCase()] = value }
+    send(body: unknown): void { this.body = body; requests.push(this) }
+    abort(): void { this.aborted = true; this.onabort?.() }
+  }
+  g.XMLHttpRequest = FakeXhr
+  return {
+    requests,
+    restore() { if (saved === undefined) delete g.XMLHttpRequest; else g.XMLHttpRequest = saved },
+  }
+}
+async function respondXhr(xhr: FakeXhrRequest, status: number, payload?: unknown): Promise<void> {
+  xhr.status = status
+  xhr.responseText = payload === undefined ? '' : JSON.stringify(payload)
+  await act(async () => { xhr.onload?.() })
+}
+async function pickFiles(input: StubNode, files: Array<{ name: string; size: number; type?: string }>): Promise<void> {
+  await act(async () => {
+    const fn = reactProps(input).onChange
+    if (typeof fn !== 'function') throw new Error('file input has no onChange')
+    ;(fn as (e: unknown) => void)({ target: { files, value: '' } })
+  })
+}
+function installPreviewUrlStub() {
+  const g = globalThis as Record<string, unknown>
+  const saved = g.URL
+  let seq = 0
+  const revoked: string[] = []
+  class StubURL {
+    static createObjectURL(): string { seq += 1; return `blob:preview-${seq}` }
+    static revokeObjectURL(url: string): void { revoked.push(url) }
+  }
+  g.URL = StubURL
+  return { revoked, restore() { if (saved === undefined) delete g.URL; else g.URL = saved } }
+}
+function attrOf(node: StubNode, name: string): string {
+  const direct = node.getAttribute(name)
+  if (direct !== null) return direct
+  const value = (node as unknown as Record<string, unknown>)[name]
+  return value === undefined || value === null ? '' : String(value)
+}
+function findSubmitButton(root: StubNode): StubNode {
+  const found = root.querySelectorAll('button').find((b) => reactProps(b).type === 'submit')
+  if (found === undefined) throw new Error('submit button not found')
+  return found
+}
+
+const imageRef: TaskAttachment = {
+  kind: 'image',
+  attachment: { attachmentId: 'sha256:' + 'a'.repeat(64), mediaType: 'image/png', bytes: 12345, width: 640, height: 480, name: 'shot 01.png' },
+}
+const videoRef: TaskAttachment = {
+  kind: 'file',
+  attachment: { attachmentId: 'sha256:' + 'b'.repeat(64), name: 'clip.mp4', bytes: 60 * 1024 * 1024 },
+}
+const noteRef: TaskAttachment = {
+  kind: 'file',
+  attachment: { attachmentId: 'sha256:' + 'c'.repeat(64), name: 'notes.txt', bytes: 512 },
+}
+
+describe('Task attachment picker & detail previews', () => {
+  it('uploads selected files with kind routing, progress, retry and remove', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const xhr = installXhrMock(); cleanups.push(xhr.restore)
+    const urls = installPreviewUrlStub(); cleanups.push(urls.restore)
+    const seen: Array<{ attachments: TaskAttachment[]; uploading: boolean }> = []
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskAttachmentPicker localeId="zh" onChange={(s: { attachments: TaskAttachment[]; uploading: boolean }) => seen.push(s)} />) })
+
+    const input = container.querySelector('input[data-attachment-input]')!
+    expect(reactProps(input).multiple).toBe(true)
+    expect(reactProps(input).accept).toBe('image/*,video/*')
+    const dropzone = container.querySelector('[data-attachment-dropzone]')!
+    let inputClicked = 0
+    ;(input as unknown as { click?: () => void }).click = () => { inputClicked += 1 }
+    await clickNode(dropzone)
+    expect(inputClicked).toBe(1)
+
+    await pickFiles(input, [
+      { name: 'shot 01.png', size: 12345, type: 'image/png' },
+      { name: 'clip.mp4', size: 60 * 1024 * 1024, type: 'video/mp4' },
+    ])
+    expect(xhr.requests).toHaveLength(2)
+    const imageXhr = xhr.requests[0]!
+    const videoXhr = xhr.requests[1]!
+    expect(imageXhr.method).toBe('POST')
+    expect(imageXhr.url).toBe('/plugins/dsh-task-manager/attachments/upload?name=shot%2001.png&kind=image')
+    expect(imageXhr.headers['content-type']).toBe('image/png')
+    expect(videoXhr.url).toBe('/plugins/dsh-task-manager/attachments/upload?name=clip.mp4&kind=file')
+    expect(videoXhr.headers['content-type']).toBeUndefined()
+    expect(videoXhr.body).toEqual({ name: 'clip.mp4', size: 60 * 1024 * 1024, type: 'video/mp4' })
+
+    expect(attrOf(container.querySelector('img.dsh-taskm-attach-upload-thumb')!, 'src')).toBe('blob:preview-1')
+    expect(container.querySelector('[data-large-video-hint]')?.textContent).toBe(DICTS.zh['attachLargeVideoHint'])
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(DICTS.zh['attachUploadingBlocked'])
+    expect(seen[seen.length - 1]).toEqual({ attachments: [], uploading: true })
+
+    await act(async () => { imageXhr.upload.onprogress?.({ loaded: 3, total: 12 }) })
+    expect(container.querySelector('[data-attachment-status-text="uploading"]')?.textContent).toContain('25%')
+    expect(container.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('25')
+
+    await respondXhr(imageXhr, 200, { kind: 'image', attachment: imageRef.attachment })
+    expect(container.querySelectorAll('[data-attachment-status="done"]')).toHaveLength(1)
+
+    await respondXhr(videoXhr, 500, { error: 'disk full', code: 'INTERNAL' })
+    expect(container.querySelector('[data-attachment-error]')?.textContent).toBe('disk full')
+
+    await clickNode(container.querySelector('button[data-attachment-retry]')!)
+    expect(xhr.requests).toHaveLength(3)
+    const retryXhr = xhr.requests[2]!
+    expect(retryXhr.url).toBe(videoXhr.url)
+    await respondXhr(retryXhr, 200, { kind: 'file', attachment: videoRef.attachment })
+    expect(container.querySelectorAll('[data-attachment-status="done"]')).toHaveLength(2)
+    const doneState = seen[seen.length - 1]!
+    expect(doneState.uploading).toBe(false)
+    expect(doneState.attachments).toEqual([imageRef, videoRef])
+    expect(container.querySelector('[role="status"]')).toBeNull()
+
+    await clickNode(container.querySelector('button[data-attachment-remove]')!)
+    expect(urls.revoked).toContain('blob:preview-1')
+    const afterRemove = seen[seen.length - 1]!
+    expect(afterRemove.attachments).toEqual([videoRef])
+    expect(container.querySelectorAll('[data-attachment-item]')).toHaveLength(1)
+  })
+
+  it('accepts drop and paste, ignores files when disabled, and enforces the attachment limit', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const xhr = installXhrMock(); cleanups.push(xhr.restore)
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskAttachmentPicker localeId="en" />) })
+    const dropzone = container.querySelector('[data-attachment-dropzone]')!
+    const dropFiles = (names: string[]): Promise<void> => act(async () => {
+      const fn = reactProps(dropzone).onDrop as (e: unknown) => void
+      fn({ preventDefault() {}, dataTransfer: { files: names.map((name) => ({ name, size: 10, type: 'image/png' })) } })
+    })
+    await dropFiles(['drop-a.png'])
+    expect(xhr.requests).toHaveLength(1)
+    await respondXhr(xhr.requests[0]!, 200, { kind: 'image', attachment: imageRef.attachment })
+    await act(async () => {
+      const fn = reactProps(dropzone).onPaste as (e: unknown) => void
+      fn({ preventDefault() {}, clipboardData: { files: [{ name: 'paste-b.png', size: 20, type: 'image/png' }] } })
+    })
+    expect(xhr.requests).toHaveLength(2)
+    expect(container.querySelectorAll('[data-attachment-item]')).toHaveLength(2)
+    await dropFiles(Array.from({ length: 19 }, (_, i) => `bulk-${i}.png`))
+    expect(container.querySelectorAll('[data-attachment-item]')).toHaveLength(MAX_TASK_ATTACHMENTS)
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(DICTS.en['attachLimitReached'])
+    expect(xhr.requests).toHaveLength(MAX_TASK_ATTACHMENTS)
+
+    await act(async () => { root.render(<TaskAttachmentPicker localeId="en" disabled />) })
+    const input = container.querySelector('input[data-attachment-input]')!
+    await pickFiles(input, [{ name: 'ignored.png', size: 1, type: 'image/png' }])
+    expect(xhr.requests).toHaveLength(MAX_TASK_ATTACHMENTS)
+  })
+
+  it('renders TaskAttachments markup with safe read URLs, inline video, downloads and empty case', () => {
+    const task: Pick<TaskRecord, 'id' | 'attachments'> = { id: 't media/1', attachments: [imageRef, videoRef, noteRef] }
+    const html = renderToStaticMarkup(<TaskAttachments task={task} localeId="zh" />)
+    const imageUrl = '/plugins/dsh-task-manager/attachment?taskId=t%20media%2F1&amp;id=' + encodeURIComponent(imageRef.attachment.attachmentId)
+    const videoUrl = '/plugins/dsh-task-manager/attachment?taskId=t%20media%2F1&amp;id=' + encodeURIComponent(videoRef.attachment.attachmentId)
+    expect(html).toContain('data-task-attachments="t media/1"')
+    expect(html).toContain('loading="lazy"')
+    expect(html).toContain('src="' + imageUrl + '"')
+    expect(html).toContain('alt="shot 01.png"')
+    expect(html).toContain('data-attachment-kind="video"')
+    expect(html).toContain('src="' + videoUrl + '"')
+    expect(html).toContain('<video')
+    expect(html).toContain('preload="metadata"')
+    expect(html).toContain('data-large-video-hint')
+    expect(html).toContain('data-attachment-kind="file"')
+    expect(html).toContain('notes.txt')
+    expect(html).toContain('download="clip.mp4"')
+    expect(html).toContain('download="notes.txt"')
+    expect(html).toContain('>下载</a>')
+    expect(renderToStaticMarkup(<TaskAttachments task={{ id: 'empty' }} localeId="zh" />)).toBe('')
+  })
+
+  it('wires the picker into dispatch and create modals, blocking submit while uploading and posting refs', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const xhr = installXhrMock(); cleanups.push(xhr.restore)
+    let currentTasks: TaskRecord[] = [makeTask({ id: 't-base', title: 'Base', updatedAt: 5 })]
+    const contextInfo: ContextInfo = { defaultDirectory: '/home/sx/projects/MyAI', workspaces: [{ title: 'MyAI', path: '/home/sx/projects/MyAI' }] }
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) {
+        const snap: StateSnapshot = { tasks: currentTasks, projects: [], console: { global: { sessionId: 'sess-glob-1', cwd: '/home/sx/projects/MyAI', preset: 'task-console-global', createdAt: 1, updatedAt: 1 }, projects: {} } }
+        return jsonResp(snap)
+      }
+      if (url.endsWith('/context')) return jsonResp(contextInfo)
+      if (url.endsWith('/dispatch')) return jsonResp({ managerSessionId: 'sess-glob-1', delivered: true })
+      if (url.endsWith('/tasks')) {
+        const created = makeTask({
+          id: 't-att', title: String(body.title || 'New'), content: String(body.content), project: String(body.project),
+          directory: String(body.project), runMode: 'cwd', needsReview: false, updatedAt: 9_999_000_000_000,
+          attachments: body.attachments as TaskAttachment[],
+        })
+        currentTasks = [created, ...currentTasks]
+        return jsonResp(created, 201)
+      }
+      return jsonResp({}, 404)
+    })
+    const g = globalThis as Record<string, unknown>
+    g.fetch = fetchMock
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" />) })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 15)) })
+
+    await clickNode(container.querySelector('input[data-dispatch-input]')!)
+    await changeNode(container.querySelector('textarea[data-dispatch-modal-textarea]')!, '带图派发')
+    const dispatchInput = container.querySelector('[data-dispatch-dialog] input[data-attachment-input]')!
+    await pickFiles(dispatchInput, [{ name: 'shot 01.png', size: 12345, type: 'image/png' }])
+    expect(xhr.requests).toHaveLength(1)
+    const dispatchSubmit = container.querySelector('button[data-dispatch-modal-submit]') as unknown as { disabled: boolean }
+    expect(dispatchSubmit.disabled).toBe(true)
+    await respondXhr(xhr.requests[0]!, 200, { kind: 'image', attachment: imageRef.attachment })
+    expect(dispatchSubmit.disabled).toBe(false)
+    await submitForm(container.querySelector('form[data-dispatch-modal-form]')!)
+    expect(container.querySelector('[data-dispatch-dialog]')).toBeNull()
+    const dispatchCall = fetchMock.mock.calls.find((c) => c[0] === '/plugins/dsh-task-manager/dispatch')
+    expect(JSON.parse(String((dispatchCall![1] as RequestInit).body))).toEqual({ text: '带图派发', attachments: [imageRef] })
+
+    await clickNode(container.querySelector('button[data-new-task-trigger]')!)
+    await changeNode(container.querySelector('textarea[data-create-content]')!, '视频附件任务')
+    const createForm = container.querySelector('form[data-create-form]')!
+    const createInput = createForm.querySelector('input[data-attachment-input]')!
+    await pickFiles(createInput, [{ name: 'clip.mp4', size: 1024, type: 'video/mp4' }])
+    expect(xhr.requests).toHaveLength(2)
+    expect(xhr.requests[1]!.url).toBe('/plugins/dsh-task-manager/attachments/upload?name=clip.mp4&kind=file')
+    const createSubmit = findSubmitButton(createForm) as unknown as { disabled: boolean }
+    expect(createSubmit.disabled).toBe(true)
+    await respondXhr(xhr.requests[1]!, 200, { kind: 'file', attachment: videoRef.attachment })
+    expect(createSubmit.disabled).toBe(false)
+    await submitForm(container.querySelector('form[data-create-form]')!)
+    const tasksCall = fetchMock.mock.calls.find((c) => c[0] === '/plugins/dsh-task-manager/tasks')
+    const tasksBody = JSON.parse(String((tasksCall![1] as RequestInit).body)) as Record<string, unknown>
+    expect(tasksBody['content']).toBe('视频附件任务')
+    expect(tasksBody['project']).toBe('/home/sx/projects/MyAI')
+    expect(tasksBody['attachments']).toEqual([videoRef])
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 15)) })
+    expect(container.querySelector('[data-task-attachments="t-att"]')).not.toBeNull()
+  })
+
+  it('shows attachments in task detail with image lightbox (Escape closes) plus video/file cards', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const g = globalThis as Record<string, unknown>
+    g.fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/state')) {
+        const snap: StateSnapshot = {
+          tasks: [makeTask({ id: 't-media', title: 'Media Task', attachments: [imageRef, videoRef, noteRef] })],
+          projects: [],
+          console: { global: { sessionId: 'sess-glob-1', cwd: '/home/sx/projects/MyAI', preset: 'task-console-global', createdAt: 1, updatedAt: 1 }, projects: {} },
+        }
+        return jsonResp(snap)
+      }
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/home/sx/projects/MyAI', workspaces: [{ title: 'MyAI', path: '/home/sx/projects/MyAI' }] })
+      return jsonResp({}, 404)
+    })
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" />) })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 15)) })
+    expect(container.querySelector('[data-task-attachments-count="3"]')).not.toBeNull()
+    const section = container.querySelector('[data-task-attachments="t-media"]')!
+    expect(section).not.toBeNull()
+    const imageButton = section.querySelector('button[data-attachment-kind="image"]')!
+    const imageUrl = '/plugins/dsh-task-manager/attachment?taskId=t-media&id=' + encodeURIComponent(imageRef.attachment.attachmentId)
+    expect(attrOf(imageButton.querySelector('img')!, 'src')).toBe(imageUrl)
+    await clickNode(imageButton)
+    expect(container.querySelector('[data-image-lightbox]')).not.toBeNull()
+    await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
+    expect(container.querySelector('[data-image-lightbox]')).toBeNull()
+    const video = section.querySelector('[data-attachment-kind="video"] video')!
+    expect(attrOf(video, 'src')).toBe('/plugins/dsh-task-manager/attachment?taskId=t-media&id=' + encodeURIComponent(videoRef.attachment.attachmentId))
+    expect(section.querySelectorAll('a[download]')).toHaveLength(2)
+    expect(section.querySelector('[data-attachment-kind="file"]')?.textContent).toContain('notes.txt')
   })
 })

@@ -21,6 +21,13 @@ export interface TaskQuestion {
   answer?: { text: string; at: number }
 }
 export interface TaskReport { text: string; at: number; evidence?: string[]; status?: string }
+export interface ImageAttachmentRef {
+  attachmentId: string; mediaType: string; bytes: number; width: number; height: number; name?: string
+}
+export interface FileAttachmentRef { attachmentId: string; name: string; bytes: number }
+export type TaskAttachment =
+  | { kind: 'image'; attachment: ImageAttachmentRef; addedAt?: number }
+  | { kind: 'file'; attachment: FileAttachmentRef; addedAt?: number }
 export type TaskPhase = 'dev' | 'testing' | 'done'
 export type AcceptanceState = 'idle' | 'running' | 'ready-for-human' | 'rejected' | 'blocked'
 export interface GuideFeature { name: string; howToTest: string; expected: string }
@@ -32,7 +39,7 @@ export interface ManualAcceptanceGuide {
 }
 export interface GuideLaunchResult { gateId: string; ok: boolean; output: string }
 export interface TaskRecord {
-  id: string; title: string; content: string; status: Status
+  id: string; title: string; content: string; attachments?: TaskAttachment[]; status: Status
   project: string; directory: string; runMode: RunMode
   worktreeBranch?: string; worktreePath?: string
   globalSessionId?: string; projectSessionId?: string; execSessionId?: string
@@ -233,6 +240,18 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     ganttTreeCol: '目标 / 子任务 / 门控', ganttStageFinal: '终验门控',
     ganttExpandAll: '全展开', ganttCollapseAll: '全收起', ganttStagePrefix: '阶段',
     metroRailMain: '主干轨', metroRailBranch: '支线',
+    attachSectionTitle: '任务附件', attachCountLabel: '附件',
+    attachPickerTitle: '任务附件（可选）',
+    attachDropTitle: '点击选择或拖拽图片/视频到此处',
+    attachDropHint: '支持多选、拖拽与粘贴 · 图片单张上限 50 MiB · 视频与其他文件不设上限，大文件上传较慢',
+    attachUploading: '上传中…', attachUploadingBlocked: '附件上传中，完成后才能提交',
+    attachDone: '已完成', attachFailed: '上传失败', attachRetry: '重试', attachRemove: '移除',
+    attachLimitReached: '最多添加 20 个附件，超出部分已忽略',
+    attachImageTooLarge: '图片超过 50 MiB 上限，无法上传',
+    attachUnsupportedImage: '仅支持 PNG / JPEG / WebP / GIF 图片',
+    attachLargeVideoHint: '大视频（≥ 50 MiB）会按文件附件保存：模型只能拿到只读路径，不会直接观看画面。',
+    attachVideoPlaybackHint: '能否直接播放取决于浏览器编码支持（mp4/H.264、webm 最稳）；播不了可下载。',
+    attachDownload: '下载', attachLightboxLabel: '查看大图', attachImageAlt: '任务附件图片',
   },
   en: {
     sideLabel: 'Task Manager', navLabel: 'Session Task Bar', groupWaiting: 'Waiting', groupRunning: 'Running',
@@ -318,6 +337,18 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     ganttTreeCol: 'Goals / Tasks / Gates', ganttStageFinal: 'Final Gate',
     ganttExpandAll: 'Expand All', ganttCollapseAll: 'Collapse All', ganttStagePrefix: 'Stage',
     metroRailMain: 'Main Rail', metroRailBranch: 'Branch',
+    attachSectionTitle: 'Attachments', attachCountLabel: 'Attachments',
+    attachPickerTitle: 'Task attachments (optional)',
+    attachDropTitle: 'Click to choose or drop images / videos here',
+    attachDropHint: 'Multi-select, drag & drop, or paste · Images up to 50 MiB each · Videos and other files have no size limit; large uploads take longer',
+    attachUploading: 'Uploading…', attachUploadingBlocked: 'Attachments are still uploading; wait until they finish before submitting',
+    attachDone: 'Done', attachFailed: 'Upload failed', attachRetry: 'Retry', attachRemove: 'Remove',
+    attachLimitReached: 'At most 20 attachments; extra files were ignored',
+    attachImageTooLarge: 'Image exceeds the 50 MiB limit and cannot be uploaded',
+    attachUnsupportedImage: 'Only PNG / JPEG / WebP / GIF images are supported',
+    attachLargeVideoHint: 'Large videos (≥ 50 MiB) are stored as file attachments: the model only gets a read-only path and cannot view frames directly.',
+    attachVideoPlaybackHint: 'Inline playback depends on browser codec support (mp4/H.264 and webm work best); download if it cannot play.',
+    attachDownload: 'Download', attachLightboxLabel: 'View full image', attachImageAlt: 'Task attachment image',
   },
 }
 
@@ -707,6 +738,40 @@ export function nextEscalatedModel(task: Pick<TaskRecord, 'model' | 'escalationI
 export function shortPath(p: string): string {
   const parts = p.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean)
   return parts.length <= 2 ? (parts.join('/') || p) : parts.slice(-2).join('/')
+}
+export const ATTACHMENT_UPLOAD_PATH = `${API_BASE}/attachments/upload`
+export const ATTACHMENT_READ_PATH = `${API_BASE}/attachment`
+export const MAX_TASK_ATTACHMENTS = 20
+export const IMAGE_ATTACHMENT_MEDIA_TYPES: readonly string[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+export const VIDEO_ATTACHMENT_EXTENSIONS: readonly string[] = ['.mp4', '.webm', '.m4v', '.mov', '.mkv', '.avi', '.ogv']
+export const LARGE_VIDEO_BYTES = 50 * 1024 * 1024
+export function attachmentKindForFile(file: { readonly type?: string; readonly name?: string }): 'image' | 'file' {
+  const mediaType = (file.type ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
+  return IMAGE_ATTACHMENT_MEDIA_TYPES.includes(mediaType) ? 'image' : 'file'
+}
+export function isVideoFileName(name: string): boolean {
+  const lower = name.trim().toLowerCase()
+  const dot = lower.lastIndexOf('.')
+  return dot >= 0 && VIDEO_ATTACHMENT_EXTENSIONS.includes(lower.slice(dot))
+}
+export function attachmentReadUrl(taskId: string, attachmentId: string): string {
+  return `${ATTACHMENT_READ_PATH}?taskId=${encodeURIComponent(taskId)}&id=${encodeURIComponent(attachmentId)}`
+}
+export function attachmentUploadUrl(name: string, kind: 'image' | 'file'): string {
+  return `${ATTACHMENT_UPLOAD_PATH}?name=${encodeURIComponent(name)}&kind=${kind}`
+}
+export function attachmentDisplayName(attachment: TaskAttachment): string {
+  if (attachment.kind === 'image') return attachment.attachment.name?.trim() || attachment.attachment.attachmentId
+  return attachment.attachment.name
+}
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let value = bytes / 1024
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1 }
+  return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
 }
 export function formatRelativeTime(ts: number, locale: LocaleId, now = Date.now()): string {
   if (!Number.isFinite(ts) || ts <= 0) return '—'
