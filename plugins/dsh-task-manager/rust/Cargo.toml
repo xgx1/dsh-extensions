@@ -3,7 +3,7 @@ name = "dsh-task-manager-core"
 version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Unified Rust core for dsh-task-manager (SQLite store, two-layer orchestrator, sidebar-done, resume policy, safe worktree, 7 tools, 10 HTTP routes)"
+description = "Unified Rust core for dsh-task-manager (SQLite store, two-layer orchestrator, sidebar-done, resume policy, safe worktree, 7 tools, 14 HTTP routes)"
 
 [lib]
 name = "dsh_task_manager_core"

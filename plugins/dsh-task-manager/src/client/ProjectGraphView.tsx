@@ -983,12 +983,21 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                         ) : null}
                       </div>
                       {openQ.map((q) => (
-                        <div key={q.id} className="dsh-taskm-q-reply">
-                          <input className="dsh-taskm-input" value={replyDrafts[q.id] ?? ''} placeholder={q.text} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
-                          <button type="button" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={busy !== null || !(replyDrafts[q.id] ?? '').trim()} onClick={() => { void handleAnswer(task.id, q.id, replyDrafts[q.id] ?? '') }}>{t('sendReply')}</button>
+                        <div key={q.id} className="dsh-taskm-q-open" data-goal-question={q.id}>
+                          <div className="dsh-taskm-q-text">{renderMarkdown(q.text)}</div>
                           {q.recommendation ? (
-                            <button type="button" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void handleAnswer(task.id, q.id, q.recommendation!) }}>{t('acceptRec')}</button>
+                            <div className="dsh-taskm-q-rec">
+                              <span className="dsh-taskm-q-label">{`${t('recommendation')}: `}</span>
+                              {renderMarkdown(q.recommendation)}
+                            </div>
                           ) : null}
+                          <div className="dsh-taskm-q-reply">
+                            <input className="dsh-taskm-input" value={replyDrafts[q.id] ?? ''} placeholder={t('replyPlaceholder')} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
+                            <button type="button" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={busy !== null || !(replyDrafts[q.id] ?? '').trim()} onClick={() => { void handleAnswer(task.id, q.id, replyDrafts[q.id] ?? '') }}>{t('sendReply')}</button>
+                            {q.recommendation ? (
+                              <button type="button" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void handleAnswer(task.id, q.id, q.recommendation!) }}>{t('acceptRec')}</button>
+                            ) : null}
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -1317,6 +1326,9 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
                 <button type="button" data-routing-recommend="" className="dsh-taskm-btn" onClick={applyRecommended}>{t('routingApplyRecommended')}</button>
               </div>
               <span className="dsh-taskm-hint-inline">{t('routingLadderHint')}</span>
+              {ladder.length < 2 && (
+                <span className="dsh-taskm-hint-inline" data-routing-ladder-single="">{t('routingLadderSingleTier')}</span>
+              )}
               <div className="dsh-taskm-ladder-list">
                 {ladder.map((route, idx) => (
                   <div key={route} className="dsh-taskm-ladder-row" data-ladder-item={route}>

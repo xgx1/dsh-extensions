@@ -39,13 +39,34 @@ function safeRead(file, max = 40000) {
   try { return fs.readFileSync(file, 'utf8').slice(0, max) } catch { return null }
 }
 
+// 把候审/已发布技能登记表里的描述与范围补进产出条目，观察台才能显示摘要与徽章（只读，不改 state）。
+function enrichOutputs(outputs, stateDir) {
+  if (!outputs.length) return outputs
+  const stagedReg = readJson(path.join(stateDir, 'staged-skills.json'), {}) || {}
+  const generatedReg = readJson(path.join(stateDir, 'generated-skills.json'), {}) || {}
+  const staged = stagedReg.items && typeof stagedReg.items === 'object' ? stagedReg.items : {}
+  const generated = generatedReg.skills && typeof generatedReg.skills === 'object' ? generatedReg.skills : {}
+  return outputs.map((o) => {
+    if (!o || (o.kind !== 'staged' && o.kind !== 'skill')) return o
+    const meta = o.kind === 'staged' ? staged[o.title] : generated[o.title]
+    if (!meta || typeof meta !== 'object') return o
+    return {
+      ...o,
+      description: o.description || meta.description || '',
+      scope: o.scope || meta.scope || null,
+      projectPath: o.projectPath || meta.projectPath || null,
+    }
+  })
+}
+
 export function collectObservatory({ stateDir = resolveStateDir(), now = new Date() } = {}) {
   const config = readJson(path.join(stateDir, 'config.json'), {}) || {}
   const win = parseWindow(config)
   const state = readJson(path.join(stateDir, 'state.json'), null)
   const active = isInWindow(now, win)
   const tasks = Array.isArray(state?.tasks) ? state.tasks : []
-  const outputs = Array.isArray(state?.outputs) ? state.outputs : []
+  const rawOutputs = Array.isArray(state?.outputs) ? state.outputs : []
+  const outputs = enrichOutputs(rawOutputs, stateDir)
   const taskCounts = {}
   for (const t of tasks) taskCounts[t.status] = (taskCounts[t.status] || 0) + 1
   const activeTasks = tasks.filter((t) => t.status === 'running' || t.status === 'queued')

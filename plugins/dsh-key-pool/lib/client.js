@@ -17,7 +17,13 @@ function resolveStatusUrl() {
     const uiPort = window.location && window.location.port
     if (uiPort && ROUTER_PORT_BY_UI_PORT[uiPort]) port = ROUTER_PORT_BY_UI_PORT[uiPort]
   } catch (e) { /* 取不到 location 时用默认端口 10003 */ }
-  return 'http://127.0.0.1:' + port + '/status'
+  // 页面从什么地址打开就用什么主机名：回环打开是 127.0.0.1，手机经 LAN 网关打开就是网关地址。
+  let host = '127.0.0.1'
+  try {
+    const h = window.location && window.location.hostname
+    if (h) host = h
+  } catch (e) { /* 取不到 location 时回环兜底 */ }
+  return 'http://' + host + ':' + port + '/status'
 }
 const STATUS_URL = resolveStatusUrl()
 const STATUS_ADDR = STATUS_URL.replace(/^https?:\/\//, '').replace(/\/status$/, '')

@@ -17,7 +17,7 @@ use crate::models::{
     FeaturePoint, GateDecision, GateVerdict, GoalNode, MAX_ACCEPTANCE_ROUNDS, MAX_AUTO_RETRIES,
     MAX_CONCURRENT_PER_PROJECT, MAX_TEST_ROUNDS, MAX_VERDICT_NUDGES, ManagerEntry,
     ManualAcceptanceGuide, ModelAttempt, ModelCatalogEntry, ModelRoutingConfig, OrchestratorError,
-    PROJECT_MANAGER_PRESET, ProjectGraph, QuestionAnswer, Result, RunMode, SidebarDoneState,
+    PROJECT_MANAGER_PRESET, ProjectGraph, QuestionAnswer, ReadingItem, Result, RunMode, SidebarDoneState,
     StateSnapshot, Status, TaskPhase, TaskQuestion, TaskRecord, TaskReport, ToolRole, auto_title,
     normalize_routing_config, now_ms, split_model_route, strip_done_title_suffix,
     summarize_projects, validate_session_ids,
@@ -136,6 +136,8 @@ pub struct GateUpsertInput {
     pub skip_acceptance: Option<bool>,
     #[serde(default)]
     pub order: Option<i32>,
+    #[serde(default)]
+    pub review_brief: Option<ReviewBriefInput>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -332,10 +334,10 @@ fn routing_warnings(routing: &ModelRoutingConfig, catalog: &[ModelCatalogEntry])
     }
     match routing.escalation_ladder.len() {
         0 => warnings.push(
-            "escalationLadder 为空：执行与测试会话无法派发，请至少配置 2 档模型".to_string(),
+            "escalationLadder 为空：执行与测试会话无法派发，请至少配置 1 档模型".to_string(),
         ),
         1 => warnings.push(
-            "escalationLadder 只有 1 档：测试会话必须高于开发一档，非 skipTest 任务会派发失败，请至少配置 2 档"
+            "escalationLadder 只有 1 档：开发与测试会话会使用同一档模型，如需分级升级请再配置至少 1 档"
                 .to_string(),
         ),
         _ => {}
@@ -402,8 +404,22 @@ pub struct ManualGuideInput {
     #[serde(default)]
     pub device_notes: String,
     pub features: Vec<FeaturePoint>,
+    #[serde(default)]
+    pub reading_list: Vec<ReadingItem>,
+    #[serde(default)]
+    pub pass_criteria: Vec<String>,
     pub changed_files: String,
     pub not_done: String,
+}
+
+/// task_refactor 上给验收圈配置的「人工评审指南」（阅读清单 + 通过标准）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewBriefInput {
+    #[serde(default)]
+    pub reading_list: Vec<ReadingItem>,
+    #[serde(default)]
+    pub pass_criteria: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -512,6 +528,21 @@ pub struct StatusActionResult {
     pub task: Option<TaskRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumePausedFailure {
+    pub task_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumePausedResult {
+    pub ok: bool,
+    pub resumed: Vec<String>,
+    pub failed: Vec<ResumePausedFailure>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -973,18 +1004,21 @@ impl TaskManagerEngine {
             );
         }
         if !task.skip_test {
-            if ladder.len() < 2 {
+            if ladder.is_empty() {
                 return Err(OrchestratorError::new(
                     ErrorCode::InvalidInput,
-                    "模型升级阶梯至少需要配置 2 档模型，才能为测试会话分配严格高于开发会话一档的模型",
+                    "模型升级阶梯为空，无法为执行会话分配模型；请先在模型路由中配置 escalationLadder",
                 ));
             }
-            // Initial Dev ceiling keeps >= 1 higher tier for Test; once escalated (rework/error failover), allow up to ladder top.
+            let ladder_len = routing.escalation_ladder.len();
+            // A single-tier ladder is legal: Dev and Test both run on that one model, so there is no
+            // tier to reserve. With >= 2 tiers the initial Dev ceiling keeps >= 1 higher tier for Test;
+            // once escalated (rework/error failover), allow up to the ladder top.
             let already_escalated = !task.model_history.is_empty() || task.escalation_index > 0;
             let max_dev_idx = if already_escalated {
-                ladder.len() - 1
+                ladder_len - 1
             } else {
-                ladder.len() - 2
+                ladder_len.saturating_sub(2)
             };
             if let Some(pos) = explicit_pos {
                 let clamped = pos.min(max_dev_idx);
@@ -1007,13 +1041,25 @@ impl TaskManagerEngine {
     }
 
     /// Resolve the Test Session model: strictly one tier above Dev (clamped to ladder top after repeat dev escalations).
+    /// With a single-tier ladder (or no ladder at all) the Test Session reuses the Dev route instead of failing.
     fn resolve_test_model(&self, task: &TaskRecord) -> Result<String> {
         let routing = self.store.load_routing().unwrap_or_default();
-        if routing.escalation_ladder.len() < 2 {
-            return Err(OrchestratorError::new(
-                ErrorCode::InvalidInput,
-                "模型升级阶梯至少需要配置 2 档模型，才能为测试会话分配严格高于开发会话一档的模型",
-            ));
+        if routing.escalation_ladder.is_empty() {
+            return task
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(ToString::to_string)
+                .ok_or_else(|| {
+                    OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        "未配置模型升级阶梯，且该任务没有指定执行模型：请先在模型路由里至少配置 1 档模型",
+                    )
+                });
+        }
+        if routing.escalation_ladder.len() == 1 {
+            return Ok(routing.escalation_ladder[0].clone());
         }
         let dev_idx = task
             .model
@@ -2566,21 +2612,63 @@ impl TaskManagerEngine {
                 })
             }
             "resume" => {
-                let updated = self.store.mutate_task(tid, |t| {
-                    t.pause_reason = None;
-                    if t.status == Status::Paused {
-                        t.status = if t.exec_session_id.is_some() {
-                            Status::Running
-                        } else {
-                            Status::Queued
-                        };
-                    }
-                    Ok(())
-                })?;
-                drop(_task_guard);
-                if updated.status == Status::Queued {
-                    let _ = self.schedule_ready_tasks(&updated.project).await;
+                let task = self.load_task(tid)?;
+                if task.status != Status::Paused {
+                    return Ok(StatusActionResult {
+                        ok: true,
+                        task: Some(task),
+                        deleted_id: None,
+                    });
                 }
+                let blocked_gates = self.blocked_gates_for_task(&task);
+                if !blocked_gates.is_empty() {
+                    let project = task.project.clone();
+                    drop(_task_guard);
+                    for gate_id in blocked_gates {
+                        self.handle_graph_action(GraphActionInput {
+                            project: project.clone(),
+                            action: "rerun_acceptance".into(),
+                            goal_id: None,
+                            gate_id: Some(gate_id),
+                            note: None,
+                            text: None,
+                            next_model: None,
+                        })
+                        .await?;
+                    }
+                    let updated = self.load_task(tid)?;
+                    return Ok(StatusActionResult {
+                        ok: true,
+                        task: Some(updated),
+                        deleted_id: None,
+                    });
+                }
+                let updated = match task.phase {
+                    TaskPhase::Testing => {
+                        self.launch_or_wake_test_session_locked(
+                            tid,
+                            task.report.as_ref(),
+                            task.pending_acceptance_feedback.as_deref(),
+                        )
+                        .await?
+                    }
+                    TaskPhase::Done => {
+                        let updated = self.store.mutate_task(tid, |t| {
+                            if t.status == Status::Paused {
+                                t.status = Status::Done;
+                            }
+                            t.pause_reason = None;
+                            Ok(())
+                        })?;
+                        drop(_task_guard);
+                        updated
+                    }
+                    TaskPhase::Dev => {
+                        drop(_task_guard);
+                        let started = self.start_execution(tid, None).await?;
+                        started.task
+                    }
+                };
                 Ok(StatusActionResult {
                     ok: true,
                     task: Some(updated),
@@ -2731,6 +2819,53 @@ impl TaskManagerEngine {
                 format!("unsupported status action: {other}"),
             )),
         }
+    }
+
+    fn blocked_gates_for_task(&self, task: &TaskRecord) -> Vec<String> {
+        let Some(goal_id) = task.goal_id.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(Some(graph)) = self.store.get_graph(&task.project) else {
+            return Vec::new();
+        };
+        graph
+            .gates
+            .into_iter()
+            .filter(|gate| {
+                gate.acceptance_state == AcceptanceState::Blocked
+                    && gate.goal_ids.iter().any(|gid| gid == goal_id)
+            })
+            .map(|gate| gate.id)
+            .collect()
+    }
+
+    pub async fn resume_all_paused(&self, project: Option<&str>) -> Result<ResumePausedResult> {
+        let paused = self.list_tasks(project, Some(Status::Paused), None)?;
+        let mut resumed = Vec::new();
+        let mut failed = Vec::new();
+        for task in paused {
+            match self.update_status(&task.id, "resume", None).await {
+                Ok(result) => {
+                    if result.task.is_some_and(|updated| updated.status != Status::Paused) {
+                        resumed.push(task.id);
+                    } else {
+                        failed.push(ResumePausedFailure {
+                            task_id: task.id,
+                            message: "恢复后任务仍处于暂停状态".into(),
+                        });
+                    }
+                }
+                Err(err) => failed.push(ResumePausedFailure {
+                    task_id: task.id,
+                    message: err.message,
+                }),
+            }
+        }
+        Ok(ResumePausedResult {
+            ok: failed.is_empty(),
+            resumed,
+            failed,
+        })
     }
 
     // --- Project Graph Refactoring, Auto-Scheduling & Acceptance Gates ---
@@ -3028,6 +3163,34 @@ impl TaskManagerEngine {
                         "gate id and title are required",
                     ));
                 }
+                let review_brief = match gate_in.review_brief {
+                    Some(rb) => {
+                        let reading: Vec<ReadingItem> = rb
+                            .reading_list
+                            .into_iter()
+                            .map(|item| ReadingItem {
+                                title: item.title.trim().to_string(),
+                                location: item.location.trim().to_string(),
+                                focus: item.focus.trim().to_string(),
+                            })
+                            .collect();
+                        let criteria: Vec<String> = rb
+                            .pass_criteria
+                            .into_iter()
+                            .map(|c| c.trim().to_string())
+                            .filter(|c| !c.is_empty())
+                            .collect();
+                        let missing = crate::models::review_brief_missing(&reading, &criteria);
+                        if !missing.is_empty() {
+                            return Err(OrchestratorError::new(
+                                ErrorCode::InvalidInput,
+                                format!("reviewBrief 缺少必填项：{}", missing.join("、")),
+                            ));
+                        }
+                        Some((reading, criteria))
+                    }
+                    None => None,
+                };
                 if let Some(existing) = graph.gates.iter_mut().find(|g| g.id == id) {
                     existing.title = title;
                     if let Some(gids) = gate_in.goal_ids {
@@ -3050,9 +3213,26 @@ impl TaskManagerEngine {
                     if let Some(ord) = gate_in.order {
                         existing.order = ord;
                     }
+                    if let Some((reading, criteria)) = review_brief {
+                        match existing.manual_guide.as_mut() {
+                            Some(guide) => {
+                                guide.reading_list = reading;
+                                guide.pass_criteria = criteria;
+                                guide.updated_at = stamp;
+                            }
+                            None => {
+                                existing.manual_guide = Some(ManualAcceptanceGuide::from_review_brief(
+                                    reading, criteria, stamp,
+                                ));
+                            }
+                        }
+                    }
                     existing.updated_at = stamp;
                 } else {
                     let next_order = gate_in.order.unwrap_or_else(|| graph.gates.len() as i32 + 1);
+                    let manual_guide = review_brief.map(|(reading, criteria)| {
+                        ManualAcceptanceGuide::from_review_brief(reading, criteria, stamp)
+                    });
                     graph.gates.push(AcceptanceGate {
                         id,
                         title,
@@ -3072,7 +3252,7 @@ impl TaskManagerEngine {
                         acceptance_nudge_count: 0,
                         acceptance_auto_retries: 0,
                         acceptance_last_note: None,
-                        manual_guide: None,
+                        manual_guide,
                         skip_acceptance: gate_in.skip_acceptance.unwrap_or(false),
                         created_at: stamp,
                         updated_at: stamp,
@@ -3779,7 +3959,7 @@ impl TaskManagerEngine {
             let raw_guide = input.manual_guide.ok_or_else(|| {
                 OrchestratorError::new(
                     ErrorCode::InvalidInput,
-                    "验收通过（pass）必须提交完整的 manualGuide（启动命令 + 功能点清单 + 改动文件 + 未做项）",
+                    "验收通过（pass）必须提交完整的 manualGuide（启动命令 + 功能点清单 + 阅读清单 + 验收通过标准 + 改动文件 + 未做项）",
                 )
             })?;
             let guide = ManualAcceptanceGuide {
@@ -3798,6 +3978,21 @@ impl TaskManagerEngine {
                         how_to_test: f.how_to_test.trim().to_string(),
                         expected: f.expected.trim().to_string(),
                     })
+                    .collect(),
+                reading_list: raw_guide
+                    .reading_list
+                    .into_iter()
+                    .map(|item| ReadingItem {
+                        title: item.title.trim().to_string(),
+                        location: item.location.trim().to_string(),
+                        focus: item.focus.trim().to_string(),
+                    })
+                    .collect(),
+                pass_criteria: raw_guide
+                    .pass_criteria
+                    .iter()
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
                     .collect(),
                 changed_files: raw_guide.changed_files.trim().to_string(),
                 not_done: raw_guide.not_done.trim().to_string(),
@@ -5846,11 +6041,13 @@ mod tests {
 
         fn select_model(&self, session_id: String, provider: String, model: String) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move {
-                if let Some(code) = *self.fail_select_model.lock().unwrap() {
-                    return Err(OrchestratorError::new(code, "host refused the model"));
+                match *self.fail_select_model.lock().unwrap() {
+                    Some(code) => Err(OrchestratorError::new(code, "host refused the model")),
+                    None => {
+                        self.selected_models.lock().unwrap().push((session_id, format!("{provider}/{model}")));
+                        Ok(())
+                    }
                 }
-                self.selected_models.lock().unwrap().push((session_id, format!("{provider}/{model}")));
-                Ok(())
             })
         }
     }
@@ -6177,7 +6374,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_ladder_rejects_execution_and_single_tier_only_allows_skip_test() {
+    async fn empty_ladder_rejects_execution_and_single_tier_runs_shared_model() {
         let (tmp, bridge, engine) = make_engine();
         let proj = tmp.path().join("ladders");
         let path = proj.to_string_lossy().to_string();
@@ -6213,10 +6410,13 @@ mod tests {
                 escalation_ladder: vec!["sensenova/deepseek-flash".into()],
             })
             .unwrap();
+        // Single-tier ladder is legal: Dev and Test share that one configured model.
         let tested = engine.create_task(per_task_input(&path, None), None).await.unwrap();
-        let err = engine.start_execution(&tested.id, None).await.unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidInput);
-        assert!(err.message.contains("至少需要配置 2 档"), "{}", err.message);
+        let started = engine.start_execution(&tested.id, None).await.unwrap();
+        assert_eq!(started.task.model.as_deref(), Some("sensenova/deepseek-flash"));
+        assert_eq!(started.task.escalation_index, 0);
+        assert!(!bridge.delivered.lock().unwrap().is_empty());
+        bridge.delivered.lock().unwrap().clear();
 
         let skipped = engine.create_task(per_task_input(&path, None), None).await.unwrap();
         engine
@@ -7037,6 +7237,14 @@ mod tests {
                             blocking: Some(false),
                             skip_acceptance: Some(true),
                             order: Some(1),
+                            review_brief: Some(ReviewBriefInput {
+                                reading_list: vec![ReadingItem {
+                                    title: "体检汇报".into(),
+                                    location: "任务卡片 t-a 交付汇报 §问题清单".into(),
+                                    focus: "逐条核对严重度排序与证据".into(),
+                                }],
+                                pass_criteria: vec!["问题清单逐条有文件:行或复现证据".into()],
+                            }),
                         },
                         GateUpsertInput {
                             id: "gate-final".into(),
@@ -7045,6 +7253,7 @@ mod tests {
                             blocking: Some(true),
                             skip_acceptance: Some(true),
                             order: Some(2),
+                            review_brief: None,
                         },
                     ],
                     upsert_tasks: vec![
@@ -7128,6 +7337,36 @@ mod tests {
             .unwrap();
         // Only t-cutin should auto-start initially.
         assert_eq!(r1.auto_started, vec!["t-cutin"]);
+        let mid_guide = r1.graph.gates.iter().find(|g| g.id == "gate-mid").unwrap()
+            .manual_guide.as_ref().expect("reviewBrief stored as manual guide");
+        assert_eq!(mid_guide.reading_list.len(), 1);
+        assert_eq!(mid_guide.reading_list[0].location, "任务卡片 t-a 交付汇报 §问题清单");
+        assert_eq!(mid_guide.pass_criteria, vec!["问题清单逐条有文件:行或复现证据".to_string()]);
+        assert!(mid_guide.features.is_empty());
+
+        // Review-only briefs still enforce both readingList and passCriteria.
+        let bad_brief = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj.clone(),
+                    upsert_gates: vec![GateUpsertInput {
+                        id: "gate-mid".into(),
+                        title: "中途验收圈".into(),
+                        goal_ids: None,
+                        blocking: None,
+                        skip_acceptance: None,
+                        order: None,
+                        review_brief: Some(ReviewBriefInput { reading_list: vec![], pass_criteria: vec![] }),
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_brief.code, ErrorCode::InvalidInput);
+        assert!(bad_brief.message.contains("reviewBrief"));
 
         // Merge duplicate t-a-dup into t-a without disturbing running t-cutin.
         let r2 = engine
@@ -7347,6 +7586,7 @@ mod tests {
                         blocking: Some(false),
                         skip_acceptance: None,
                         order: Some(1),
+                        review_brief: None,
                     }],
                     remove_gate_ids: vec![],
                     upsert_tasks: vec![TaskUpsertInput {
@@ -7553,6 +7793,7 @@ mod tests {
                         id: "gate-final".into(), title: "最终硬门控".into(),
                         goal_ids: Some(vec!["g-flow".into(), "g-present".into()]),
                         blocking: Some(true), skip_acceptance: Some(true), order: Some(1),
+                        review_brief: None,
                     }],
                     upsert_tasks: vec![
                         TaskUpsertInput {
@@ -7637,11 +7878,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn strict_model_routing_enforces_ladder_minimum_and_dev_ceiling() {
+    async fn model_routing_allows_single_tier_and_caps_dev_tier() {
         let (tmp, bridge, engine) = make_engine();
         let proj = tmp.path().join("routing-proj").to_string_lossy().to_string();
 
-        // Ladder < 2 must reject starting a non-skip_test task.
+        // A single-tier ladder is legal: Dev and Test both run on that one model.
         engine
             .save_routing(ModelRoutingConfig {
                 manager_model: None,
@@ -7650,10 +7891,10 @@ mod tests {
                 escalation_ladder: vec!["p/only-one".into()],
             })
             .unwrap();
-        let t_bad = engine
+        let t_single = engine
             .create_task(
                 CreateTaskInput {
-                    title: Some("单档应拒启".into()),
+                    title: Some("单档也能起".into()),
                     content: "实现功能".into(),
                     project: proj.clone(),
                     run_mode: Some(RunMode::Cwd),
@@ -7663,15 +7904,32 @@ mod tests {
                     depends_on: Vec::new(),
                     model: None,
                     skip_test: None,
-                    start_now: false,
+                    start_now: true,
                     source: None,
                 },
                 None,
             )
             .await
             .unwrap();
-        let err = engine.start_execution(&t_bad.id, None).await.unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert_eq!(t_single.model.as_deref(), Some("p/only-one"));
+        let single_dev_sid = t_single.exec_session_id.clone().expect("dev session spawned");
+        bridge.delivered.lock().unwrap().clear();
+        bridge.selected_models.lock().unwrap().clear();
+        let handed_single = engine
+            .submit_report(&t_single.id, Status::Done, "单档开发完成", None, None, Some(&single_dev_sid))
+            .await
+            .unwrap();
+        assert_eq!(handed_single.task.test_model.as_deref(), Some("p/only-one"));
+        let single_test_sid = handed_single.task.test_session_id.clone().expect("test session spawned");
+        assert!(
+            bridge
+                .selected_models
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(s, m)| s == &single_test_sid && m == "p/only-one"),
+            "single-tier ladder must run the test session on that same model"
+        );
 
         // Restore default 5-tier ladder; requesting highest tier for Dev clamps to 2nd-highest so Test is strictly +1.
         engine.save_routing(ModelRoutingConfig::default()).unwrap();
@@ -7919,6 +8177,8 @@ mod tests {
                     manual_guide: Some(ManualGuideInput {
                         launch: vec!["echo hi".into()], device_notes: String::new(),
                         features: vec![FeaturePoint { name: "保存".into(), how_to_test: "点保存".into(), expected: "提示成功".into() }],
+                        reading_list: vec![ReadingItem { title: "改动说明".into(), location: "src/settings.tsx".into(), focus: "看保存按钮事件".into() }],
+                        pass_criteria: vec!["点保存提示成功".into()],
                         changed_files: "e".into(), not_done: "无".into(),
                     }),
                 },
@@ -7941,6 +8201,8 @@ mod tests {
                     manual_guide: Some(ManualGuideInput {
                         launch: vec![], device_notes: String::new(),
                         features: vec![FeaturePoint { name: "保存".into(), how_to_test: "   ".into(), expected: "".into() }],
+                        reading_list: vec![],
+                        pass_criteria: vec!["  ".into()],
                         changed_files: "a.rs".into(), not_done: "无".into(),
                     }),
                 },
@@ -7953,6 +8215,8 @@ mod tests {
         assert!(bad_guide.message.contains("launch"));
         assert!(bad_guide.message.contains("features[0].howToTest"));
         assert!(bad_guide.message.contains("features[0].expected"));
+        assert!(bad_guide.message.contains("readingList"));
+        assert!(bad_guide.message.contains("passCriteria"));
 
         // Acceptance reject #1 -> routes to TEST session first with acceptance feedback (NOT skipping to Dev)!
         bridge.delivered.lock().unwrap().clear();
@@ -8048,6 +8312,12 @@ mod tests {
                             how_to_test: "1. 点击设置页 2. 修改并保存".into(),
                             expected: "提示保存成功".into(),
                         }],
+                        reading_list: vec![ReadingItem {
+                            title: "设置页改动说明".into(),
+                            location: "src/settings.tsx".into(),
+                            focus: "确认保存按钮已绑定事件".into(),
+                        }],
+                        pass_criteria: vec!["修改设置后点击保存，右上角提示保存成功".into()],
                         changed_files: "src/settings.tsx".into(),
                         not_done: "无".into(),
                     }),
@@ -8106,6 +8376,7 @@ mod tests {
                         id: "gate-all".into(), title: "联合验收".into(),
                         goal_ids: Some(vec!["g1".into(), "g2".into()]),
                         blocking: Some(true), skip_acceptance: Some(false), order: Some(1),
+                        review_brief: None,
                     }],
                     upsert_tasks: vec![
                         TaskUpsertInput { id: Some("tw1".into()), title: Some("W1".into()), content: Some("开发1".into()), goal_id: Some("g1".into()), batch: None, depends_on: None, run_mode: Some(RunMode::Worktree), needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true) },
@@ -8488,5 +8759,85 @@ mod tests {
             }
             let _ = bridge.delivered.lock().unwrap().len();
         }
+    }
+
+    #[tokio::test]
+    async fn resume_all_paused_really_continues_dev_testing_and_done_tasks() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("resume-all-proj").to_string_lossy().to_string();
+        let mut tasks = Vec::new();
+        for idx in 0..3 {
+            tasks.push(
+                engine
+                    .create_task(
+                        CreateTaskInput {
+                            title: Some(format!("批量恢复-{idx}")),
+                            content: "内容".into(),
+                            project: proj.clone(),
+                            run_mode: Some(RunMode::Cwd),
+                            needs_review: None,
+                            goal_id: None,
+                            batch: None,
+                            depends_on: Vec::new(),
+                            model: Some("agy-acp/gemini-4-neon".into()),
+                            skip_test: None,
+                            start_now: true,
+                            source: None,
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let testing_sid = engine
+            .submit_report(
+                &tasks[1].id,
+                Status::Done,
+                "开发完成",
+                None,
+                None,
+                tasks[1].exec_session_id.as_deref(),
+            )
+            .await
+            .unwrap()
+            .task
+            .test_session_id
+            .unwrap();
+        engine.store.mutate_task(&tasks[0].id, |rec| {
+            rec.status = Status::Paused;
+            rec.pause_reason = Some("开发暂停".into());
+            Ok(())
+        }).unwrap();
+        engine.store.mutate_task(&tasks[1].id, |rec| {
+            rec.status = Status::Paused;
+            rec.phase = TaskPhase::Testing;
+            rec.pause_reason = Some("测试暂停".into());
+            Ok(())
+        }).unwrap();
+        engine.store.mutate_task(&tasks[2].id, |rec| {
+            rec.status = Status::Paused;
+            rec.phase = TaskPhase::Done;
+            rec.pause_reason = Some("完成后暂停".into());
+            Ok(())
+        }).unwrap();
+        bridge.delivered.lock().unwrap().clear();
+
+        let result = engine.resume_all_paused(Some(&proj)).await.unwrap();
+
+        assert!(result.ok);
+        assert_eq!(result.resumed.len(), 3);
+        assert!(result.failed.is_empty());
+        for task in tasks.iter().take(2) {
+            let updated = engine.load_task(&task.id).unwrap();
+            assert_eq!(updated.status, Status::Running);
+            assert!(updated.pause_reason.is_none());
+        }
+        assert_eq!(engine.load_task(&tasks[2].id).unwrap().status, Status::Done);
+        assert_eq!(engine.load_task(&tasks[1].id).unwrap().test_session_id.as_deref(), Some(testing_sid.as_str()));
+        let delivered = bridge.delivered.lock().unwrap();
+        assert_eq!(delivered.len(), 2);
+        assert!(delivered.iter().any(|req| req.session_id == testing_sid));
     }
 }

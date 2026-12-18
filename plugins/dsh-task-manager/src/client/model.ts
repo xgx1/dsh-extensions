@@ -24,8 +24,13 @@ export interface TaskReport { text: string; at: number; evidence?: string[]; sta
 export type TaskPhase = 'dev' | 'testing' | 'done'
 export type AcceptanceState = 'idle' | 'running' | 'ready-for-human' | 'rejected' | 'blocked'
 export interface GuideFeature { name: string; howToTest: string; expected: string }
+export interface GuideReadingItem { title: string; location: string; focus: string }
 export interface ManualAcceptanceGuide {
   launch: string[]; deviceNotes: string; features: GuideFeature[]
+  /** 要用户阅读哪些内容（文档/汇报：名称、位置、重点）；旧数据没有该字段。 */
+  readingList?: GuideReadingItem[]
+  /** 逐条可核对的验收通过标准，全部满足才算通过；旧数据没有该字段。 */
+  passCriteria?: string[]
   changedFiles: string; notDone: string; updatedAt: number
   // 旧版 6 段纯文本字段：升级前写入的文档还会带这些，新文档不再有
   startup?: string; runningServices?: string; restartGuide?: string; userSteps?: string
@@ -173,7 +178,9 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     errUnauthorized: '未授权访问（401），请刷新页面或重新登录后重试。',
     dispatchDone: '已送交大管理器处理', dispatchQueued: '已登记至大管理器',
     dispatchModalTitle: '派发任务需求', dispatchHint: 'Ctrl+Enter 快捷派发 · 关闭弹窗会保留已写草稿', fieldWorkspace: '目标工作区',
-    pauseTask: '暂停', resumeTask: '恢复', blockingTag: '阻塞后续',
+    pauseTask: '暂停', resumeTask: '恢复', resumeAllPaused: '一键恢复全部暂停',
+    resumeAllDone: '已恢复 {count} 条暂停任务', resumeAllPartial: '已恢复 {resumed} 条，{failed} 条失败',
+    blockingTag: '阻塞后续',
     viewList: '任务清单', viewGraph: '项目编排图',
     goalDraft: '待定型', goalEmpty: '未挂任务', goalReady: '可定型执行', goalRunning: '执行中', goalWaiting: '待回复',
     goalPaused: '已暂停', goalBlocked: '前置阻塞', goalAwaitingAcceptance: '待验收',
@@ -204,6 +211,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     routingAutoSelect: '允许 AI 为各任务自动选择执行模型',
     routingLadderLabel: '执行与返工升级阶梯（按顺序由弱到强）',
     routingLadderHint: '默认从第 1 档起步；你检查不通过打回返工时，自动交接并切换为下一档更强模型。',
+    routingLadderSingleTier: '阶梯只有 1 档时，测试会话直接用这一档模型（与开发会话相同）；再加一档就能让测试自动换成更强的模型。',
     routingAddModel: '添加模型到阶梯', routingApplyRecommended: '一键填入推荐可用阶梯',
     routingSave: '保存路由', routingSaving: '保存中…', routingTier: '档',
     reworkEscalateBtn: '打回升级返工', reworkPlaceholder: '说明哪里不行，将自动升级下一档模型交接返工…',
@@ -218,6 +226,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     rerunAcceptance: '重跑验收', skipAcceptance: '跳过自动验收',
     accStateIdle: '未验收', accStateRunning: '自动验收中', accStateReadyForHuman: '待人工验收', accStateRejected: '验收打回', accStateBlocked: '验收阻塞',
     manualGuideTitle: '人工测试文档', guideLaunch: '一键启动全部服务', guideLaunching: '启动中…', guideLaunchNone: '这份文档没有启动命令',
+    guideReadingList: '要阅读哪些内容', guidePassCriteria: '验收通过标准', guidePassHint: '全部满足才算通过；任一条不满足请打回并写明理由',
     guideDeviceNotes: '需要你连接的设备', guideFeatures: '功能点清单', guideHowToTest: '怎么测', guideExpected: '应该看到',
     guideExtraToggle: '改动文件与未做项', guideChangedFiles: '改动文件清单', guideNotDone: '未做项清单',
     guideLegacyHint: '这是旧版格式的文档（没有一键启动与功能点清单），点「重跑验收」重新生成。',
@@ -258,7 +267,9 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     errUnauthorized: 'Unauthorized (401). Refresh or sign in again.',
     dispatchDone: 'Dispatched to global manager', dispatchQueued: 'Queued for global manager',
     dispatchModalTitle: 'Dispatch Task', dispatchHint: 'Ctrl+Enter to dispatch · draft is preserved when closed', fieldWorkspace: 'Workspace',
-    pauseTask: 'Pause', resumeTask: 'Resume', blockingTag: 'Blocks downstream',
+    pauseTask: 'Pause', resumeTask: 'Resume', resumeAllPaused: 'Resume All Paused',
+    resumeAllDone: 'Resumed {count} paused task(s)', resumeAllPartial: 'Resumed {resumed}; {failed} failed',
+    blockingTag: 'Blocks downstream',
     viewList: 'Task List', viewGraph: 'Project Graph',
     goalDraft: 'Draft', goalEmpty: 'No Tasks', goalReady: 'Ready', goalRunning: 'Running', goalWaiting: 'Waiting',
     goalPaused: 'Paused', goalBlocked: 'Blocked', goalAwaitingAcceptance: 'Ready to Accept',
@@ -289,6 +300,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     routingAutoSelect: 'Allow AI to auto-select execution model per task',
     routingLadderLabel: 'Execution & Rework Escalation Ladder (weakest → strongest)',
     routingLadderHint: 'Tasks start at Tier 1 by default; rejected tasks automatically escalate to the next stronger tier on rework.',
+    routingLadderSingleTier: 'With a single tier the test session runs on that same model; add one more tier to have tests run on a stronger model.',
     routingAddModel: 'Add model to ladder', routingApplyRecommended: 'Fill Recommended Working Tiers',
     routingSave: 'Save Routing', routingSaving: 'Saving…', routingTier: 'Tier',
     reworkEscalateBtn: 'Reject & Escalate', reworkPlaceholder: 'Describe issues; automatically hands off to the next stronger model…',
@@ -303,6 +315,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     rerunAcceptance: 'Rerun Acceptance', skipAcceptance: 'Skip Auto Acceptance',
     accStateIdle: 'Idle', accStateRunning: 'Auto-Accepting', accStateReadyForHuman: 'Ready for Human', accStateRejected: 'Rejected', accStateBlocked: 'Blocked',
     manualGuideTitle: 'Manual Acceptance Guide', guideLaunch: 'Launch Everything', guideLaunching: 'Launching…', guideLaunchNone: 'This guide has no launch commands',
+    guideReadingList: 'What to Read', guidePassCriteria: 'Acceptance Pass Criteria', guidePassHint: 'All criteria must hold to pass; reject with a reason if any fails',
     guideDeviceNotes: 'Devices to Connect', guideFeatures: 'Feature Checklist', guideHowToTest: 'How to Test', guideExpected: 'Expected Result',
     guideExtraToggle: 'Changed Files & Gaps', guideChangedFiles: 'Changed Files', guideNotDone: 'Not Done / Gaps',
     guideLegacyHint: 'Legacy guide format (no launch button or feature checklist). Click "Rerun Acceptance" to regenerate.',

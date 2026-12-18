@@ -60,7 +60,7 @@ pub fn project_manager_brief(task: &TaskRecord, reused: bool) -> String {
         "## 执行要求\n\
         1. 先用 `task_list` 查看该项目已有任务清单与编排图（`graphs`），检查与现有批次是否重复、重叠或存在先后依赖。\n\
         2. 用 `task_refactor` 自主重构项目编排图（若发现系统自动生成的 `goal-auto-*` / `gate-auto-accept` 占位节点，可直接用正式功能目标圆圈与软/硬验收圈替换，引擎会自动清理空占位节点）：按功能点合并去重、梳理先后依赖、重排插队顺序并拆分为多执行会话；重构后引擎会自动按依赖链拉起就绪任务。\n\
-        3. 代码任务默认走「开发 ↔ 更高一档模型测试 → 验收圈冒烟与人工测试文档」闭环；仅纯文档/配置改动可对任务传 `skipTest: true`，仅免人工验收的门控可传 `skipAcceptance: true`。\n\
+        3. 代码任务默认走「开发 ↔ 更高一档模型测试 → 验收圈冒烟与人工测试文档」闭环；仅纯文档/配置改动可对任务传 `skipTest: true`。仅需要跳过自动验收会话、直接由人工评审的门控才传 `skipAcceptance: true`；这种评审型验收圈**必须**在 `task_refactor.upsertGates` 里同时填 `reviewBrief`：`readingList`（要读哪些材料：title/location/focus，至少 1 项，location 写清文件路径+小节或任务汇报标题）与 `passCriteria`（逐条可核对的通过标准，至少 1 条），否则用户打开验收面板看不到该读什么、怎样算通过。\n\
         4. 任务与目标标题只写事项本身，不要在标题里追加「（已完成）」「（进行中）」等状态文字（界面会自动展示实时状态徽章）。\n\
         5. 仅当需求本身存在歧义或冲突时，调用 `task_question`（阻塞问题传 `blocking: true`）挂在卡片上向用户确认。\n",
     );
@@ -379,6 +379,8 @@ pub fn acceptance_session_brief(
            - `launch`（必填，字符串数组）：用户点「一键启动」时逐条执行的命令，写你冒烟时实际跑通的那条启动命令，一条一个程序/服务。**必须可重复执行**（用户可能关掉窗口后再点一次）：后台程序用 `setsid nohup … &`，服务用 `systemctl --user start …`，网页用 `xdg-open <地址>`；不要写会一直占着不退出的命令。按钮由后台服务在用户生产桌面执行，会自动切到生产桌面，命令里不用写桌面环境变量；启动后新出现的窗口会自动切到前台并聚焦，命令里也不要再写聚焦/sleep 等待。\n\
            - `deviceNotes`（必填字符串，不需要就填空串）：需要用户亲手连接或操作的设备说明（接什么、怎么接、接好怎么确认）。\n\
            - `features`（必填，数组，至少 1 项）：要用户验收的功能点，每项三个字段都必填：`name` 功能点名称；`howToTest` 用户怎么操作（点哪里、按什么键、输入什么）；`expected` 操作后应该看到什么。\n\
+           - `readingList`（必填，数组，至少 1 项）：**要阅读哪些内容**——给用户验收前先读的材料，每项必填三个字段：`title` 材料名称；`location` 在哪读（项目相对/绝对路径+行号或小节、URL、任务卡片或汇报标题）；`focus` 重点看什么/读完要核对哪些信息。\n\
+           - `passCriteria`（必填，字符串数组，至少 1 条）：**验收通过标准**——逐条可核对的判定条件（用户/评审者能直接对照检查），全部满足才算通过。\n\
            - `changedFiles`：本次改动了哪些文件。\n\
            - `notDone`：本次哪些东西没有做或存在未覆盖范围（若无请明确写「无」）。\n\
            **不要**提前在用户生产桌面启动待验收程序：用户在验收面板点「一键启动」自己启动（也是意外关闭后的重启方式）。\n\
@@ -394,7 +396,7 @@ pub fn verdict_nudge_brief(is_acceptance: bool, id_desc: &str) -> String {
         format!(
             "# 提醒：请提交正式验收裁决\n\n\
             你刚结束本轮回复，但尚未调用 `task_acceptance_submit`（{id_desc}）。系统不会把纯文本回复当作验收通过。\n\
-            请立即调用 `task_acceptance_submit` 提交 `verdict: \"pass\"`（附完整 `manualGuide`：启动命令 + 功能点清单 + 改动文件 + 未做项）或 `verdict: \"reject\"`（附 `rejectGoals`）。"
+            请立即调用 `task_acceptance_submit` 提交 `verdict: \"pass\"`（附完整 `manualGuide`：启动命令 + 功能点清单 + 阅读清单 readingList + 验收通过标准 passCriteria + 改动文件 + 未做项）或 `verdict: \"reject\"`（附 `rejectGoals`）。"
         )
     } else {
         format!(
@@ -416,10 +418,14 @@ pub fn acceptance_ready_pm_brief(
         - 项目目录：`{project}`\n\
         - 验收圈：`{}` · {}\n\n\
         验收会话已完成逐模块冒烟并提交了人工测试文档。当前验收圈已进入「待人工验收」，无需再打扰开发会话。\n\n\
+        ## 要阅读哪些内容\n{}\n\n\
+        ## 验收通过标准\n{}\n\n\
         ## 功能点\n{}\n\n\
         ## 未做项\n{}\n",
         gate.id,
         gate.title,
+        guide.reading_list.iter().map(|r| format!("- {}（{}）：{}", r.title, r.location, r.focus)).collect::<Vec<_>>().join("\n"),
+        guide.pass_criteria.iter().map(|c| format!("- {}", c)).collect::<Vec<_>>().join("\n"),
         guide.features.iter().map(|f| format!("- {}", f.name)).collect::<Vec<_>>().join("\n"),
         guide.not_done
     )

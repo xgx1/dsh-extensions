@@ -12,8 +12,18 @@ const POLL_MS = 10000
 const STATUS_PORT = (typeof window !== 'undefined' && Number.isInteger(window.__DSH_EVOLUTION_STATUS_PORT__))
   ? window.__DSH_EVOLUTION_STATUS_PORT__
   : 10012
-const STATUS_URL = 'http://127.0.0.1:' + STATUS_PORT + '/status'
-const STATUS_ADDR = '127.0.0.1:' + STATUS_PORT
+// 页面从什么地址打开就用什么主机名（手机走 LAN 时是网关的局域网地址），
+// 回环打开时仍是 127.0.0.1；端口不变。
+function statusHost() {
+  try {
+    const host = window.location && window.location.hostname
+    if (host) return host
+  } catch (e) { /* 取不到 location 时回环兜底 */ }
+  return '127.0.0.1'
+}
+const STATUS_HOST = statusHost()
+const STATUS_URL = 'http://' + STATUS_HOST + ':' + STATUS_PORT + '/status'
+const STATUS_ADDR = STATUS_HOST + ':' + STATUS_PORT
 const STATUS_LABEL = { ok: '正常', warn: '注意', off: '未配置', error: '采集异常' }
 const STATUS_TONE = { ok: 'ok', warn: 'warn', off: 'mute', error: 'err' }
 

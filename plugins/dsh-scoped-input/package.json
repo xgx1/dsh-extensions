@@ -1,0 +1,20 @@
+{
+  "name": "dsh-scoped-input",
+  "version": "0.1.0",
+  "description": "Scoped desktop input/observation tools for DSH sessions: desktop_list/window_list/window_info/window_shot/window_pin/window_unpin/seat_input over niri scoped-input fork + agent-seat-probe (no computerUse singleton, no clipboard/focus/kill_app).",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "tests"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "license": "Apache-2.0"
+}

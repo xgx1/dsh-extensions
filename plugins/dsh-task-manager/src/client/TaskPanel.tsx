@@ -364,6 +364,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [selectedGateKey, setSelectedGateKey] = useState<string | null>(null)
   const [acceptanceNotice, setAcceptanceNotice] = useState<string | null>(null)
+  const [bulkNotice, setBulkNotice] = useState<{ text: string; isError: boolean } | null>(null)
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false)
   const [graphs, setGraphs] = useState<ProjectGraph[]>([])
   const [timeline, setTimeline] = useState<Record<string, TimelineSessionSummary>>({})
@@ -524,6 +525,27 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
     finally { setBusyAction(null) }
   }
 
+  const handleResumeAllPaused = async (): Promise<void> => {
+    setBusyAction('resume_all'); setDetailError(null); setAcceptanceNotice(null); setBulkNotice(null)
+    pollGuardRef.current.invalidate()
+    try {
+      const res = await apiJson<{ ok: boolean; resumed: string[]; failed: Array<{ taskId: string; message: string }> }>('/resume-paused', {
+        method: 'POST',
+        body: JSON.stringify(projectFilter ? { project: projectFilter } : {}),
+      })
+      await fetchState(false)
+      if (res.failed.length > 0) {
+        setBulkNotice({
+          isError: true,
+          text: `${t('resumeAllPartial').replace('{resumed}', String(res.resumed.length)).replace('{failed}', String(res.failed.length))}：${res.failed[0]!.message}`,
+        })
+      } else {
+        setBulkNotice({ isError: false, text: t('resumeAllDone').replace('{count}', String(res.resumed.length)) })
+      }
+    } catch (err) { setBulkNotice({ isError: true, text: formatError(err) }) }
+    finally { setBusyAction(null) }
+  }
+
   const handleAnswer = async (taskId: string, questionId: string, text: string): Promise<void> => {
     const trimmed = text.trim()
     if (trimmed === '') return
@@ -567,6 +589,11 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
       : null
   const selectedTask = filtered.find((x) => x.id === selectedId) ?? tasks.find((x) => x.id === selectedId) ?? null
   const selectedTaskGates = selectedTask ? linkedGatesForTask(selectedTask, tasks, graphs) : []
+  const linkMenuProp = openUrlMenu === undefined || selectedTask === null ? {} : {
+    onLinkContextMenu: (href: string, point: { x: number; y: number }): boolean => (
+      openUrlMenu(href, point, selectedTask.execSessionId ?? selectedTask.projectSessionId ?? selectedTask.globalSessionId)
+    ),
+  }
   const globalSid = selectedTask?.globalSessionId ?? consoleState.global?.sessionId
   const projectSid = selectedTask ? (selectedTask.projectSessionId ?? consoleState.projects[selectedTask.project]?.sessionId) : undefined
   const execSid = selectedTask?.execSessionId
@@ -705,11 +732,23 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
             ))}
           </div>
         ) : <div className="dsh-taskm-tabs-spacer" />}
-        <select className="dsh-taskm-select" value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)} aria-label={t('allProjects')}>
+        <select data-project-filter="" className="dsh-taskm-select" value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)} aria-label={t('allProjects')}>
           <option value="">{t('allProjects')}</option>
           {projectOptions.map((p) => <option key={p} value={p}>{shortPath(p)}</option>)}
         </select>
+        {viewMode === 'list' && counts.paused > 0 ? (
+          <button type="button" data-action="resume-all-paused" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={busyAction !== null} onClick={() => { void handleResumeAllPaused() }}>
+            {`${t('resumeAllPaused')} (${counts.paused})`}
+          </button>
+        ) : null}
       </div>
+
+      {bulkNotice ? (
+        <div className={`dsh-taskm-banner ${bulkNotice.isError ? 'is-error' : 'is-notice'}`} role={bulkNotice.isError ? 'alert' : 'status'} data-resume-all-notice="">
+          <span className="dsh-taskm-banner-text">{bulkNotice.text}</span>
+          <button type="button" className="dsh-taskm-btn" onClick={() => setBulkNotice(null)}>{t('close')}</button>
+        </div>
+      ) : null}
 
       {viewMode === 'graph' ? (
         <ProjectGraphView
@@ -949,10 +988,18 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                   <h3 className="dsh-taskm-section-title">{t('questionsTitle')}</h3>
                   {selectedTask.questions.map((q) => (
                     <div key={q.id} className="dsh-taskm-q-card" data-question-id={q.id}>
-                      <p className="dsh-taskm-q-text">{q.text}</p>
-                      {q.recommendation ? <div className="dsh-taskm-q-rec">{`${t('recommendation')}: ${q.recommendation}`}</div> : null}
+                      <div className="dsh-taskm-q-text"><MarkdownView text={q.text} {...linkMenuProp} /></div>
+                      {q.recommendation ? (
+                        <div className="dsh-taskm-q-rec">
+                          <span className="dsh-taskm-q-label">{`${t('recommendation')}: `}</span>
+                          <MarkdownView text={q.recommendation} {...linkMenuProp} />
+                        </div>
+                      ) : null}
                       {q.answer ? (
-                        <div className="dsh-taskm-q-rec">{`${t('answeredLabel')}: ${q.answer.text}`}</div>
+                        <div className="dsh-taskm-q-rec">
+                          <span className="dsh-taskm-q-label">{`${t('answeredLabel')}: `}</span>
+                          <MarkdownView text={q.answer.text} {...linkMenuProp} />
+                        </div>
                       ) : (
                         <div className="dsh-taskm-q-reply">
                           <input className="dsh-taskm-input" data-reply-input={q.id} value={replyDrafts[q.id] ?? ''} placeholder={t('replyPlaceholder')} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
@@ -974,11 +1021,6 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                 if (allReports.length === 0) return null
                 const latest = allReports[allReports.length - 1]!
                 const older = allReports.slice(0, -1).reverse()
-                const linkMenuProp = openUrlMenu === undefined ? {} : {
-                  onLinkContextMenu: (href: string, point: { x: number; y: number }): boolean => (
-                    openUrlMenu(href, point, selectedTask.execSessionId ?? selectedTask.projectSessionId ?? selectedTask.globalSessionId)
-                  ),
-                }
                 return (
                   <div className="dsh-taskm-section" data-report-section="">
                     <div className="dsh-taskm-report-head">

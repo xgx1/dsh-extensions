@@ -7,7 +7,14 @@ const h = React.createElement
 
 const PANEL_ID = 'dsh-view'
 const PANEL_ORDER = 15
-const VIEW_URL = 'http://127.0.0.1:10005/'
+function viewHost() {
+  try {
+    const host = window.location && window.location.hostname
+    if (host) return host
+  } catch (e) { /* 取不到 location 时回环兜底 */ }
+  return '127.0.0.1'
+}
+const VIEW_URL = 'http://' + viewHost() + ':10005/'
 
 const S = {
   root: { display: 'flex', flexDirection: 'column', flex: '1 1 auto', width: '100%', height: '100%', minHeight: 0, background: '#0f1115' },
