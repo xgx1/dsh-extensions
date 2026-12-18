@@ -77,6 +77,7 @@ export const CLIENT_CSS = [
   '.dsh-taskm-banner{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 16px;font-size:12.5px;border-bottom:1px solid var(--tm-border);flex:none;min-width:0;}',
   '.dsh-taskm-banner.is-error{color:var(--tm-st-failed);background:color-mix(in srgb,var(--tm-st-failed) 10%,transparent);}',
   '.dsh-taskm-banner.is-notice{color:var(--tm-fg);background:color-mix(in srgb,var(--tm-accent) 12%,transparent);}',
+  '.dsh-taskm-banner.is-warn{color:var(--tm-fg);background:color-mix(in srgb,var(--tm-warn,var(--tm-accent)) 14%,transparent);border-bottom-color:color-mix(in srgb,var(--tm-warn,var(--tm-accent)) 45%,transparent);}',
   '.dsh-taskm-banner-text{flex:1 1 180px;min-width:0;overflow-wrap:anywhere;}',
   '.dsh-taskm-filters{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 16px;border-bottom:1px solid var(--tm-border);background:var(--tm-bg);flex:none;min-width:0;}',
   '.dsh-taskm-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0;}',

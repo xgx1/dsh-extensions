@@ -94,6 +94,7 @@ export interface StateSnapshot {
   tasks: TaskRecord[]; projects: ProjectSummary[]; console: ConsoleState
   graphs?: ProjectGraph[]; timeline?: Record<string, TimelineSessionSummary>
   routing?: ModelRoutingConfig; availableModels?: ModelCatalogEntry[]
+  routingWarnings?: string[]
 }
 export interface WorkspaceBrief { title: string; path: string }
 export interface ContextInfo { defaultDirectory: string; workspaces: WorkspaceBrief[] }

@@ -588,6 +588,8 @@ pub struct StateSnapshot {
     pub routing: ModelRoutingConfig,
     #[serde(default)]
     pub available_models: Vec<ModelCatalogEntry>,
+    #[serde(default)]
+    pub routing_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

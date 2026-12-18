@@ -252,6 +252,95 @@ pub struct GraphActionResult {
 pub struct RoutingView {
     pub routing: ModelRoutingConfig,
     pub available_models: Vec<ModelCatalogEntry>,
+    pub warnings: Vec<String>,
+}
+
+/// Which session family a model dispatch belongs to. Every family may use the shared
+/// `escalationLadder`; only manager sessions may add `managerModel` and only acceptance
+/// sessions may add `acceptanceModel` — an exec/test session never inherits those overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchScope {
+    Exec,
+    Manager,
+    Acceptance,
+}
+
+impl DispatchScope {
+    fn label(self) -> &'static str {
+        match self {
+            DispatchScope::Exec => "exec",
+            DispatchScope::Manager => "manager",
+            DispatchScope::Acceptance => "acceptance",
+        }
+    }
+
+    /// Routes this session family may dispatch with, in disclosure order.
+    fn allowed_routes(self, routing: &ModelRoutingConfig) -> Vec<String> {
+        let mut allowed: Vec<String> = routing.escalation_ladder.clone();
+        let extra = match self {
+            DispatchScope::Manager => routing.manager_model.as_deref(),
+            DispatchScope::Acceptance => routing.acceptance_model.as_deref(),
+            DispatchScope::Exec => None,
+        };
+        if let Some(route) = extra
+            && !allowed.iter().any(|r| r == route)
+        {
+            allowed.push(route.to_string());
+        }
+        allowed
+    }
+}
+
+/// Every route named anywhere in the routing config, deduplicated, ladder order first.
+fn configured_routes(routing: &ModelRoutingConfig) -> Vec<&str> {
+    let mut routes: Vec<&str> = Vec::new();
+    let candidates = routing
+        .escalation_ladder
+        .iter()
+        .map(String::as_str)
+        .chain(routing.manager_model.as_deref())
+        .chain(routing.acceptance_model.as_deref());
+    for route in candidates {
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+    routes
+}
+
+/// Advisory problems in the stored routing config, surfaced to the GUI (routing modal and
+/// `/state` snapshot). Saving already rejects unknown routes; these cover drift that happened
+/// after the save (provider unregistered, model removed, ladder too short).
+fn routing_warnings(routing: &ModelRoutingConfig, catalog: &[ModelCatalogEntry]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if catalog.is_empty() {
+        warnings.push(
+            "宿主未返回可用模型目录（provider 可能未注册）；当前无法校验路由配置，派发时会跳过目录校验"
+                .to_string(),
+        );
+    } else {
+        let unknown: Vec<&str> = configured_routes(routing)
+            .into_iter()
+            .filter(|route| !catalog.iter().any(|entry| entry.route == *route))
+            .collect();
+        if !unknown.is_empty() {
+            warnings.push(format!(
+                "路由 {} 不在宿主可用模型目录中（provider 未注册或模型已下线），以其派发会被拒绝，请更换",
+                unknown.join("、")
+            ));
+        }
+    }
+    match routing.escalation_ladder.len() {
+        0 => warnings.push(
+            "escalationLadder 为空：执行与测试会话无法派发，请至少配置 2 档模型".to_string(),
+        ),
+        1 => warnings.push(
+            "escalationLadder 只有 1 档：测试会话必须高于开发一档，非 skipTest 任务会派发失败，请至少配置 2 档"
+                .to_string(),
+        ),
+        _ => {}
+    }
+    warnings
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -629,6 +718,7 @@ impl TaskManagerEngine {
         };
         let routing = self.store.load_routing().unwrap_or_default();
         let available_models = self.bridge.list_model_catalog().await.unwrap_or_default();
+        let warnings = routing_warnings(&routing, &available_models);
         Ok(StateSnapshot {
             tasks,
             projects,
@@ -637,20 +727,55 @@ impl TaskManagerEngine {
             timeline,
             routing,
             available_models,
+            routing_warnings: warnings,
         })
     }
 
     pub async fn get_routing_view(&self) -> Result<RoutingView> {
         let routing = self.store.load_routing()?;
         let available_models = self.bridge.list_model_catalog().await.unwrap_or_default();
+        let warnings = routing_warnings(&routing, &available_models);
         Ok(RoutingView {
             routing,
             available_models,
+            warnings,
         })
     }
 
-    pub fn save_routing(&self, raw: ModelRoutingConfig) -> Result<ModelRoutingConfig> {
+    /// Persist a normalized routing config without host-catalog validation (test setup);
+    /// production saves go through `save_routing_checked`.
+    #[cfg(test)]
+    fn save_routing(&self, raw: ModelRoutingConfig) -> Result<ModelRoutingConfig> {
         let normalized = normalize_routing_config(raw)?;
+        self.store.save_routing(&normalized)?;
+        Ok(normalized)
+    }
+
+    /// Production save path (`PUT /routing`): normalize, reject any route the host does not
+    /// offer (an unregistered provider or removed model would otherwise persist and only fail
+    /// later at dispatch), then store.
+    pub async fn save_routing_checked(&self, raw: ModelRoutingConfig) -> Result<ModelRoutingConfig> {
+        let normalized = normalize_routing_config(raw)?;
+        let catalog = self.bridge.list_model_catalog().await.unwrap_or_default();
+        if !catalog.is_empty() {
+            let unknown: Vec<&str> = configured_routes(&normalized)
+                .into_iter()
+                .filter(|route| !catalog.iter().any(|entry| entry.route == *route))
+                .collect();
+            if !unknown.is_empty() {
+                eprintln!(
+                    "[routing] rejected routing save: route(s) not offered by host catalog: {}",
+                    unknown.join(", ")
+                );
+                return Err(OrchestratorError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "model routing rejected: route(s) [{}] are not offered by this host (provider not registered or model removed); pick from availableModels",
+                        unknown.join(", ")
+                    ),
+                ));
+            }
+        }
         self.store.save_routing(&normalized)?;
         Ok(normalized)
     }
@@ -661,7 +786,10 @@ impl TaskManagerEngine {
     async fn apply_manager_model(&self, session_id: &str, configured: Option<&str>) -> Result<()> {
         let routing = self.store.load_routing().unwrap_or_default();
         if let Some(route) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-            match self.apply_session_model(session_id, route).await {
+            match self
+                .apply_session_model(session_id, route, DispatchScope::Manager)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(err) => eprintln!(
                     "[routing] manager session {session_id} could not apply configured managerModel {route}: {}",
@@ -678,7 +806,8 @@ impl TaskManagerEngine {
             eprintln!(
                 "[routing] manager session {session_id} using ladder fallback model {fallback}"
             );
-            self.apply_session_model(session_id, fallback).await?;
+            self.apply_session_model(session_id, fallback, DispatchScope::Manager)
+                .await?;
             return Ok(());
         }
         Err(OrchestratorError::new(
@@ -687,7 +816,12 @@ impl TaskManagerEngine {
         ))
     }
 
-    async fn apply_session_model(&self, session_id: &str, route: &str) -> Result<()> {
+    async fn apply_session_model(
+        &self,
+        session_id: &str,
+        route: &str,
+        scope: DispatchScope,
+    ) -> Result<()> {
         let (provider, model) = split_model_route(route).ok_or_else(|| {
             OrchestratorError::new(
                 ErrorCode::InvalidInput,
@@ -696,16 +830,17 @@ impl TaskManagerEngine {
         })?;
         let canonical = format!("{provider}/{model}");
         let routing = self.store.load_routing().unwrap_or_default();
-        if !Self::route_is_configured(&routing, &canonical) {
+        if !Self::route_is_configured(&routing, &canonical, scope) {
+            let allowed = scope.allowed_routes(&routing).join(" -> ");
             eprintln!(
-                "[routing] refused to dispatch session {session_id} with unconfigured model {canonical}; ladder=[{}]",
-                routing.escalation_ladder.join(" -> ")
+                "[routing] refused to dispatch {} session {session_id} with unconfigured model {canonical}; allowed=[{allowed}]",
+                scope.label()
             );
             return Err(OrchestratorError::new(
                 ErrorCode::InvalidInput,
                 format!(
-                    "model route {canonical:?} is not configured in model routing; allowed ladder=[{}]",
-                    routing.escalation_ladder.join(" -> ")
+                    "model route {canonical:?} is not configured for {} sessions in model routing; allowed=[{allowed}]",
+                    scope.label()
                 ),
             ));
         }
@@ -729,21 +864,34 @@ impl TaskManagerEngine {
         split_model_route(raw).map(|(provider, model)| format!("{provider}/{model}"))
     }
 
-    /// Whether `route` is one the user configured: a ladder entry, or an explicit manager/acceptance model.
-    fn route_is_configured(routing: &ModelRoutingConfig, route: &str) -> bool {
+    /// Whether `route` is one the routing config grants to `scope`: ladder entries for every
+    /// family, plus `managerModel` for manager sessions and `acceptanceModel` for acceptance
+    /// ones only. Exec/test sessions never reach those overrides — the ladder is their ceiling.
+    fn route_is_configured(
+        routing: &ModelRoutingConfig,
+        route: &str,
+        scope: DispatchScope,
+    ) -> bool {
         let Some(canonical) = Self::canonical_model_route(route) else {
             return false;
         };
-        let matches = |raw: &str| Self::canonical_model_route(raw).as_deref() == Some(canonical.as_str());
-        routing.escalation_ladder.iter().any(|r| matches(r))
-            || routing.manager_model.as_deref().is_some_and(matches)
-            || routing.acceptance_model.as_deref().is_some_and(matches)
+        scope
+            .allowed_routes(routing)
+            .iter()
+            .filter_map(|raw| Self::canonical_model_route(raw))
+            .any(|allowed| allowed == canonical)
     }
 
     /// Apply a route to a live session and fold the outcome into the model_history reason,
     /// so a model that never took effect shows up instead of silently running on the default.
-    async fn apply_model_reason(&self, session_id: &str, route: &str, reason: String) -> String {
-        match self.apply_session_model(session_id, route).await {
+    async fn apply_model_reason(
+        &self,
+        session_id: &str,
+        route: &str,
+        reason: String,
+        scope: DispatchScope,
+    ) -> String {
+        match self.apply_session_model(session_id, route, scope).await {
             Ok(()) => reason,
             Err(err) => format!("{reason}（模型未生效：{}）", err.message),
         }
@@ -1548,7 +1696,10 @@ impl TaskManagerEngine {
             }
         };
         let model_reason = match chosen_model.as_deref() {
-            Some(route) => match self.apply_session_model(&created.session_id, route).await {
+            Some(route) => match self
+                .apply_session_model(&created.session_id, route, DispatchScope::Exec)
+                .await
+            {
                 Ok(()) => "首次执行".to_string(),
                 Err(err) => {
                     self.rollback_worktree(created_worktree).await;
@@ -1891,7 +2042,10 @@ impl TaskManagerEngine {
                 None => self.create_exec_session(&task.directory).await?.session_id,
             }
         };
-        if let Err(err) = self.apply_session_model(&test_sid, &test_model).await {
+        if let Err(err) = self
+            .apply_session_model(&test_sid, &test_model, DispatchScope::Exec)
+            .await
+        {
             eprintln!(
                 "[routing] test session {test_sid} model {test_model} could not be applied: {}",
                 err.message
@@ -2127,7 +2281,9 @@ impl TaskManagerEngine {
                         None => self.create_exec_session(&existing.directory).await?.session_id,
                     };
                     if let Some(route) = escalated_route.as_deref()
-                        && let Err(err) = self.apply_session_model(&dev_sid, route).await
+                        && let Err(err) = self
+                            .apply_session_model(&dev_sid, route, DispatchScope::Exec)
+                            .await
                     {
                         eprintln!(
                             "[routing] dev session {dev_sid} escalation model {route} could not be applied: {}",
@@ -2477,7 +2633,9 @@ impl TaskManagerEngine {
                 if let Some(exec_sid) = task.exec_session_id.as_deref() {
                     let mut rework_reason = format!("检查打回升级返工：{feedback}");
                     if let Some(route) = escalated_route.as_deref() {
-                        rework_reason = self.apply_model_reason(exec_sid, route, rework_reason).await;
+                        rework_reason = self
+                            .apply_model_reason(exec_sid, route, rework_reason, DispatchScope::Exec)
+                            .await;
                     }
                     let brief = briefs::rejection_rework_brief(
                         &task,
@@ -3397,6 +3555,7 @@ impl TaskManagerEngine {
                         if Self::route_is_configured(
                             &self.store.load_routing().unwrap_or_default(),
                             &route,
+                            DispatchScope::Acceptance,
                         ) =>
                     {
                         Some(route)
@@ -3435,7 +3594,9 @@ impl TaskManagerEngine {
             }
         };
         if let Some(route) = acc_model.as_deref()
-            && let Err(err) = self.apply_session_model(&acc_sid, route).await
+            && let Err(err) = self
+                .apply_session_model(&acc_sid, route, DispatchScope::Acceptance)
+                .await
         {
             eprintln!(
                 "[routing] acceptance session {acc_sid} model {route} could not be applied: {}",
@@ -4254,7 +4415,9 @@ impl TaskManagerEngine {
                     if let Some(exec_sid) = task.exec_session_id.as_deref() {
                         let mut gate_reason = format!("验收圈「{gate_title}」打回升级：{note}");
                         if let Some(route) = escalated_model.as_deref() {
-                            gate_reason = self.apply_model_reason(exec_sid, route, gate_reason).await;
+                            gate_reason = self
+                                .apply_model_reason(exec_sid, route, gate_reason, DispatchScope::Exec)
+                                .await;
                         }
                         let brief = briefs::rejection_rework_brief(
                             &task,
@@ -6110,21 +6273,24 @@ mod tests {
     async fn dispatch_layer_refuses_unconfigured_models_and_honors_acceptance_config() {
         let (_tmp, bridge, engine) = make_engine();
         let rogue = "deepseek-account/deepseek-v4-pro";
-        let err = engine.apply_session_model("guard-sid", rogue).await.unwrap_err();
+        let err = engine
+            .apply_session_model("guard-sid", rogue, DispatchScope::Exec)
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(err.message.contains("not configured"), "{}", err.message);
         assert!(bridge.selected_models.lock().unwrap().is_empty());
 
         *bridge.catalog.lock().unwrap() = vec![model_entry("sensenova/deepseek-flash")];
         let err = engine
-            .apply_session_model("guard-sid", "agy-acp/gemini-4-neon")
+            .apply_session_model("guard-sid", "agy-acp/gemini-4-neon", DispatchScope::Exec)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(err.message.contains("not offered"), "{}", err.message);
 
         engine
-            .apply_session_model("guard-sid", "sensenova/deepseek-flash")
+            .apply_session_model("guard-sid", "sensenova/deepseek-flash", DispatchScope::Exec)
             .await
             .unwrap();
         assert_eq!(
@@ -6142,7 +6308,167 @@ mod tests {
             })
             .unwrap();
         assert_eq!(engine.resolve_acceptance_model(&[]).unwrap(), rogue);
-        engine.apply_session_model("acceptance-sid", rogue).await.unwrap();
+        engine
+            .apply_session_model("acceptance-sid", rogue, DispatchScope::Acceptance)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_scopes_keep_override_models_out_of_exec_sessions() {
+        let (_tmp, bridge, engine) = make_engine();
+        let manager_route = "sensenova/deepseek-flash";
+        let acceptance_route = "agy-acp/gemini-4-neon";
+        let ladder_route = "auto-router/auto";
+        engine
+            .save_routing(ModelRoutingConfig {
+                manager_model: Some(manager_route.into()),
+                acceptance_model: Some(acceptance_route.into()),
+                ai_auto_select: true,
+                escalation_ladder: vec![ladder_route.into()],
+            })
+            .unwrap();
+
+        // Exec/test sessions are limited to the ladder: neither override leaks in.
+        for route in [manager_route, acceptance_route] {
+            let err = engine
+                .apply_session_model("exec-sid", route, DispatchScope::Exec)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(
+                err.message.contains("not configured for exec sessions"),
+                "{}",
+                err.message
+            );
+        }
+        // Manager sessions may use managerModel and the ladder, but not acceptanceModel.
+        engine
+            .apply_session_model("manager-sid", manager_route, DispatchScope::Manager)
+            .await
+            .unwrap();
+        let err = engine
+            .apply_session_model("manager-sid", acceptance_route, DispatchScope::Manager)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("not configured for manager sessions"),
+            "{}",
+            err.message
+        );
+        // Acceptance sessions may use acceptanceModel and the ladder, but not managerModel.
+        engine
+            .apply_session_model("acceptance-sid", acceptance_route, DispatchScope::Acceptance)
+            .await
+            .unwrap();
+        let err = engine
+            .apply_session_model("acceptance-sid", manager_route, DispatchScope::Acceptance)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("not configured for acceptance sessions"),
+            "{}",
+            err.message
+        );
+        // The ladder itself stays usable by every family.
+        engine
+            .apply_session_model("exec-sid", ladder_route, DispatchScope::Exec)
+            .await
+            .unwrap();
+        assert_eq!(
+            bridge.selected_models.lock().unwrap().as_slice(),
+            &[
+                ("manager-sid".to_string(), manager_route.to_string()),
+                ("acceptance-sid".to_string(), acceptance_route.to_string()),
+                ("exec-sid".to_string(), ladder_route.to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_save_rejects_unoffered_routes_and_view_reports_drift() {
+        let (_tmp, bridge, engine) = make_engine();
+        *bridge.catalog.lock().unwrap() = vec![model_entry("sensenova/deepseek-flash")];
+        let before = engine.store.load_routing().unwrap();
+        let rejected = engine
+            .save_routing_checked(ModelRoutingConfig {
+                manager_model: None,
+                acceptance_model: Some("agy-acp/gemini-4-neon".into()),
+                ai_auto_select: true,
+                escalation_ladder: vec!["sensenova/deepseek-flash".into()],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, ErrorCode::InvalidInput);
+        assert!(
+            rejected.message.contains("not offered by this host"),
+            "{}",
+            rejected.message
+        );
+        assert!(rejected.message.contains("agy-acp/gemini-4-neon"), "{}", rejected.message);
+        assert!(
+            engine.store.load_routing().unwrap() == before,
+            "a rejected save must not persist"
+        );
+
+        *bridge.catalog.lock().unwrap() = vec![
+            model_entry("sensenova/deepseek-flash"),
+            model_entry("auto-router/auto"),
+        ];
+        engine
+            .save_routing_checked(ModelRoutingConfig {
+                manager_model: Some("sensenova/deepseek-flash".into()),
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec![
+                    "sensenova/deepseek-flash".into(),
+                    "auto-router/auto".into(),
+                ],
+            })
+            .await
+            .unwrap();
+
+        // Drift after the save: this provider drops out of the host catalog.
+        *bridge.catalog.lock().unwrap() = vec![model_entry("auto-router/auto")];
+        let view = engine.get_routing_view().await.unwrap();
+        assert_eq!(view.available_models.len(), 1);
+        assert_eq!(view.warnings.len(), 1, "{:?}", view.warnings);
+        assert!(
+            view.warnings[0].contains("sensenova/deepseek-flash"),
+            "{:?}",
+            view.warnings
+        );
+        assert!(
+            view.warnings[0].contains("不在宿主可用模型目录中"),
+            "{:?}",
+            view.warnings
+        );
+        let snap = engine.state_snapshot().await.unwrap();
+        assert_eq!(snap.routing_warnings, view.warnings);
+
+        // No catalog at all (provider unregistered): advisory warning, saves still allowed.
+        bridge.catalog.lock().unwrap().clear();
+        let view = engine.get_routing_view().await.unwrap();
+        assert!(
+            view.warnings.iter().any(|w| w.contains("可用模型目录")),
+            "{:?}",
+            view.warnings
+        );
+        engine
+            .save_routing_checked(ModelRoutingConfig {
+                manager_model: Some("sensenova/deepseek-flash".into()),
+                acceptance_model: None,
+                ai_auto_select: true,
+                escalation_ladder: vec!["sensenova/deepseek-flash".into()],
+            })
+            .await
+            .unwrap();
+        let view = engine.get_routing_view().await.unwrap();
+        assert!(
+            view.warnings.iter().any(|w| w.contains("只有 1 档")),
+            "{:?}",
+            view.warnings
+        );
     }
 
     #[tokio::test]

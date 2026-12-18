@@ -369,6 +369,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
   const [timeline, setTimeline] = useState<Record<string, TimelineSessionSummary>>({})
   const [routing, setRouting] = useState<ModelRoutingConfig>({ aiAutoSelect: true, escalationLadder: [] })
   const [availableModels, setAvailableModels] = useState<ModelCatalogEntry[]>([])
+  const [routingWarnings, setRoutingWarnings] = useState<string[]>([])
   const [routingModalOpen, setRoutingModalOpen] = useState(false)
   const [reworkOpen, setReworkOpen] = useState(false)
   const [reworkReason, setReworkReason] = useState('')
@@ -415,6 +416,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
       setTimeline(snap.timeline ?? {})
       if (snap.routing) setRouting(snap.routing)
       if (Array.isArray(snap.availableModels)) setAvailableModels(snap.availableModels)
+      setRoutingWarnings(Array.isArray(snap.routingWarnings) ? snap.routingWarnings : [])
       setError(null)
       publishTasks(list)
       setSelectedId((prev) => {
@@ -678,6 +680,13 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
             <button type="button" className="dsh-taskm-btn" data-open-manager="" data-session-id={dispatchNotice.managerSessionId} onClick={() => openSession(dispatchNotice.managerSessionId)}>{t('openManager')}</button>
           ) : null}
           <button type="button" className="dsh-taskm-btn" onClick={() => setDispatchNotice(null)}>{t('close')}</button>
+        </div>
+      ) : null}
+
+      {routingWarnings.length > 0 ? (
+        <div className="dsh-taskm-banner is-warn" role="status" data-routing-warnings="banner">
+          <span className="dsh-taskm-banner-text">{routingWarnings.join('；')}</span>
+          <button type="button" className="dsh-taskm-btn" onClick={() => setRoutingModalOpen(true)}>{t('routingBtn')}</button>
         </div>
       ) : null}
 
@@ -1022,8 +1031,9 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
           localeId={localeId}
           initialRouting={routing}
           availableModels={availableModels}
+          warnings={routingWarnings}
           onClose={() => setRoutingModalOpen(false)}
-          onSaved={(saved) => setRouting(saved)}
+          onSaved={(saved, warnings) => { setRouting(saved); setRoutingWarnings([...warnings]) }}
         />
       ) : null}
 

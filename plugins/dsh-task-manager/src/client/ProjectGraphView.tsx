@@ -1192,12 +1192,13 @@ export interface ModelRoutingModalProps {
   readonly localeId: LocaleId
   readonly initialRouting: ModelRoutingConfig
   readonly availableModels: readonly ModelCatalogEntry[]
+  readonly warnings: readonly string[]
   readonly onClose: () => void
-  readonly onSaved: (routing: ModelRoutingConfig) => void
+  readonly onSaved: (routing: ModelRoutingConfig, warnings: readonly string[]) => void
 }
 
 export function ModelRoutingModal(props: ModelRoutingModalProps) {
-  const { localeId, initialRouting, availableModels, onClose, onSaved } = props
+  const { localeId, initialRouting, availableModels, warnings, onClose, onSaved } = props
   const t = (key: string): string => lookupTranslation(localeId, key)
   const titleId = useId()
   const [managerModel, setManagerModel] = useState(initialRouting.managerModel ?? '')
@@ -1254,7 +1255,7 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
     ev.preventDefault()
     setSaving(true); setErr(null)
     try {
-      const res = await apiJson<{ ok: boolean; routing: ModelRoutingConfig }>('/routing', {
+      const res = await apiJson<{ ok: boolean; routing: ModelRoutingConfig; warnings?: string[] }>('/routing', {
         method: 'PUT',
         body: JSON.stringify({
           ...(managerModel.trim() ? { managerModel: managerModel.trim() } : {}),
@@ -1263,7 +1264,7 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
           escalationLadder: ladder,
         }),
       })
-      onSaved(res.routing)
+      onSaved(res.routing, Array.isArray(res.warnings) ? res.warnings : [])
       onClose()
     } catch (e) {
       setErr(formatErr(e))
@@ -1282,6 +1283,11 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
         <form onSubmit={(e) => { void handleSave(e) }}>
           <div className="dsh-taskm-dialog-body">
             {err ? <div className="dsh-taskm-banner is-error" role="alert">{err}</div> : null}
+            {warnings.length > 0 ? (
+              <div className="dsh-taskm-banner is-warn" role="status" data-routing-warnings="">
+                <span className="dsh-taskm-banner-text">{warnings.join('；')}</span>
+              </div>
+            ) : null}
             <div className="dsh-taskm-field">
               <label htmlFor="tm-mgr-model">{t('routingManagerLabel')}</label>
               <select id="tm-mgr-model" data-routing-manager="" className="dsh-taskm-select" value={managerModel} onChange={(e) => setManagerModel(e.target.value)}>

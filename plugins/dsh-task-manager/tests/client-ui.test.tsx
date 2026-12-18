@@ -787,6 +787,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
         { route: 'nvidia-nim/moonshotai/kimi-k3.1-pro', provider: 'nvidia-nim', model: 'moonshotai/kimi-k3.1-pro', name: 'Kimi K3.1 Pro', providerName: 'NVIDIA' },
         { route: 'agy-acp/gemini-3-pro', provider: 'agy-acp', model: 'gemini-3-pro', name: 'Gemini 3 Pro', providerName: 'Antigravity' },
       ],
+      routingWarnings: ['未注册提供方：ghost-provider'],
     }
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
@@ -828,8 +829,10 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     await act(async () => { env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' }) })
 
     // Open Model Routing modal -> save routing via PUT /routing
+    expect(container.querySelector('[data-routing-warnings="banner"]')?.textContent).toContain('未注册提供方')
     await clickNode(container.querySelector('button[data-routing-trigger]')!)
     expect(container.querySelector('[data-routing-dialog]')).not.toBeNull()
+    expect(container.querySelector('[data-routing-dialog] [data-routing-warnings]')?.textContent).toContain('未注册提供方')
     await clickNode(container.querySelector('button[data-routing-recommend]')!)
     await submitForm(container.querySelector('[data-routing-dialog] form')!)
     expect(savedRouting).toMatchObject({

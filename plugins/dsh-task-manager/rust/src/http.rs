@@ -362,8 +362,18 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 Ok(b) => b,
                 Err(res) => return res,
             };
-            match engine.save_routing(body) {
-                Ok(saved) => json_response(200, &json!({ "ok": true, "routing": saved })),
+            match engine.save_routing_checked(body).await {
+                Ok(saved) => {
+                    let warnings = engine
+                        .get_routing_view()
+                        .await
+                        .map(|view| view.warnings)
+                        .unwrap_or_default();
+                    json_response(
+                        200,
+                        &json!({ "ok": true, "routing": saved, "warnings": warnings }),
+                    )
+                }
                 Err(e) => orch_error_response(e),
             }
         }
