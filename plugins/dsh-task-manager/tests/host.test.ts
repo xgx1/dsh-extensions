@@ -934,6 +934,7 @@ describe('HTTP forwarding & 60s reconcile timer', () => {
     try {
       await applyHost(ctx as never, { stateDir: dir, resumeEnabled: false })
       expect(provided.has(TASK_MANAGER_SERVICE)).toBe(true)
+      for (let i = 0; i < 100 && registeredPaths.length < 2; i++) await new Promise((r) => setTimeout(r, 10))
       expect(registeredPaths).toEqual(['/plugins/dsh-task-manager/state', '/plugins/dsh-task-manager/reconcile'])
       expect(intervals).toHaveLength(1)
       expect(intervals[0]!.ms).toBe(60_000)
@@ -1343,6 +1344,7 @@ describe('host boundary edge cases', () => {
       const paths: string[] = []
       // Provide webServer AFTER applyHost -> ctx.inject registers routes once.
       ctx.provide('webServer', { register: (r: { path: string }) => { paths.push(r.path); return () => {} } })
+      for (let i = 0; i < 100 && paths.length < 1; i++) await new Promise((r) => setTimeout(r, 10))
       expect(paths).toEqual(['/plugins/dsh-task-manager/state'])
       fireReady()
       await new Promise((r) => setTimeout(r, 80))

@@ -61,7 +61,7 @@ export interface ManualGuideViewProps {
   readonly renderMarkdown: (text: string) => ReactNode
 }
 
-/** 人工测试文档：一键启动 → 设备连接说明 → 功能点清单（怎么测 / 应该看到）。 */
+/** 人工测试文档：先读什么/怎样算通过 → 一键启动 → 设备说明 → 功能点清单（怎么测 / 应该看到）。 */
 export function ManualGuideView({ guide, project, gateId, t, renderMarkdown }: ManualGuideViewProps) {
   const [launching, setLaunching] = useState(false)
   const [launchResult, setLaunchResult] = useState<GuideLaunchResult | null>(null)
@@ -80,35 +80,72 @@ export function ManualGuideView({ guide, project, gateId, t, renderMarkdown }: M
 
   const features = guide.features ?? []
   const launch = guide.launch ?? []
-  const isLegacy = features.length === 0
+  const readingList = guide.readingList ?? []
+  const passCriteria = guide.passCriteria ?? []
+  const isLegacy = features.length === 0 && readingList.length === 0 && passCriteria.length === 0
+  const showLaunchCard = isLegacy || launch.length > 0
+  const hasChangedFiles = (guide.changedFiles ?? '').trim().length > 0
+  const hasNotDone = (guide.notDone ?? '').trim().length > 0
+  const showExtras = isLegacy || hasChangedFiles || hasNotDone
 
   return (
     <div className="dsh-taskm-guide-list">
-      <div className="dsh-taskm-guide-card" data-guide-field="launch">
-        <div className="dsh-taskm-actions">
-          <button
-            type="button"
-            data-guide-launch=""
-            className="dsh-taskm-btn dsh-taskm-btn-primary"
-            disabled={launching || launch.length === 0}
-            onClick={() => { void runLaunch() }}
-          >
-            {launching ? t('guideLaunching') : t('guideLaunch')}
-          </button>
-          {launch.length === 0 ? (
-            <span className="dsh-taskm-hint-inline" data-guide-legacy={isLegacy ? '' : undefined}>
-              {isLegacy ? t('guideLegacyHint') : t('guideLaunchNone')}
-            </span>
+      {(readingList.length > 0 || passCriteria.length > 0) ? (
+        <div className="dsh-taskm-guide-card" data-guide-field="reviewBrief">
+          {readingList.length > 0 ? (
+            <div data-guide-field="readingList">
+              <h4 className="dsh-taskm-section-title">{t('guideReadingList')}</h4>
+              <ol className="dsh-taskm-guide-reading">
+                {readingList.map((item, i) => (
+                  <li key={i} data-guide-reading-item={i}>
+                    <strong>{item.title}</strong>
+                    <code className="dsh-taskm-guide-location" data-guide-reading-location="">{item.location}</code>
+                    <div className="dsh-taskm-guide-focus" data-guide-reading-focus="">{renderMarkdown(item.focus)}</div>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          ) : null}
+          {passCriteria.length > 0 ? (
+            <div data-guide-field="passCriteria">
+              <h4 className="dsh-taskm-section-title">{t('guidePassCriteria')}</h4>
+              <div className="dsh-taskm-hint-inline">{t('guidePassHint')}</div>
+              <ol className="dsh-taskm-guide-criteria">
+                {passCriteria.map((criterion, i) => (
+                  <li key={i} data-guide-pass-criterion={i}>{renderMarkdown(criterion)}</li>
+                ))}
+              </ol>
+            </div>
           ) : null}
         </div>
-        {launch.length > 0 ? (
-          <ol className="dsh-taskm-guide-cmds">
-            {launch.map((cmd, i) => <li key={i}><code>{cmd}</code></li>)}
-          </ol>
-        ) : null}
-        {launchError ? <div className="dsh-taskm-banner is-error" role="alert">{launchError}</div> : null}
-        {launchResult ? <pre className="dsh-taskm-guide-output" data-guide-launch-output={launchResult.ok ? 'ok' : 'failed'}>{launchResult.output}</pre> : null}
-      </div>
+      ) : null}
+      {showLaunchCard ? (
+        <div className="dsh-taskm-guide-card" data-guide-field="launch">
+          <div className="dsh-taskm-actions">
+            <button
+              type="button"
+              data-guide-launch=""
+              className="dsh-taskm-btn dsh-taskm-btn-primary"
+              disabled={launching || launch.length === 0}
+              onClick={() => { void runLaunch() }}
+            >
+              {launching ? t('guideLaunching') : t('guideLaunch')}
+            </button>
+            {launch.length === 0 ? (
+              <span className="dsh-taskm-hint-inline" data-guide-legacy={isLegacy ? '' : undefined}>
+                {isLegacy ? t('guideLegacyHint') : t('guideLaunchNone')}
+              </span>
+            ) : null}
+          </div>
+          {launch.length > 0 ? (
+            <ol className="dsh-taskm-guide-cmds">
+              {launch.map((cmd, i) => <li key={i}><code>{cmd}</code></li>)}
+            </ol>
+          ) : null}
+          {launchError ? <div className="dsh-taskm-banner is-error" role="alert">{launchError}</div> : null}
+          {launchResult ? <pre className="dsh-taskm-guide-output" data-guide-launch-output={launchResult.ok ? 'ok' : 'failed'}>{launchResult.output}</pre> : null}
+        </div>
+      ) : null}
       {guide.deviceNotes ? (
         <div className="dsh-taskm-guide-card" data-guide-field="deviceNotes">
           <h4 className="dsh-taskm-section-title">{t('guideDeviceNotes')}</h4>
@@ -128,14 +165,16 @@ export function ManualGuideView({ guide, project, gateId, t, renderMarkdown }: M
           {renderMarkdown(guide.userSteps)}
         </div>
       ) : null}
-      <details className="dsh-taskm-report-history" data-guide-extra="">
-        <summary>{t('guideExtraToggle')}</summary>
-        {isLegacy && guide.startup ? <div className="dsh-taskm-guide-card" data-guide-field="startup"><h4 className="dsh-taskm-section-title">{t('guideStartup')}</h4>{renderMarkdown(guide.startup)}</div> : null}
-        {isLegacy && guide.runningServices ? <div className="dsh-taskm-guide-card" data-guide-field="runningServices"><h4 className="dsh-taskm-section-title">{t('guideRunningServices')}</h4>{renderMarkdown(guide.runningServices)}</div> : null}
-        {isLegacy && guide.restartGuide ? <div className="dsh-taskm-guide-card" data-guide-field="restartGuide"><h4 className="dsh-taskm-section-title">{t('guideRestartGuide')}</h4>{renderMarkdown(guide.restartGuide)}</div> : null}
-        <div className="dsh-taskm-guide-card" data-guide-field="changedFiles"><h4 className="dsh-taskm-section-title">{t('guideChangedFiles')}</h4>{renderMarkdown(guide.changedFiles)}</div>
-        <div className="dsh-taskm-guide-card" data-guide-field="notDone"><h4 className="dsh-taskm-section-title">{t('guideNotDone')}</h4>{renderMarkdown(guide.notDone)}</div>
-      </details>
+      {showExtras ? (
+        <details className="dsh-taskm-report-history" data-guide-extra="">
+          <summary>{t('guideExtraToggle')}</summary>
+          {isLegacy && guide.startup ? <div className="dsh-taskm-guide-card" data-guide-field="startup"><h4 className="dsh-taskm-section-title">{t('guideStartup')}</h4>{renderMarkdown(guide.startup)}</div> : null}
+          {isLegacy && guide.runningServices ? <div className="dsh-taskm-guide-card" data-guide-field="runningServices"><h4 className="dsh-taskm-section-title">{t('guideRunningServices')}</h4>{renderMarkdown(guide.runningServices)}</div> : null}
+          {isLegacy && guide.restartGuide ? <div className="dsh-taskm-guide-card" data-guide-field="restartGuide"><h4 className="dsh-taskm-section-title">{t('guideRestartGuide')}</h4>{renderMarkdown(guide.restartGuide)}</div> : null}
+          {hasChangedFiles ? <div className="dsh-taskm-guide-card" data-guide-field="changedFiles"><h4 className="dsh-taskm-section-title">{t('guideChangedFiles')}</h4>{renderMarkdown(guide.changedFiles)}</div> : null}
+          {hasNotDone ? <div className="dsh-taskm-guide-card" data-guide-field="notDone"><h4 className="dsh-taskm-section-title">{t('guideNotDone')}</h4>{renderMarkdown(guide.notDone)}</div> : null}
+        </details>
+      ) : null}
     </div>
   )
 }

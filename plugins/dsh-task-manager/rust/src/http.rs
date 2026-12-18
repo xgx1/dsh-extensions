@@ -1,4 +1,4 @@
-//! Exact 13 HTTP routes under `/plugins/dsh-task-manager` with strict method,
+//! Exact 14 HTTP routes under `/plugins/dsh-task-manager` with strict method,
 //! body-size (413), content-type (415), JSON validation (400), and `Cache-Control: no-store`.
 
 use crate::models::{ErrorCode, ModelRoutingConfig, OrchestratorError, RunMode, SidebarDoneState};
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 pub const MAX_BODY_BYTES: usize = 512 * 1024;
 
-const ROUTES: [&str; 13] = [
+const ROUTES: [&str; 14] = [
     "/plugins/dsh-task-manager/state",
     "/plugins/dsh-task-manager/context",
     "/plugins/dsh-task-manager/dispatch",
@@ -17,6 +17,7 @@ const ROUTES: [&str; 13] = [
     "/plugins/dsh-task-manager/start",
     "/plugins/dsh-task-manager/answer",
     "/plugins/dsh-task-manager/status",
+    "/plugins/dsh-task-manager/resume-paused",
     "/plugins/dsh-task-manager/graph/action",
     "/plugins/dsh-task-manager/routing",
     "/plugins/dsh-task-manager/sidebar-done",
@@ -189,6 +190,13 @@ struct StatusBody {
     reason: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumePausedBody {
+    #[serde(default)]
+    project: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SidebarDoneBody {
@@ -225,6 +233,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
         | "/plugins/dsh-task-manager/start"
         | "/plugins/dsh-task-manager/answer"
         | "/plugins/dsh-task-manager/status"
+        | "/plugins/dsh-task-manager/resume-paused"
         | "/plugins/dsh-task-manager/graph/action"
         | "/plugins/dsh-task-manager/guide/launch"
         | "/plugins/dsh-task-manager/trigger"
@@ -339,6 +348,16 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 .update_status(&body.task_id, &body.action, body.reason.as_deref())
                 .await
             {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/resume-paused") => {
+            let body: ResumePausedBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.resume_all_paused(body.project.as_deref()).await {
                 Ok(out) => json_response(200, &out),
                 Err(e) => orch_error_response(e),
             }
@@ -497,7 +516,7 @@ mod tests {
             },
         );
 
-        assert_eq!(route_paths().len(), 13);
+        assert_eq!(route_paths().len(), 14);
 
         // guide/launch on a project without a manual guide -> 404
         let r_launch = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/guide/launch", r#"{"project":"/nope","gateId":"g"}"#)).await;

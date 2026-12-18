@@ -1320,6 +1320,9 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
                 <button type="button" data-routing-recommend="" className="dsh-taskm-btn" onClick={applyRecommended}>{t('routingApplyRecommended')}</button>
               </div>
               <span className="dsh-taskm-hint-inline">{t('routingLadderHint')}</span>
+              {ladder.length < 2 && (
+                <span className="dsh-taskm-hint-inline" data-routing-ladder-single="">{t('routingLadderSingleTier')}</span>
+              )}
               <div className="dsh-taskm-ladder-list">
                 {ladder.map((route, idx) => (
                   <div key={route} className="dsh-taskm-ladder-row" data-ladder-item={route}>

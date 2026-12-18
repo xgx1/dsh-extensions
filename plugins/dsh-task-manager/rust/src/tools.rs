@@ -100,7 +100,7 @@ fn all_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_refactor".into(),
-            description: "自主重构项目编排图与任务清单：新增/更新/删除功能目标圆圈(goals)与中途/最终验收圈(gates)，合并重复任务、调整先后依赖与插队顺序、拆成多执行对话并自动拉起就绪任务。".into(),
+            description: "自主重构项目编排图与任务清单：新增/更新/删除功能目标圆圈(goals)与中途/最终验收圈(gates)，合并重复任务、调整先后依赖与插队顺序、拆成多执行对话并自动拉起就绪任务。评审型验收圈（尤其 skipAcceptance=true）必须用 reviewBrief 写清「要阅读哪些内容」与「验收通过标准」，否则用户无法验收。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -136,8 +136,35 @@ fn all_specs() -> Vec<ToolSpec> {
                                 "title": { "type": "string" },
                                 "goalIds": { "type": "array", "items": { "type": "string" } },
                                 "blocking": { "type": "boolean" },
-                                "skipAcceptance": { "type": "boolean", "description": "为 true 时该验收圈不自动起验收会话（仅用于免人工验收场景）" },
-                                "order": { "type": "integer" }
+                                "skipAcceptance": { "type": "boolean", "description": "为 true 时该验收圈不自动起验收会话，直接进入人工验收；评审型门必须同时填 reviewBrief" },
+                                "order": { "type": "integer" },
+                                "reviewBrief": {
+                                    "type": "object",
+                                    "description": "验收圈的人工评审指南（人工验收时置顶显示）：要阅读哪些内容 + 怎样算通过",
+                                    "properties": {
+                                        "readingList": {
+                                            "type": "array",
+                                            "description": "要阅读哪些内容（至少 1 项）：每项写清是什么、在哪读、重点看什么",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "title": { "type": "string", "description": "材料名称（文档名/任务汇报标题）" },
+                                                    "location": { "type": "string", "description": "在哪读：项目相对/绝对路径（可带行号或小节）、URL、任务卡片或汇报标题" },
+                                                    "focus": { "type": "string", "description": "重点看什么/读完要核对哪些信息" }
+                                                },
+                                                "required": ["title", "location", "focus"],
+                                                "additionalProperties": false
+                                            }
+                                        },
+                                        "passCriteria": {
+                                            "type": "array",
+                                            "items": { "type": "string" },
+                                            "description": "验收通过标准（至少 1 条）：逐条可核对，全部满足才算通过"
+                                        }
+                                    },
+                                    "required": ["readingList", "passCriteria"],
+                                    "additionalProperties": false
+                                }
                             },
                             "required": ["id", "title"],
                             "additionalProperties": false
@@ -263,7 +290,7 @@ fn all_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_acceptance_submit".into(),
-            description: "验收会话提交逐模块冒烟裁决：pass 时必须提交完整的人工测试文档（启动命令、设备说明、功能点清单、改动文件、未做项），reject 时指定打回目标与原因（自动转回测试会话补复现用例并返工开发）。".into(),
+            description: "验收会话提交逐模块冒烟裁决：pass 时必须提交完整的人工测试文档（启动命令、设备说明、功能点清单、要阅读哪些内容、验收通过标准、改动文件、未做项），reject 时指定打回目标与原因（自动转回测试会话补复现用例并返工开发）。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -304,10 +331,29 @@ fn all_specs() -> Vec<ToolSpec> {
                                     "additionalProperties": false
                                 }
                             },
+                            "readingList": {
+                                "type": "array",
+                                "description": "要用户阅读哪些内容（至少 1 项）：每项写清是什么、在哪读、重点看什么。用户验收时置顶显示。",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "title": { "type": "string", "description": "材料名称（文档名/任务汇报标题）" },
+                                        "location": { "type": "string", "description": "在哪读：项目相对/绝对路径（可带行号或小节）、URL、任务卡片或汇报标题" },
+                                        "focus": { "type": "string", "description": "重点看什么/读完要核对哪些信息" }
+                                    },
+                                    "required": ["title", "location", "focus"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            "passCriteria": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "验收通过标准（至少 1 条）：逐条可核对的判定条件，全部满足才算通过；用户验收时置顶显示。"
+                            },
                             "changedFiles": { "type": "string", "description": "本次改动的文件清单" },
                             "notDone": { "type": "string", "description": "本次未做项或遗留项清单（无则明确写「无」）" }
                         },
-                        "required": ["launch", "features", "changedFiles", "notDone"],
+                        "required": ["launch", "features", "readingList", "passCriteria", "changedFiles", "notDone"],
                         "additionalProperties": false
                     }
                 },

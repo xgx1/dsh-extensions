@@ -1108,6 +1108,10 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
             { name: '设置页保存', howToTest: '1. 点开设置页 2. 修改并保存', expected: '右上角提示保存成功' },
             { name: '支付接口', howToTest: '点击「立即支付」', expected: '跳转到收银台' },
           ],
+          readingList: [
+            { title: '设置页改动说明', location: 'src/settings.tsx:10-40', focus: '确认保存按钮已绑定事件' },
+          ],
+          passCriteria: ['修改任意设置项后点击保存，右上角提示保存成功', '刷新页面后设置值仍然保留'],
           changedFiles: 'src/settings.tsx',
           notDone: '无',
           updatedAt: 310,
@@ -1150,6 +1154,13 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     expect(features[0]?.querySelector('[data-guide-field="howToTest"]')?.textContent).toContain('点开设置页')
     expect(features[0]?.querySelector('[data-guide-field="expected"]')?.textContent).toContain('提示保存成功')
     expect(guide?.querySelector('[data-guide-field="notDone"]')?.textContent).toContain('无')
+    const reading = guide?.querySelector('[data-guide-reading-item]')
+    expect(reading?.textContent).toContain('设置页改动说明')
+    expect(reading?.querySelector('[data-guide-reading-location]')?.textContent).toContain('src/settings.tsx:10-40')
+    expect(reading?.querySelector('[data-guide-reading-focus]')?.textContent).toContain('保存按钮已绑定')
+    const criteria = guide?.querySelectorAll('[data-guide-pass-criterion]') ?? []
+    expect(criteria.length).toBe(2)
+    expect(criteria[0]?.textContent).toContain('提示保存成功')
     await clickNode(container.querySelector('button[data-guide-launch]')!)
     expect(launchCalls[0]).toEqual({ project: '/p/demo', gateId: 'gate-1' })
     expect(container.querySelector('[data-guide-launch-output]')?.textContent).toContain('started')
@@ -1168,6 +1179,46 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     expect(statusActions[0]).toEqual({ taskId: 't-testing', action: 'continue_test' })
     await clickNode(container.querySelector('button[data-action="skip_test"]')!)
     expect(statusActions[1]).toEqual({ taskId: 't-testing', action: 'skip_test' })
+  })
+
+  it('renders a one-click resume-all control for paused tasks and posts it with the current project filter', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const resumeCalls: Array<Record<string, unknown>> = []
+    const pausedTask = makeTask({
+      id: 't-a', title: '暂停任务', status: 'paused', phase: 'dev', pauseReason: '模型配额用尽',
+      project: '/p/demo', directory: '/p/demo', updatedAt: 20,
+    })
+    const runningTask = makeTask({ id: 't-r', title: '运行任务', status: 'running', phase: 'dev', project: '/p/demo', directory: '/p/demo', updatedAt: 10 })
+    let tasks: TaskRecord[] = [pausedTask, runningTask]
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) {
+        return jsonResp({ tasks, projects: [{ project: '/p/demo', count: 2 }], console: { projects: {} }, graphs: [] })
+      }
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/demo', workspaces: [] })
+      if (url.endsWith('/resume-paused')) {
+        resumeCalls.push(body)
+        tasks = [{ ...tasks[0]!, status: 'running', pauseReason: undefined }, tasks[1]!]
+        return jsonResp({ ok: true, resumed: ['t-a'], failed: [] })
+      }
+      return jsonResp({}, 404)
+    })
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    await changeNode(container.querySelector('select[data-project-filter]')!, '/p/demo')
+    const button = container.querySelector('button[data-action="resume-all-paused"]')
+    expect(button?.textContent).toContain('一键恢复全部暂停 (1)')
+    await clickNode(button!)
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+    expect(resumeCalls[0]).toEqual({ project: '/p/demo' })
+    expect(container.querySelector('[data-resume-all-notice]')?.textContent).toContain('已恢复 1 条暂停任务')
+    expect(container.querySelector('button[data-action="resume-all-paused"]')).toBeNull()
   })
 
   it('renders live 3-session pipeline state (testing goal, running acceptance gate, rework arc, ready-for-human guide) directly on Project Graph', async () => {

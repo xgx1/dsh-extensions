@@ -103,7 +103,7 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
     expect(registered.map((t) => t.name).sort()).toEqual(general.map((s) => s.name).sort())
   })
 
-  it('http.routes exposes the 13 frozen paths under /plugins/dsh-task-manager', async () => {
+  it('http.routes exposes the 14 routes under /plugins/dsh-task-manager', async () => {
     const res = await client.call<{ routes: string[] }>('http.routes', {})
     expect([...res.routes].sort()).toEqual([
       '/plugins/dsh-task-manager/answer',
@@ -112,6 +112,7 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
       '/plugins/dsh-task-manager/graph/action',
       '/plugins/dsh-task-manager/guide/launch',
       '/plugins/dsh-task-manager/reconcile',
+      '/plugins/dsh-task-manager/resume-paused',
       '/plugins/dsh-task-manager/routing',
       '/plugins/dsh-task-manager/sidebar-done',
       '/plugins/dsh-task-manager/start',

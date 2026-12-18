@@ -301,7 +301,7 @@ describe('Task filtering, progress, PollGuard, and API errors', () => {
     expect(openQuestions(tasks[2]!)).toHaveLength(1)
     expect(isUnreadDone(tasks[3]!)).toBe(true)
     expect(isAwaitingAcceptance(tasks[3]!)).toBe(true)
-    expect(shortPath('/mnt/Storage/projects-legacy/MyAI/')).toBe('projects/MyAI')
+    expect(shortPath('/mnt/Storage/projects-legacy/MyAI/')).toBe('projects-legacy/MyAI')
     expect(formatRelativeTime(Date.now() - 120_000, 'en')).toContain('2')
   })
 

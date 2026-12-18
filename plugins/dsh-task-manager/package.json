@@ -1,7 +1,7 @@
 {
   "name": "dsh-task-manager",
   "version": "0.8.0",
-  "description": "DSH unified task manager, Rust-core edition: 5-state tasks, two-layer manager routing, 7 role-filtered tools, 10 HTTP routes, sidebar done-state persistence, and interrupted-session resume run in one Rust stdio process; TypeScript keeps only the thin DSH host boundary and React UI.",
+  "description": "DSH unified task manager, Rust-core edition: 5-state tasks, two-layer manager routing, 7 role-filtered tools, 14 HTTP routes, sidebar done-state persistence, and interrupted-session resume run in one Rust stdio process; TypeScript keeps only the thin DSH host boundary and React UI.",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/types/index.d.ts",

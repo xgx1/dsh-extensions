@@ -313,6 +313,18 @@ pub struct FeaturePoint {
     pub expected: String,
 }
 
+/// 一项要用户阅读的材料（验收前先读什么）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingItem {
+    /// 这份材料是什么（文档名 / 任务汇报标题等）。
+    pub title: String,
+    /// 在哪读：项目相对/绝对路径、URL、任务卡片或文档小节。
+    pub location: String,
+    /// 重点看什么 / 读完要核对哪些信息。
+    pub focus: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualAcceptanceGuide {
@@ -325,6 +337,12 @@ pub struct ManualAcceptanceGuide {
     /// 要用户验收的功能点清单。
     #[serde(default)]
     pub features: Vec<FeaturePoint>,
+    /// 要阅读哪些内容（验收前先看什么、在哪看、重点看什么）。
+    #[serde(default)]
+    pub reading_list: Vec<ReadingItem>,
+    /// 验收通过标准：逐条可核对，全部满足才算通过。
+    #[serde(default)]
+    pub pass_criteria: Vec<String>,
     pub changed_files: String,
     pub not_done: String,
     pub updated_at: i64,
@@ -337,6 +355,30 @@ pub struct ManualAcceptanceGuide {
     pub restart_guide: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_steps: Option<String>,
+}
+
+/// 校验「阅读清单 + 通过标准」这两项用户验收必读内容，返回缺失字段列表。
+pub fn review_brief_missing(reading_list: &[ReadingItem], pass_criteria: &[String]) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    if reading_list.is_empty() {
+        missing.push("readingList（要阅读哪些内容）".into());
+    }
+    for (i, item) in reading_list.iter().enumerate() {
+        for (name, val) in [("title", &item.title), ("location", &item.location), ("focus", &item.focus)] {
+            if val.trim().is_empty() {
+                missing.push(format!("readingList[{i}].{name}"));
+            }
+        }
+    }
+    if pass_criteria.is_empty() || pass_criteria.iter().all(|c| c.trim().is_empty()) {
+        missing.push("passCriteria（验收通过标准）".into());
+    }
+    for (i, c) in pass_criteria.iter().enumerate() {
+        if c.trim().is_empty() {
+            missing.push(format!("passCriteria[{i}]"));
+        }
+    }
+    missing
 }
 
 impl ManualAcceptanceGuide {
@@ -355,6 +397,7 @@ impl ManualAcceptanceGuide {
                 }
             }
         }
+        missing.extend(review_brief_missing(&self.reading_list, &self.pass_criteria));
         for (name, val) in [
             ("changedFiles（改动的文件清单）", &self.changed_files),
             ("notDone（未做项清单）", &self.not_done),
@@ -370,6 +413,28 @@ impl ManualAcceptanceGuide {
             ));
         }
         Ok(())
+    }
+
+    /// 生成仅含「阅读清单 + 通过标准」的人工评审指南（供 task_refactor 的 reviewBrief 使用）。
+    pub fn from_review_brief(
+        reading_list: Vec<ReadingItem>,
+        pass_criteria: Vec<String>,
+        updated_at: i64,
+    ) -> Self {
+        ManualAcceptanceGuide {
+            launch: Vec::new(),
+            device_notes: String::new(),
+            features: Vec::new(),
+            reading_list,
+            pass_criteria,
+            changed_files: String::new(),
+            not_done: String::new(),
+            updated_at,
+            startup: None,
+            running_services: None,
+            restart_guide: None,
+            user_steps: None,
+        }
     }
 }
 
