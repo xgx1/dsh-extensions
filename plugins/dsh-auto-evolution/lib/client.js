@@ -10,7 +10,14 @@ const PANEL_ID = 'auto-observatory'
 const PANEL_ORDER = 17
 const POLL_MS = 10000
 const PORT = (typeof window !== 'undefined' && Number.isInteger(window.__DSH_AUTO_EVOLUTION_PORT__)) ? window.__DSH_AUTO_EVOLUTION_PORT__ : 10030
-const BASE = 'http://127.0.0.1:' + PORT
+function statusHost() {
+  try {
+    const host = window.location && window.location.hostname
+    if (host) return host
+  } catch (e) { /* 取不到 location 时回环兜底 */ }
+  return '127.0.0.1'
+}
+const BASE = 'http://' + statusHost() + ':' + PORT
 const STATUS_LABEL = { idle: '空闲', running: '运行中', completed: '已完成', interrupted: '已中断', failed: '失败', done: '完成', skipped: '跳过', queued: '排队中', ok: '正常', warn: '注意' }
 const KIND_LABEL = { skill: '新技能', staged: '待审技能', archive: '记忆归档', toolchain: 'pstool 工具提案', 'dsh-bug': 'DSH/工具链 bug', issue: '其他问题' }
 const KIND_TONE = { staged: 'warn', skill: 'ok', archive: 'mute', toolchain: 'pri', 'dsh-bug': 'err', issue: 'warn' }
