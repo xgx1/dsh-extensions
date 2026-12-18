@@ -59,6 +59,7 @@ async function main() {
   // 候审/已发布技能登记表里的描述与范围应补进产出条目（供观察台显示摘要与徽章）
   fs.writeFileSync(path.join(tmp, 'staged-skills.json'), JSON.stringify({ items: { 'demo-staged': { description: '演示待审草稿描述', scope: 'generic', projectPath: null } } }))
   fs.writeFileSync(path.join(tmp, 'generated-skills.json'), JSON.stringify({ skills: { 'demo-skill': { description: '演示已发布描述', scope: 'project', projectPath: '/proj/demo' } } }))
+  const stateBefore = fs.readFileSync(path.join(tmp, 'state.json'), 'utf8')
   const snap = obs.collectObservatory({ stateDir: tmp })
   assert.equal(snap.run.id, 'demo-run')
   assert.equal(snap.tasks.active.length, 1)
@@ -74,6 +75,32 @@ async function main() {
   assert.match(snap.report.markdown, /自进化日报/)
   assert.ok(snap.report.reports.some((r) => r.date === '2026-12-16'))
   assert.ok(snap.ps2.names.includes('asset'))
+  assert.equal(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8'), stateBefore, 'collectObservatory 只读，不得改写 state.json')
+
+  // 无登记表/登记表损坏时与原接口兼容；显式字段优先于登记表补全
+  const tmpCompat = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-auto-evolution-compat-'))
+  fs.writeFileSync(path.join(tmpCompat, 'state.json'), JSON.stringify({
+    outputs: [
+      { kind: 'staged', title: 'legacy-staged', detail: '待审/限额 · 质量 85 ← src/x.md', quality: 85 },
+      { kind: 'skill', title: 'explicit-skill', description: '显式描述', scope: 'project', projectPath: '/explicit', detail: '个人技能 ← src/y.md' },
+      { kind: 'archive', title: '归档产物', detail: '/tmp/index.json' },
+    ],
+  }))
+  const snapNoReg = obs.collectObservatory({ stateDir: tmpCompat })
+  assert.equal(snapNoReg.outputs.length, 3)
+  const legacyStaged = snapNoReg.outputs.find((o) => o.title === 'legacy-staged')
+  assert.equal(legacyStaged.description, undefined, '无登记表时不凭空补 description')
+  assert.equal(legacyStaged.scope, undefined, '无登记表时不凭空补 scope')
+  assert.equal(legacyStaged.source, undefined, '采集层不解析 legacy detail')
+  fs.writeFileSync(path.join(tmpCompat, 'staged-skills.json'), '{broken json')
+  fs.writeFileSync(path.join(tmpCompat, 'generated-skills.json'), JSON.stringify({ skills: { 'explicit-skill': { description: '登记表描述', scope: 'generic', projectPath: '/registry', quality: 1 } } }))
+  const snapBroken = obs.collectObservatory({ stateDir: tmpCompat })
+  const explicitSkill = snapBroken.outputs.find((o) => o.title === 'explicit-skill')
+  assert.equal(explicitSkill.description, '显式描述', '已有 description 不被登记表覆盖')
+  assert.equal(explicitSkill.scope, 'project', '已有 scope 不被登记表覆盖')
+  assert.equal(explicitSkill.projectPath, '/explicit', '已有 projectPath 不被登记表覆盖')
+  assert.equal(snapBroken.outputs.find((o) => o.title === 'legacy-staged').description, undefined, '登记表损坏时静默回退')
+  fs.rmSync(tmpCompat, { recursive: true, force: true })
 
   // HTTP 服务
   const srv = obs.createObservatoryServer({ stateDir: tmp })
@@ -165,6 +192,11 @@ async function main() {
   assert.equal(t.buildSkillCommand('reject', 'bad name'), "~/.dsh/bin/dsh-auto-evolution.sh skills reject 'bad name'")
   assert.deepEqual(t.splitLegacySkillDetail('待审/限额 · 质量 85 ← user/memories/demo.md'), { scope: null, projectPath: null, source: 'user/memories/demo.md' })
   assert.deepEqual(t.splitLegacySkillDetail('项目技能 · /proj/demo ← peer/demo.md'), { scope: 'project', projectPath: '/proj/demo', source: 'peer/demo.md' })
+  assert.deepEqual(t.splitLegacySkillDetail('项目技能'), { scope: 'project', projectPath: null, source: null })
+  assert.deepEqual(t.splitLegacySkillDetail('个人技能'), { scope: 'generic', projectPath: null, source: null })
+  assert.deepEqual(t.splitLegacySkillDetail('待审/限额 · 质量 85'), { scope: null, projectPath: null, source: null })
+  assert.deepEqual(t.splitLegacySkillDetail(''), { scope: null, projectPath: null, source: null })
+  assert.equal(t.buildSkillCommand('publish', "a'b c"), "~/.dsh/bin/dsh-auto-evolution.sh skills publish 'a'\\''b c'")
 
   const grouped = t.groupOutputs([
     { kind: 'archive', title: '记忆归档 3 个文件', detail: '/tmp/index.json' },
@@ -185,6 +217,37 @@ async function main() {
   assert.equal(grouped.groups[1].items[0].scope, 'generic')
   assert.equal(grouped.counts.archive, 1)
 
+  // 空输入、未知类型、非法质量、default/archive 归一化与排序
+  assert.deepEqual(t.groupOutputs([]), { total: 0, groups: [], counts: {} })
+  assert.equal(t.groupOutputs(null).total, 0)
+  const normNull = t.normalizeOutput(null, 0)
+  assert.equal(normNull.kind, 'other')
+  assert.equal(normNull.title, '未命名')
+  assert.equal(normNull.key, 'other:未命名:0')
+  const normBad = t.normalizeOutput({ kind: 'staged', title: 'x', quality: 'oops', scope: 'personal', detail: '待审/限额 · 质量 85 ← src/x.md' }, 2)
+  assert.equal(normBad.quality, null)
+  assert.equal(normBad.scope, 'generic')
+  assert.equal(normBad.source, 'src/x.md')
+  const normArchive = t.normalizeOutput({ kind: 'archive', title: '归档', detail: '/tmp/index.json' }, 3)
+  assert.equal(normArchive.path, '/tmp/index.json')
+  assert.equal(normArchive.detail, '')
+  assert.equal(normArchive.description, '')
+  const allKinds = t.groupOutputs([
+    { kind: 'archive', title: 'old', detail: '/o', at: '2026-12-15T00:00:00Z' },
+    { kind: 'archive', title: 'new', detail: '/n', at: '2026-12-16T00:00:00Z' },
+    { kind: 'weird', title: 'w', detail: '未登记类型' },
+    { kind: 'dsh-bug', title: 'b', detail: 'bug' },
+    { kind: 'toolchain', title: 't', detail: '提案' },
+    { kind: 'issue', title: 'i', detail: '其他' },
+    { kind: 'skill', title: 's', quality: 80 },
+    { kind: 'staged', title: 'p', quality: 'oops' },
+  ])
+  assert.deepEqual(allKinds.groups.map((g) => g.kind), ['staged', 'skill', 'toolchain', 'dsh-bug', 'issue', 'archive', 'weird'])
+  assert.equal(allKinds.groups[0].quality, null, '无合法质量分时 quality 为 null')
+  assert.equal(allKinds.groups[6].label, 'weird')
+  assert.equal(allKinds.groups[6].tone, 'mute')
+  assert.deepEqual(allKinds.groups[5].items.map((x) => x.title), ['new', 'old'])
+
   const doc = t.parseReport('# 日报 · 2026-12-16\n\n区间：22:00–05:00\n\n## 运行概况\n\n- 状态：completed\n- 耗时 1 分钟\n\n## 昨天晚上完成的优化\n\n' + Array.from({ length: 20 }, (_, i) => '- 条目 ' + i).join('\n') + '\n\n## 需要关注\n\n- 最近错误：无\n')
   assert.equal(doc.title, '日报 · 2026-12-16')
   assert.deepEqual(doc.sections.map((s) => s.title), ['运行概况', '昨天晚上完成的优化', '需要关注'])
@@ -193,6 +256,33 @@ async function main() {
   assert.equal(t.reportSectionOpen(doc.sections[0]), true)
   assert.equal(t.reportSectionOpen(doc.sections[1]), false, 'large bullet section should default collapsed')
   assert.equal(t.reportSectionOpen(doc.sections[2]), true, 'attention section should stay open')
+
+  // 日报解析边界：CRLF、preamble、星号列表、折叠阈值 12/13、正在进行的小节强制展开、无标题/空节
+  const doc2 = t.parseReport('说明行\r\n\r\n* 甲\r\n* 乙\r\n\r\n普通段落\r\n\r\n## 现在正在进行的优化\r\n\r\n' + '- x\n'.repeat(20) + '\r\n## 自定义\r\n\r\n- y\r\n\r\n## 空节\r\n')
+  assert.equal(doc2.title, '')
+  assert.equal(doc2.preamble.length, 3)
+  assert.deepEqual(doc2.preamble[1], { type: 'ul', items: ['甲', '乙'] })
+  assert.deepEqual(doc2.sections.map((s) => s.title), ['现在正在进行的优化', '自定义', '空节'])
+  assert.equal(t.reportSectionBulletCount(doc2.sections[0]), 20)
+  assert.equal(t.reportSectionOpen(doc2.sections[0]), true, '正在进行的优化即使超过 12 条也保持展开')
+  assert.equal(t.reportSectionOpen(doc2.sections[1]), true)
+  assert.equal(t.reportSectionOpen(doc2.sections[2]), true)
+  assert.equal(t.reportSectionBulletCount(null), 0)
+  assert.equal(t.reportSectionOpen(null), true)
+  const secOf = (n, title) => t.parseReport('## ' + (title || '普通') + '\n\n' + '- 条目\n'.repeat(n)).sections[0]
+  assert.equal(t.reportSectionOpen(secOf(12)), true, '12 条仍默认展开')
+  assert.equal(t.reportSectionOpen(secOf(13)), false, '13 条起默认折叠')
+  assert.equal(t.reportSectionOpen(secOf(20, '需要关注')), true)
+  const emptyDoc = t.parseReport('')
+  assert.deepEqual(emptyDoc, { title: '', preamble: [], sections: [] })
+  assert.equal(t.statusTone('failed'), 'err')
+  assert.equal(t.statusTone('running'), 'pri')
+  assert.equal(t.statusTone('mystery'), 'warn')
+  assert.equal(t.qualityTone(95), 'ok')
+  assert.equal(t.qualityTone(75), 'pri')
+  assert.equal(t.qualityTone(50), 'warn')
+  assert.equal(t.qualityTone(null), 'mute')
+  assert.equal(t.fmtDuration(null, null), '—')
 
   delete global.document
   delete global.window
