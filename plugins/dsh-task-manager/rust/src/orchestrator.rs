@@ -545,6 +545,14 @@ pub struct ResumePausedResult {
     pub failed: Vec<ResumePausedFailure>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryFailedResult {
+    pub ok: bool,
+    pub retried: Vec<String>,
+    pub failed: Vec<ResumePausedFailure>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReconcileResult {
@@ -2864,6 +2872,35 @@ impl TaskManagerEngine {
         Ok(ResumePausedResult {
             ok: failed.is_empty(),
             resumed,
+            failed,
+        })
+    }
+
+    pub async fn retry_all_failed(&self, project: Option<&str>) -> Result<RetryFailedResult> {
+        let failed_tasks = self.list_tasks(project, Some(Status::Failed), None)?;
+        let mut retried = Vec::new();
+        let mut failed = Vec::new();
+        for task in failed_tasks {
+            match self.update_status(&task.id, "retry", None).await {
+                Ok(result) => {
+                    if result.task.is_some_and(|updated| updated.status != Status::Failed) {
+                        retried.push(task.id);
+                    } else {
+                        failed.push(ResumePausedFailure {
+                            task_id: task.id,
+                            message: "重试后任务仍处于失败状态".into(),
+                        });
+                    }
+                }
+                Err(err) => failed.push(ResumePausedFailure {
+                    task_id: task.id,
+                    message: err.message,
+                }),
+            }
+        }
+        Ok(RetryFailedResult {
+            ok: failed.is_empty(),
+            retried,
             failed,
         })
     }
@@ -8839,5 +8876,96 @@ mod tests {
         let delivered = bridge.delivered.lock().unwrap();
         assert_eq!(delivered.len(), 2);
         assert!(delivered.iter().any(|req| req.session_id == testing_sid));
+    }
+
+    #[tokio::test]
+    async fn retry_all_failed_restarts_every_failed_task_in_project() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("retry-all-proj").to_string_lossy().to_string();
+        let other = tmp.path().join("retry-other-proj").to_string_lossy().to_string();
+        let mut tasks = Vec::new();
+        for idx in 0..3 {
+            tasks.push(
+                engine
+                    .create_task(
+                        CreateTaskInput {
+                            title: Some(format!("批量重试-{idx}")),
+                            content: "内容".into(),
+                            project: proj.clone(),
+                            run_mode: Some(RunMode::Cwd),
+                            needs_review: None,
+                            goal_id: None,
+                            batch: None,
+                            depends_on: Vec::new(),
+                            model: Some("agy-acp/gemini-4-neon".into()),
+                            skip_test: None,
+                            start_now: true,
+                            source: None,
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let other_task = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("其他项目失败任务".into()),
+                    content: "内容".into(),
+                    project: other.clone(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: Some("agy-acp/gemini-4-neon".into()),
+                    skip_test: None,
+                    start_now: true,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        engine
+            .store
+            .mutate_task(&tasks[0].id, |rec| {
+                rec.status = Status::Failed;
+                rec.auto_retries = 3;
+                Ok(())
+            })
+            .unwrap();
+        engine
+            .store
+            .mutate_task(&tasks[1].id, |rec| {
+                rec.status = Status::Failed;
+                rec.auto_retries = 2;
+                Ok(())
+            })
+            .unwrap();
+        engine
+            .store
+            .mutate_task(&other_task.id, |rec| {
+                rec.status = Status::Failed;
+                Ok(())
+            })
+            .unwrap();
+        bridge.delivered.lock().unwrap().clear();
+
+        let result = engine.retry_all_failed(Some(&proj)).await.unwrap();
+
+        assert!(result.ok);
+        assert_eq!(result.retried.len(), 2);
+        assert!(result.failed.is_empty());
+        for task in tasks.iter().take(2) {
+            let updated = engine.load_task(&task.id).unwrap();
+            assert_eq!(updated.status, Status::Running);
+            assert_eq!(updated.auto_retries, 0);
+        }
+        assert_eq!(engine.load_task(&tasks[2].id).unwrap().status, Status::Running);
+        assert_eq!(engine.load_task(&other_task.id).unwrap().status, Status::Failed);
+        let delivered = bridge.delivered.lock().unwrap();
+        assert_eq!(delivered.len(), 2);
     }
 }

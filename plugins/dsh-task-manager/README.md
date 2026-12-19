@@ -12,7 +12,7 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
   src/tools-entry.ts  -- tool.call   ->  tools.rs           7 个角色鉴权工具
   src/host-bridge.ts  <- host_req    --  orchestrator.rs    两层路由/重构/自动链式调度/模型升级/续跑
                                          graph.rs           纯 DAG 校验/级联暂停/软硬验收门禁
-  src/client/         -- 14 HTTP API ->  http.rs            14 条 /plugins/... 路由
+  src/client/         -- 15 HTTP API ->  http.rs            15 条 /plugins/... 路由
                                          store.rs           SQLite WAL STRICT (v2 + project_graphs)
 ```
 
@@ -33,11 +33,12 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
 | `task_acceptance_submit` | `exec`, `project`, `general` | 验收圈独立验收会话提交逐模块冒烟裁决：`pass` 硬校验必填人工测试文档（`readingList` 阅读清单 / `passCriteria` 验收通过标准 / `launch` 启动命令 / `deviceNotes` 设备说明 / `features` 功能点清单 / `changedFiles` / `notDone`）并直通人工验收面板，`reject` 打回测试会话补复现用例再返工开发（外环上限 2 轮） |
 | `task_list` | 全部角色 | 查询任务清单、项目编排图、模型路由配置与管理器注册表 |
 
-## 14 条 HTTP 路由（`/plugins/dsh-task-manager`）
+## 15 条 HTTP 路由（`/plugins/dsh-task-manager`）
 
 - `GET /state`、`GET /context`
 - `POST /dispatch`、`POST /tasks`、`POST /start`、`POST /answer`、`POST /status`
 - `POST /resume-paused`（一键恢复全部暂停任务：级联解除阻塞下游并继续原会话流程，返回 resumed/failed 明细）
+- `POST /retry-failed`（一键重试全部失败任务：按项目筛选依次重新执行，返回 retried/failed 明细）
 - `POST /graph/action`（定稿/取消定稿、暂停/恢复、启动目标、验收/打回升级返工、请求重构）
 - `GET|PUT /routing`（管理器推荐模型、AI 自动选模开关、返工升级阶梯与实时模型目录）
 - `GET|PUT /sidebar-done`、`POST /trigger`、`POST /reconcile`

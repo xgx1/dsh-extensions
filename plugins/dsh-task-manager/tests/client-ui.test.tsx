@@ -1220,8 +1220,48 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     await clickNode(button!)
     await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
     expect(resumeCalls[0]).toEqual({ project: '/p/demo' })
-    expect(container.querySelector('[data-resume-all-notice]')?.textContent).toContain('已恢复 1 条暂停任务')
+    expect(container.querySelector('[data-bulk-notice]')?.textContent).toContain('已恢复 1 条暂停任务')
     expect(container.querySelector('button[data-action="resume-all-paused"]')).toBeNull()
+  })
+
+  it('renders a one-click retry-all control for failed tasks and posts it with the current project filter', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const retryCalls: Array<Record<string, unknown>> = []
+    const failedTask = makeTask({
+      id: 't-f', title: '失败任务', status: 'failed', phase: 'dev',
+      project: '/p/demo', directory: '/p/demo', updatedAt: 20,
+    })
+    const runningTask = makeTask({ id: 't-r', title: '运行任务', status: 'running', phase: 'dev', project: '/p/demo', directory: '/p/demo', updatedAt: 10 })
+    let tasks: TaskRecord[] = [failedTask, runningTask]
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) {
+        return jsonResp({ tasks, projects: [{ project: '/p/demo', count: 2 }], console: { projects: {} }, graphs: [] })
+      }
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/demo', workspaces: [] })
+      if (url.endsWith('/retry-failed')) {
+        retryCalls.push(body)
+        tasks = [{ ...tasks[0]!, status: 'running' }, tasks[1]!]
+        return jsonResp({ ok: true, retried: ['t-f'], failed: [] })
+      }
+      return jsonResp({}, 404)
+    })
+
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    await changeNode(container.querySelector('select[data-project-filter]')!, '/p/demo')
+    const button = container.querySelector('button[data-action="retry-all-failed"]')
+    expect(button?.textContent).toContain('一键重试全部失败 (1)')
+    await clickNode(button!)
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+    expect(retryCalls[0]).toEqual({ project: '/p/demo' })
+    expect(container.querySelector('[data-bulk-notice]')?.textContent).toContain('已重试 1 条失败任务')
+    expect(container.querySelector('button[data-action="retry-all-failed"]')).toBeNull()
   })
 
   it('renders live 3-session pipeline state (testing goal, running acceptance gate, rework arc, ready-for-human guide) directly on Project Graph', async () => {

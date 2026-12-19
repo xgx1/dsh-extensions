@@ -155,7 +155,7 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
 
     // 3. http.routes
     let routes = h.call("http.routes", json!({})).await.unwrap();
-    assert_eq!(routes["routes"].as_array().unwrap().len(), 14);
+    assert_eq!(routes["routes"].as_array().unwrap().len(), 15);
 
     // 4. http.handle validation: 405, 415, 413, 400, 200
     let r405 = h

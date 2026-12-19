@@ -546,6 +546,27 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
     finally { setBusyAction(null) }
   }
 
+  const handleRetryAllFailed = async (): Promise<void> => {
+    setBusyAction('retry_all'); setDetailError(null); setAcceptanceNotice(null); setBulkNotice(null)
+    pollGuardRef.current.invalidate()
+    try {
+      const res = await apiJson<{ ok: boolean; retried: string[]; failed: Array<{ taskId: string; message: string }> }>('/retry-failed', {
+        method: 'POST',
+        body: JSON.stringify(projectFilter ? { project: projectFilter } : {}),
+      })
+      await fetchState(false)
+      if (res.failed.length > 0) {
+        setBulkNotice({
+          isError: true,
+          text: `${t('retryAllPartial').replace('{retried}', String(res.retried.length)).replace('{failed}', String(res.failed.length))}：${res.failed[0]!.message}`,
+        })
+      } else {
+        setBulkNotice({ isError: false, text: t('retryAllDone').replace('{count}', String(res.retried.length)) })
+      }
+    } catch (err) { setBulkNotice({ isError: true, text: formatError(err) }) }
+    finally { setBusyAction(null) }
+  }
+
   const handleAnswer = async (taskId: string, questionId: string, text: string): Promise<void> => {
     const trimmed = text.trim()
     if (trimmed === '') return
@@ -741,10 +762,15 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
             {`${t('resumeAllPaused')} (${counts.paused})`}
           </button>
         ) : null}
+        {viewMode === 'list' && counts.failed > 0 ? (
+          <button type="button" data-action="retry-all-failed" className="dsh-taskm-btn" disabled={busyAction !== null} onClick={() => { void handleRetryAllFailed() }}>
+            {`${t('retryAllFailed')} (${counts.failed})`}
+          </button>
+        ) : null}
       </div>
 
       {bulkNotice ? (
-        <div className={`dsh-taskm-banner ${bulkNotice.isError ? 'is-error' : 'is-notice'}`} role={bulkNotice.isError ? 'alert' : 'status'} data-resume-all-notice="">
+        <div className={`dsh-taskm-banner ${bulkNotice.isError ? 'is-error' : 'is-notice'}`} role={bulkNotice.isError ? 'alert' : 'status'} data-bulk-notice="">
           <span className="dsh-taskm-banner-text">{bulkNotice.text}</span>
           <button type="button" className="dsh-taskm-btn" onClick={() => setBulkNotice(null)}>{t('close')}</button>
         </div>
