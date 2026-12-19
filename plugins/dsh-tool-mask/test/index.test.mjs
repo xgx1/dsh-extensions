@@ -96,3 +96,23 @@ test('empty deny config is a no-op', () => {
   apply(host.ctx, { deny: [] })
   assert.equal(host.restrictCalls.length, 0)
 })
+
+test('retries after an inclusion-cycle error and masks once the registry is readable', async () => {
+  const host = fakeHost(['a'])
+  let failures = 0
+  const original = host.agents.get('a').ctx.tools.restrict
+  host.agents.get('a').ctx.tools.restrict = (filter) => {
+    if (failures < 2) {
+      failures++
+      throw new Error('tool registry inclusion cycle reaches ctx.tools')
+    }
+    return original(filter)
+  }
+  apply(host.ctx, { deny: ['ego_cdp'] })
+  assert.equal(host.restrictCalls.length, 0)
+  await new Promise((resolve) => setTimeout(resolve, 450))
+  assert.equal(failures, 2)
+  assert.equal(host.restrictCalls.length, 1)
+  assert.equal(host.disposers.size, 1)
+  host.disposeAll()
+})
