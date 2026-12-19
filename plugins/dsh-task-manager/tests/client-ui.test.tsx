@@ -352,6 +352,93 @@ afterEach(() => {
   resetSharedTaskTitles()
 })
 
+// Host dark-theme tokens mirrored from deepseek-harness/packages/client/ui-theme/src/styles/design-platform.css
+// (body[data-ds-dark-theme]); only the tokens resolved by task-manager button styles are listed.
+const HOST_DARK_THEME_TOKENS: Record<string, string> = {
+  '--dsw-static-neutral-bluish-00': 'rgb(255, 255, 255)',
+  '--dsw-static-neutral-bluish-50': 'rgb(249, 250, 251)',
+  '--dsw-static-neutral-bluish-100': 'rgb(235, 238, 242)',
+  '--dsw-static-neutral-bluish-200': 'rgb(225, 229, 238)',
+  '--dsw-static-neutral-bluish-300': 'rgb(207, 211, 214)',
+  '--dsw-static-neutral-bluish-400': 'rgb(173, 178, 184)',
+  '--dsw-static-neutral-bluish-800': 'rgb(53, 54, 56)',
+  '--dsw-static-neutral-bluish-1000': 'rgb(15, 17, 21)',
+  '--dsw-static-deepseek-400': 'rgb(122, 170, 255)',
+  '--dsw-static-deepseek-450': 'rgb(86, 134, 254)',
+  '--dsw-alias-brand-primary': 'var(--dsw-static-neutral-bluish-50)',
+  '--dsw-alias-brand-primary-invert': 'var(--dsw-static-neutral-bluish-50)',
+  '--dsw-alias-brand-text': 'var(--dsw-static-neutral-bluish-50)',
+  '--dsw-alias-brand-primary-new-colorprimary-new-color': 'var(--dsw-static-deepseek-450)',
+  '--dsw-alias-label-on-color': 'var(--dsw-static-neutral-bluish-00)',
+  '--dsw-alias-label-primary': 'var(--dsw-static-neutral-bluish-50)',
+  '--dsw-alias-label-primary-foreground': 'var(--dsw-static-neutral-bluish-1000)',
+  '--dsw-alias-label-primary-inverted': 'var(--dsw-static-neutral-bluish-800)',
+  '--dsw-alias-label-primary-bluish': 'var(--dsw-static-neutral-bluish-50)',
+  '--dsw-alias-label-primary-dimmed': 'var(--dsw-static-neutral-bluish-100)',
+  '--dsw-alias-label-secondary': 'var(--dsw-static-neutral-bluish-300)',
+  '--dsw-alias-button-primary-fill': 'var(--dsw-alias-brand-primary)',
+  '--dsw-alias-button-primary-hover': 'var(--dsw-static-neutral-bluish-100)',
+  '--dsw-alias-button-contrast-fill': 'var(--dsw-static-neutral-bluish-50)',
+}
+
+function cssRuleBody(css: string, selector: string): string {
+  const start = css.indexOf(selector)
+  if (start < 0) throw new Error(`missing CSS rule: ${selector}`)
+  const open = css.indexOf('{', start + selector.length)
+  const close = css.indexOf('}', open)
+  if (open < 0 || close < 0) throw new Error(`unterminated CSS rule: ${selector}`)
+  return css.slice(open + 1, close)
+}
+
+function parseCssDeclarations(body: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const part of body.split(';')) {
+    const colon = part.indexOf(':')
+    if (colon < 0) continue
+    out[part.slice(0, colon).trim()] = part.slice(colon + 1).trim()
+  }
+  return out
+}
+
+function resolveCssValue(raw: string, vars: Record<string, string>): string {
+  let value = raw.trim().replace(/\s*!important\s*$/i, '')
+  for (let depth = 0; depth < 20; depth += 1) {
+    const m = /^var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,(.*))?\)$/.exec(value)
+    if (!m) break
+    const next = vars[m[1]!] ?? m[2]?.trim()
+    if (!next) throw new Error(`unresolved CSS variable ${m[1]} in ${raw}`)
+    value = next
+  }
+  if (/^var\(/.test(value)) throw new Error(`unresolved nested CSS value ${value} in ${raw}`)
+  return value
+}
+
+function parseCssRgb(value: string): [number, number, number] {
+  const rgb = /^rgba?\(\s*([0-9.]+)(?:\s*,\s*|\s+)([0-9.]+)(?:\s*,\s*|\s+)([0-9.]+)(?:\s*[,/]\s*[0-9.]+%?)?\s*\)$/i.exec(value)
+  if (rgb) return [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])]
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value)
+  if (hex) {
+    const h = hex[1]!.length === 3 ? hex[1]!.split('').map((c) => c + c).join('') : hex[1]!
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]
+  }
+  if (/^white$/i.test(value)) return [255, 255, 255]
+  if (/^black$/i.test(value)) return [0, 0, 0]
+  throw new Error(`unsupported CSS color: ${value}`)
+}
+
+function wcagContrastRatio(a: [number, number, number], b: [number, number, number]): number {
+  const luminance = ([r, g, bl]: [number, number, number]): number => {
+    const lin = (channel: number): number => {
+      const s = channel / 255
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+    }
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(bl)
+  }
+  const la = luminance(a)
+  const lb = luminance(b)
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+}
+
 describe('Dracula semantic CSS & responsive layout invariants', () => {
   it('contains ZERO hardcoded hex/rgb colors and enforces collapse + @container responsive rules', () => {
     expect(CLIENT_CSS).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
@@ -375,6 +462,52 @@ describe('Dracula semantic CSS & responsive layout invariants', () => {
     expect(CLIENT_CSS).toContain('.dsh-taskm-table')
     expect(CLIENT_CSS).toContain('.dsh-taskm-field .dsh-taskm-input,.dsh-taskm-field .dsh-taskm-select{width:100%;height:36px;flex:none;}')
     expect(CLIENT_CSS.indexOf('.dsh-taskm-dialog-foot-split')).toBeGreaterThan(CLIENT_CSS.indexOf('.dsh-taskm-dialog-foot{'))
+  })
+
+  it('keeps the auto-pause resume button text readable against its background in dark theme', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const tasks = [makeTask({ id: 't-auto', title: '验收冒烟-自动暂停（项目管理器）', status: 'paused', pauseSource: 'manager', pauseReason: '盘点成果已交付两轮，停止重复重试', updatedAt: 400 })]
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (input: unknown) => {
+      const url = String(input)
+      if (url.endsWith('/state')) return jsonResp({ tasks, projects: [], console: { projects: {} }, graphs: [] })
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/demo', workspaces: [] })
+      return jsonResp({}, 404)
+    })
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    await clickNode(container.querySelector('[data-view-auto-paused="true"]')!)
+
+    const resumeButton = container.querySelector('button[data-action="resume"]')
+    expect(resumeButton).not.toBeNull()
+    expect(resumeButton?.textContent?.trim()).toBe('恢复')
+    expect(resumeButton?.getAttribute('class')).toContain('dsh-taskm-btn-primary')
+
+    const css = CLIENT_CSS
+    const rootVars = {
+      ...HOST_DARK_THEME_TOKENS,
+      ...parseCssDeclarations(cssRuleBody(css, '.dsh-taskm-root,.dsh-taskm-scrim')),
+    }
+    const primary = parseCssDeclarations(cssRuleBody(css, '.dsh-taskm-btn-primary'))
+    const hover = parseCssDeclarations(cssRuleBody(css, '.dsh-taskm-btn-primary:hover:not(:disabled)'))
+    const states = [
+      { name: '默认', bgRaw: primary.background, fgRaw: primary.color },
+      { name: 'hover', bgRaw: hover.background, fgRaw: hover.color ?? primary.color },
+    ]
+    for (const state of states) {
+      expect(state.bgRaw, `${state.name} 背景声明缺失`).toBeTruthy()
+      expect(state.fgRaw, `${state.name} 前景声明缺失`).toBeTruthy()
+      const bgCss = resolveCssValue(state.bgRaw!, rootVars)
+      const fgCss = resolveCssValue(state.fgRaw!, rootVars)
+      const ratio = wcagContrastRatio(parseCssRgb(bgCss), parseCssRgb(fgCss))
+      expect(
+        ratio,
+        `深色主题下自动暂停「恢复」按钮（${state.name}）文字不可读：文字 ${fgCss} 对比背景 ${bgCss}，WCAG 对比度 ${ratio.toFixed(2)}:1（要求 >= 4.5:1）`,
+      ).toBeGreaterThanOrEqual(4.5)
+    }
   })
 
   it('deduplicates <style data-dsh-taskm-style> via ref-counting', () => {

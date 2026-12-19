@@ -46,7 +46,7 @@ export const CLIENT_CSS = [
   '--tm-bg-card:var(--dsw-alias-bg-layer-1);--tm-bg-elevated:var(--dsw-alias-bg-layer-2);--tm-bg-dialog:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-layer-3));',
   '--tm-fg:var(--dsw-alias-label-primary);--tm-fg-2:var(--dsw-alias-label-secondary);--tm-fg-3:var(--dsw-alias-label-tertiary);',
   '--tm-border:var(--dsw-alias-border-l1);--tm-border-2:var(--dsw-alias-border-l2);',
-  '--tm-accent:var(--dsw-alias-brand-primary);--tm-accent-ink:var(--dsw-alias-label-on-color);--tm-accent-hover:var(--dsw-alias-button-primary-hover,var(--dsw-alias-brand-primary));',
+  '--tm-accent:var(--dsw-alias-brand-primary);--tm-accent-ink:var(--dsw-alias-label-primary-foreground);--tm-accent-hover:var(--dsw-alias-button-primary-hover,var(--dsw-alias-brand-primary));',
   '--tm-hover:var(--dsw-alias-interactive-bg-hover);--tm-active:var(--dsw-alias-interactive-bg-active);',
   '--tm-st-queued:var(--dsw-alias-state-idle-primary,var(--dsw-alias-label-secondary));',
   '--tm-st-running:var(--dsw-alias-state-business-primary,var(--dsw-alias-brand-primary));',
