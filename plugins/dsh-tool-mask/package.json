@@ -1,0 +1,20 @@
+{
+  "name": "dsh-tool-mask",
+  "version": "0.1.0",
+  "description": "按名单 deny 工具（agent.ctx.tools.restrict），用于给 ego-browser 之类的宿主插件裁剪工具子集",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    }
+  },
+  "files": [
+    "lib",
+    "README.md"
+  ],
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
