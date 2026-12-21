@@ -1,0 +1,8 @@
+# dsh-voice-target bundle patch: inserts the plugin row into the web profile
+# roster. The host half (exports ".") registers two loopback-only JSON routes;
+# the `dsh.client` declaration in package.json makes the browser half
+# (exports "./client") load in the web GUI, where it reports the current
+# DSH session id to the host.
+- insert:
+    - id: dsh-voice-target
+      name: 'dsh-voice-target'
