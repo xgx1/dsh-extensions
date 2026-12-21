@@ -51,6 +51,8 @@ assert.ok(css.includes('container-type:inline-size'), 'style uses container quer
 assert.ok(css.includes('@container (max-width:1260px)'), 'style has compact breakpoint')
 assert.ok(css.includes('@container (max-width:1120px)'), 'style stacks member rows when narrow')
 assert.ok(css.includes('@container (max-width:640px)'), 'style has phone breakpoint')
+assert.ok(css.includes('.kp-collapse-btn') && css.includes('.kp-mini-btn'), 'collapse controls styled')
+assert.ok(css.includes('.kp-pool-heading') && css.includes('.kp-notice-text'), 'pool heading group + clamped notice styled')
 
 // 颜色必须来自主题角色令牌：只允许 light-dark() 兜底里出现十六进制。
 const withoutFallbacks = css.replace(/light-dark\(#[0-9a-f]{6},#[0-9a-f]{6}\)/gi, '')
@@ -76,12 +78,15 @@ assert.ok(src.includes('const POLL_MS = 3000'), 'poll interval')
 assert.ok(src.includes("data-amounts"), 'usage grid adapts to amount columns')
 
 // 顶部「用量总览」：8 项 token 指标 + 折线图 + 响应式样式 + 聚合函数。
-for (const label of ['本小时用量', '上小时用量', '本日用量', '本日预计用量', '昨日用量', '本月用量', '上月用量', '预计本月总用量', '剩余额度', '预计本月消耗额度', '每日用量曲线']) {
+for (const label of ['本小时用量', '上小时用量', '本日用量', '本日预计用量', '昨日用量', '本月用量', '上月用量', '预计本月总用量', '剩余额度', '预计本月消耗额度', '每日用量曲线', '调用指标']) {
   assert.ok(src.includes(label), 'overview label: ' + label)
+}
+for (const label of ['输入 token', '输出 token', '缓存命中率', '换 key 转移率', '换模型转移率', '访问失败率', '上游访问失败率']) {
+  assert.ok(src.includes(label), 'metrics label: ' + label)
 }
 assert.ok(src.includes('usageSummary'), 'reads auto-router usageSummary')
 assert.ok(src.includes('usage.daily'), 'line chart reads usageSummary.daily')
-assert.ok(css.includes('.kp-overview') && css.includes('.kp-ov-kpis') && css.includes('.kp-chip'), 'overview styles present')
+assert.ok(css.includes('.kp-overview') && css.includes('.kp-ov-kpis') && css.includes('.kp-chip') && css.includes('.kp-metrics-grid') && css.includes('.kp-metric'), 'overview styles present')
 assert.ok(css.includes('.kp-chart-card') && css.includes('.kp-chart-svg') && css.includes('.kp-chart-line'), 'daily chart styles present')
 const t = loaded.exports.__test
 assert.equal(t.fmtTokens(423405), '0.000423 B', 'fmtTokens small in B')
@@ -92,6 +97,10 @@ assert.equal(t.fmtTokens(250000000), '0.25 B', 'fmtTokens keeps fractional B')
 assert.equal(t.fmtTokens(0), '0 B', 'fmtTokens zero in B')
 assert.equal(t.fmtTokens(null), '—', 'fmtTokens null')
 assert.equal(t.fmtTokensExact(398860933), '0.398860933 B', 'fmtTokensExact keeps token precision in B')
+assert.equal(t.fmtRate(0.4444), '44.4%', 'fmtRate rounds to one decimal')
+assert.equal(t.fmtRate(0.3), '30%', 'fmtRate trims trailing zeros')
+assert.equal(t.fmtRate(null), '—', 'fmtRate null')
+assert.equal(t.fmtRate(undefined), '—', 'fmtRate undefined')
 assert.equal(t.niceCeil(423405), 500000, 'niceCeil rounds up to 5e5')
 assert.equal(t.niceCeil(760000000), 1000000000, 'niceCeil rounds up to 1e9')
 assert.equal(t.niceCeil(0), 0, 'niceCeil zero')
@@ -119,6 +128,7 @@ const walk = (node) => {
 walk(ov)
 const kpiLabels = flat.filter((n) => n.props && n.props.className === 'kp-kpi-label').map((n) => n.kids.join(''))
 for (const l of ['本月用量', '上月用量', '预计本月总用量']) assert.ok(kpiLabels.includes(l), 'renders month kpi: ' + l)
+assert.ok(flat.some((n) => n.props && n.props.className === 'kp-ov-empty' && n.kids[0].includes('未提供调用指标')), 'missing metrics renders fallback note')
 const kpiCards = flat.filter((n) => n.props && n.props.className === 'kp-kpi')
 const prevCard = kpiCards.find((c) => JSON.stringify(c.kids).includes('上月用量'))
 assert.ok(prevCard && prevCard.kids.some((k) => k.props && k.props.className === 'kp-kpi-value' && k.kids[0] === '—'), 'uncovered previous month renders dash')
@@ -131,6 +141,52 @@ const areaPaths = flat.filter((n) => n.type === 'path' && n.props && n.props.cla
 assert.equal(areaPaths.length, 2, 'area path per non-empty segment')
 const hits = flat.filter((n) => n.type === 'circle' && n.props && n.props.className === 'kp-chart-hit')
 assert.equal(hits.length, 24, 'hover target per non-null day')
+
+// 调用指标：7 项本日值 + 本小时/本月副值，缺 metrics 时回退提示。
+const metricBlock = {
+  hour: { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 600, cacheHitRate: 0.6, requests: 2, failedRequests: 0, accessFailureRate: 0, keySwitches: 1, keySwitchRate: 0.5, modelSwitches: 0, modelSwitchRate: 0, upstreamAttempts: 2, upstreamFailures: 1, upstreamFailureRate: 0.5 },
+  today: { inputTokens: 900000, outputTokens: 250000000, cacheReadTokens: 400000, cacheHitRate: 0.4444, requests: 10, failedRequests: 2, accessFailureRate: 0.2, keySwitches: 3, keySwitchRate: 0.3, modelSwitches: 1, modelSwitchRate: 0.1, upstreamAttempts: 20, upstreamFailures: 5, upstreamFailureRate: 0.25 },
+  month: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheHitRate: 0, requests: 0, failedRequests: 0, accessFailureRate: 0, keySwitches: 0, keySwitchRate: 0, modelSwitches: 0, modelSwitchRate: 0, upstreamAttempts: 0, upstreamFailures: 0, upstreamFailureRate: null },
+}
+const ovMetrics = t.UsageOverview({ snap: { usageSummary: { hour: 10, today: 20, month: 30, daily, metrics: metricBlock } }, pools: [] })
+const flatMetrics = []
+const walkMetrics = (node) => {
+  if (Array.isArray(node)) { node.forEach(walkMetrics); return }
+  if (!node || typeof node !== 'object') return
+  flatMetrics.push(node)
+  if (typeof node.type === 'function') { walkMetrics(node.type(node.props)); return }
+  walkMetrics(node.kids)
+}
+walkMetrics(ovMetrics)
+const metricLabels = flatMetrics.filter((n) => n.props && n.props.className === 'kp-kpi-label').map((n) => n.kids.join(''))
+for (const l of ['输入 token', '输出 token', '缓存命中率', '换 key 转移率', '换模型转移率', '访问失败率', '上游访问失败率']) assert.ok(metricLabels.includes(l), 'renders metric: ' + l)
+const metricValues = flatMetrics.filter((n) => n.props && n.props.className === 'kp-metric-value').map((n) => n.kids.join(''))
+assert.ok(metricValues.includes('0.0009 B') && metricValues.includes('0.25 B'), 'renders input/output tokens')
+assert.ok(metricValues.includes('44.4%') && metricValues.includes('30%') && metricValues.includes('10%') && metricValues.includes('20%') && metricValues.includes('25%'), 'renders rates')
+assert.equal(flatMetrics.filter((n) => n.props && n.props.className === 'kp-metric-sub').length, 7, 'each metric has hour/month subtext')
+
+// 折叠态：总览只留标题行（不渲染 KPI 与图），折叠按钮带 aria-expanded。
+const ovCollapsed = t.UsageOverview({
+  snap: { usageSummary: { hour: 1, daily } },
+  pools: [],
+  collapsed: true,
+  onToggle: () => {},
+})
+const flatCollapsed = []
+const walkCollapsed = (node) => {
+  if (Array.isArray(node)) { node.forEach(walkCollapsed); return }
+  if (!node || typeof node !== 'object') return
+  flatCollapsed.push(node)
+  if (typeof node.type === 'function') { walkCollapsed(node.type(node.props)); return }
+  walkCollapsed(node.kids)
+}
+walkCollapsed(ovCollapsed)
+assert.equal(flatCollapsed.filter((n) => n.props && n.props.className === 'kp-kpi').length, 0, 'collapsed overview hides kpis')
+assert.equal(flatCollapsed.filter((n) => n.props && n.props.className === 'kp-chart-card').length, 0, 'collapsed overview hides chart')
+assert.equal(flatCollapsed.filter((n) => n.props && n.props.className === 'kp-metrics').length, 0, 'collapsed overview hides metrics')
+const ovBtn = flatCollapsed.find((n) => n.props && n.props.className === 'kp-collapse-btn')
+assert.ok(ovBtn && ovBtn.props['aria-expanded'] === 'false', 'collapsed overview toggle reports aria-expanded=false')
+assert.ok(flatCollapsed.some((n) => n.props && n.props.className === 'kp-ov-title' && n.kids[0] === '用量总览'), 'collapsed overview keeps title')
 const sample = [{
   id: 'ocgo', label: 'OpenCode Go（3 个 org）',
   members: [{ id: 'ocgo-1', usage: { status: 'ok', windows: [

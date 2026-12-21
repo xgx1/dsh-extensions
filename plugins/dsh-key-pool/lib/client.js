@@ -29,6 +29,24 @@ const STATUS_URL = resolveStatusUrl()
 const STATUS_ADDR = STATUS_URL.replace(/^https?:\/\//, '').replace(/\/status$/, '')
 const POLL_MS = 3000
 
+// 折叠状态（用量总览 + 各池卡片）存在 localStorage；读写失败（隐私模式等）就静默退化成仅本次会话有效。
+const COLLAPSE_KEY = 'dsh-key-pool:collapsed:v1'
+const OVERVIEW_KEY = '__overview'
+function readCollapsed() {
+  try {
+    const w = typeof window !== 'undefined' ? window : null
+    const raw = w && w.localStorage ? w.localStorage.getItem(COLLAPSE_KEY) : null
+    const v = raw ? JSON.parse(raw) : null
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {}
+  } catch (e) { return {} }
+}
+function writeCollapsed(v) {
+  try {
+    const w = typeof window !== 'undefined' ? window : null
+    if (w && w.localStorage) w.localStorage.setItem(COLLAPSE_KEY, JSON.stringify(v))
+  } catch (e) { /* 持久化失败不影响渲染 */ }
+}
+
 // 样式全部走主题暴露的 --md-sys-color-* 角色令牌（dsh-dracula-theme 在 body 上提供，深浅双主题）。
 // 每个 --kp-* 只在这里定义一次；light-dark() 仅在没有主题令牌时兜底，不改写默认观感。
 const CLIENT_CSS = `
@@ -47,23 +65,29 @@ const CLIENT_CSS = `
   --kp-warning:var(--md-sys-color-warning,light-dark(#87520d,#ffb86c));
   --kp-error:var(--md-sys-color-error,light-dark(#b71f29,#ffb3ae));
   container-type:inline-size;box-sizing:border-box;height:100%;overflow-y:auto;
-  padding:22px 26px 36px;color:var(--kp-on-surface);font-size:14px;line-height:1.5;
+  padding:12px 20px 24px;color:var(--kp-on-surface);font-size:14px;line-height:1.5;
 }
 .kp-root *{box-sizing:border-box}
 .kp-inner{max-width:1280px;margin:0 auto}
-.kp-head{margin-bottom:18px}
+.kp-head{margin-bottom:10px}
 .kp-head-row{display:flex;align-items:baseline;flex-wrap:wrap;gap:12px}
 .kp-title{margin:0;font-size:20px;font-weight:600;line-height:1.3;letter-spacing:.01em}
 .kp-updated{font-size:12.5px;color:var(--kp-on-variant);font-variant-numeric:tabular-nums}
 .kp-summary{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;margin-top:6px;font-size:12.5px;color:var(--kp-on-variant);font-variant-numeric:tabular-nums}
 .kp-sep{color:var(--kp-on-subtle)}
 .kp-meta-tail{margin-left:4px;color:var(--kp-on-subtle)}
+.kp-head-tools{margin-left:auto;display:flex;align-items:center;gap:8px}
+.kp-mini-btn{display:inline-flex;align-items:center;min-height:24px;padding:0 10px;border:1px solid var(--kp-outline);border-radius:8px;background:transparent;color:var(--kp-on-variant);font-family:inherit;font-size:12px;cursor:pointer}
+.kp-mini-btn:hover{color:var(--kp-on-surface);background:color-mix(in srgb,var(--kp-on-surface) 6%,transparent)}
+.kp-collapse-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border:0;border-radius:6px;background:transparent;color:var(--kp-on-variant);font-family:inherit;font-size:12px;line-height:1;cursor:pointer;padding:0}
+.kp-collapse-btn:hover{background:color-mix(in srgb,var(--kp-on-surface) 8%,transparent);color:var(--kp-on-surface)}
 .kp-alerts{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}
 .kp-alert-pill{display:inline-flex;align-items:center;min-height:20px;padding:0 8px;border-radius:999px;font-size:12px;font-weight:500;line-height:20px}
 .kp-alert-pill[data-tone="warn"]{color:var(--kp-warning);background:color-mix(in srgb,var(--kp-warning) 13%,transparent)}
 .kp-alert-pill[data-tone="err"]{color:var(--kp-error);background:color-mix(in srgb,var(--kp-error) 13%,transparent)}
-.kp-pool{margin-bottom:14px;border-radius:16px;background:var(--kp-surface-low);overflow:hidden}
-.kp-pool-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 20px;padding:14px 18px;background:color-mix(in srgb,var(--kp-on-surface) 4%,var(--kp-surface-low))}
+.kp-pool{margin-bottom:10px;border-radius:16px;background:var(--kp-surface-low);overflow:hidden}
+.kp-pool-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 16px;padding:8px 14px;background:color-mix(in srgb,var(--kp-on-surface) 4%,var(--kp-surface-low))}
+.kp-pool-heading{display:flex;align-items:center;gap:6px;flex:1;min-width:0}
 .kp-pool-title{min-width:0}
 .kp-pool-name{margin:0;font-size:15px;font-weight:600;line-height:1.35}
 .kp-pool-sub{margin-top:2px;font-size:12px;color:var(--kp-on-variant)}
@@ -72,7 +96,7 @@ const CLIENT_CSS = `
 .kp-meter-label{font-size:12px;color:var(--kp-on-subtle)}
 .kp-meter-num{min-width:64px;text-align:right;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
 .kp-members{display:flex;flex-direction:column}
-.kp-member{display:grid;grid-template-columns:minmax(200px,310px) 104px 168px minmax(300px,1fr);align-items:start;column-gap:18px;row-gap:8px;padding:12px 18px}
+.kp-member{display:grid;grid-template-columns:minmax(200px,310px) 104px 168px minmax(300px,1fr);align-items:start;column-gap:18px;row-gap:6px;padding:8px 16px}
 .kp-member + .kp-member{border-top:1px solid color-mix(in srgb,var(--kp-outline) 45%,transparent)}
 .kp-member:hover{background:color-mix(in srgb,var(--kp-on-surface) 3%,transparent)}
 .kp-id{min-width:0}
@@ -96,7 +120,7 @@ const CLIENT_CSS = `
 .kp-bar-fill[data-tone="err"]{background:var(--kp-error)}
 .kp-bar-fill[data-tone="idle"]{background:var(--kp-on-subtle)}
 .kp-usage{display:flex;flex-direction:column;gap:3px;min-width:0;padding-top:1px}
-.kp-usage-row{display:grid;grid-template-columns:164px minmax(56px,1fr) 46px 140px 88px;align-items:center;column-gap:10px;min-height:20px}
+.kp-usage-row{display:grid;grid-template-columns:164px minmax(56px,1fr) 46px 140px 88px;align-items:center;column-gap:10px;min-height:18px}
 .kp-usage[data-amounts="false"] .kp-usage-row{grid-template-columns:164px minmax(56px,1fr) 46px 88px}
 .kp-usage-label{font-size:12.5px;color:var(--kp-on-variant);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kp-usage-pct{text-align:right;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--kp-on-surface)}
@@ -107,7 +131,8 @@ const CLIENT_CSS = `
 .kp-usage-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:2px;font-size:12px;color:var(--kp-on-variant)}
 .kp-tag{display:inline-flex;align-items:center;min-height:19px;padding:0 7px;border-radius:6px;background:color-mix(in srgb,var(--kp-on-surface) 8%,transparent);font-size:11px;font-weight:600;letter-spacing:.02em;color:var(--kp-on-variant)}
 .kp-empty{font-size:12.5px;color:var(--kp-on-subtle)}
-.kp-notice{grid-column:1 / -1;display:flex;align-items:flex-start;gap:8px;padding:7px 10px;border-radius:10px;font-size:12.5px;line-height:1.5;overflow-wrap:anywhere}
+.kp-notice{grid-column:1 / -1;display:flex;align-items:flex-start;gap:8px;padding:5px 9px;border-radius:10px;font-size:12.5px;line-height:1.45;overflow-wrap:anywhere}
+.kp-notice-text{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;min-width:0}
 .kp-notice[data-tone="warn"]{color:var(--kp-warning);background:color-mix(in srgb,var(--kp-warning) 10%,transparent)}
 .kp-notice[data-tone="err"]{color:var(--kp-error);background:color-mix(in srgb,var(--kp-error) 10%,transparent)}
 .kp-notice-tag{flex:none;font-weight:600;white-space:nowrap}
@@ -120,14 +145,24 @@ const CLIENT_CSS = `
 .kp-state[data-tone="err"] .kp-state-line{color:var(--kp-error)}
 .kp-state-hint{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--kp-on-variant)}
 .kp-code{display:inline-block;padding:1px 7px;border-radius:6px;background:color-mix(in srgb,var(--kp-on-surface) 8%,transparent);font-family:var(--kp-mono);font-size:12px;color:var(--kp-on-surface)}
-.kp-overview{margin-bottom:14px;padding:12px 16px 13px;border-radius:16px;background:var(--kp-surface-low)}
+.kp-overview{margin-bottom:10px;padding:9px 14px 10px;border-radius:16px;background:var(--kp-surface-low)}
 .kp-ov-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;margin-bottom:9px}
 .kp-ov-title{font-size:13px;font-weight:600}
 .kp-ov-note{font-size:11.5px;color:var(--kp-on-subtle)}
-.kp-ov-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
-.kp-kpi{min-width:0;padding:8px 10px;border-radius:10px;background:color-mix(in srgb,var(--kp-on-surface) 4%,transparent)}
+.kp-ov-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.kp-kpi{min-width:0;padding:5px 9px;border-radius:10px;background:color-mix(in srgb,var(--kp-on-surface) 4%,transparent)}
 .kp-kpi-label{font-size:11.5px;line-height:1.4;color:var(--kp-on-variant);white-space:nowrap}
-.kp-kpi-value{margin-top:1px;font-size:17px;font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kp-kpi-value{margin-top:1px;font-size:15px;font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kp-metrics{margin-top:6px;padding:6px 10px 7px;border-radius:10px;background:color-mix(in srgb,var(--kp-on-surface) 4%,transparent)}
+.kp-metrics-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 10px;padding:0 2px 4px}
+.kp-metrics-title{font-size:12.5px;font-weight:600}
+.kp-metrics-note{font-size:11.5px;color:var(--kp-on-subtle)}
+.kp-metrics-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}
+.kp-metric{min-width:0}
+.kp-metric-value{margin-top:1px;font-size:14px;font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kp-metric-sub{margin-top:1px;font-size:11px;line-height:1.4;color:var(--kp-on-subtle);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@container (max-width:900px){.kp-metrics-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@container (max-width:520px){.kp-metrics-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .kp-ov-quota{margin-top:9px;display:flex;flex-direction:column;gap:5px}
 .kp-ov-quota-row{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.5}
 .kp-ov-quota-label{flex:none;width:112px;padding-top:2px;color:var(--kp-on-variant);white-space:nowrap}
@@ -140,12 +175,12 @@ const CLIENT_CSS = `
 .kp-chip-pct[data-tone="err"]{color:var(--kp-error)}
 .kp-chip-amt{color:var(--kp-on-subtle);font-variant-numeric:tabular-nums}
 .kp-ov-empty{font-size:12px;color:var(--kp-on-subtle);padding-top:2px}
-.kp-chart-card{margin-top:9px;padding:9px 10px 5px;border-radius:10px;background:color-mix(in srgb,var(--kp-on-surface) 4%,transparent)}
+.kp-chart-card{margin-top:6px;padding:6px 10px 4px;border-radius:10px;background:color-mix(in srgb,var(--kp-on-surface) 4%,transparent)}
 .kp-chart-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 10px;padding:0 2px 2px}
 .kp-chart-title{font-size:12.5px;font-weight:600}
 .kp-chart-note{font-size:11.5px;color:var(--kp-on-subtle)}
-.kp-chart-host{min-height:176px}
-.kp-chart-svg{display:block;width:100%;height:176px}
+.kp-chart-host{min-height:132px}
+.kp-chart-svg{display:block;width:100%;height:132px}
 .kp-chart-grid{stroke:color-mix(in srgb,var(--kp-outline) 55%,transparent);stroke-width:1}
 .kp-chart-tick{fill:var(--kp-on-subtle);font-size:10.5px;font-variant-numeric:tabular-nums}
 .kp-chart-line{fill:none;stroke:var(--kp-primary);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
@@ -313,7 +348,7 @@ function chartSeries(daily) {
   })
 }
 
-const CHART_H = 176
+const CHART_H = 132
 
 function windowRemainingPct(w) {
   if (!w) return null
@@ -424,7 +459,42 @@ function quotaChip(item, kind) {
   return h('span', { key: item.poolId + ':' + item.windowKey, className: 'kp-chip', title }, kids)
 }
 
-function UsageOverview({ snap, pools }) {
+function fmtRate(v) {
+  if (v == null || !isFinite(Number(v))) return '—'
+  return trimZeros((Number(v) * 100).toFixed(1)) + '%'
+}
+
+function CallMetrics({ usage }) {
+  const m = usage && usage.metrics && typeof usage.metrics === 'object' ? usage.metrics : null
+  if (!m || !m.today) {
+    return h('div', { className: 'kp-metrics' },
+      h('div', { className: 'kp-metrics-head' }, h('span', { className: 'kp-metrics-title' }, '调用指标')),
+      h('span', { className: 'kp-ov-empty' }, 'auto-router 未提供调用指标（需要更新 auto-router）'))
+  }
+  const hr = m.hour || {}, day = m.today || {}, mo = m.month || {}
+  const token = (key, label, hint) => h('div', { key, className: 'kp-metric' },
+    h('div', { className: 'kp-kpi-label' }, label),
+    h('div', { className: 'kp-metric-value', title: label + '：' + hint }, fmtTokens(day[key])),
+    h('div', { className: 'kp-metric-sub', title: '本小时 ' + fmtTokens(hr[key]) + ' · 本月 ' + fmtTokens(mo[key]) }, '本小时 ' + fmtTokens(hr[key]) + ' · 本月 ' + fmtTokens(mo[key])))
+  const rate = (key, label, countKey, baseKey, baseLabel, hint) => h('div', { key, className: 'kp-metric' },
+    h('div', { className: 'kp-kpi-label' }, label),
+    h('div', { className: 'kp-metric-value', title: label + '：' + hint + '；本日 ' + (day[countKey] ?? 0) + ' / ' + (day[baseKey] ?? 0) + ' ' + baseLabel }, fmtRate(day[key])),
+    h('div', { className: 'kp-metric-sub', title: '本小时 ' + fmtRate(hr[key]) + ' · 本月 ' + fmtRate(mo[key]) }, '本小时 ' + fmtRate(hr[key]) + ' · 本月 ' + fmtRate(mo[key])))
+  return h('div', { className: 'kp-metrics' },
+    h('div', { className: 'kp-metrics-head' },
+      h('span', { className: 'kp-metrics-title' }, '调用指标'),
+      h('span', { className: 'kp-metrics-note' }, '主值本日 · 下方本小时 / 本月')),
+    h('div', { className: 'kp-metrics-grid' },
+      token('inputTokens', '输入 token', '上游 usage 报告的输入 token（含缓存命中部分）'),
+      token('outputTokens', '输出 token', '上游 usage 报告的输出 token'),
+      rate('cacheHitRate', '缓存命中率', 'cacheReadTokens', 'inputTokens', '输入 token', '缓存命中 token / 输入 token'),
+      rate('keySwitchRate', '换 key 转移率', 'keySwitches', 'requests', '请求', '至少换过一次 key 的请求 / 总请求'),
+      rate('modelSwitchRate', '换模型转移率', 'modelSwitches', 'requests', '请求', '至少换过一次上游模型的请求 / 总请求'),
+      rate('accessFailureRate', '访问失败率', 'failedRequests', 'requests', '请求', '最终失败的请求 / 总请求'),
+      rate('upstreamFailureRate', '上游访问失败率', 'upstreamFailures', 'upstreamAttempts', '上游尝试', '失败的上游尝试 / 上游总尝试')))
+}
+
+function UsageOverview({ snap, pools, collapsed, onToggle }) {
   const usage = snap && snap.usageSummary && typeof snap.usageSummary === 'object' ? snap.usageSummary : null
   const quota = poolQuotaSummary(pools, Date.now())
   const kpis = [
@@ -437,16 +507,26 @@ function UsageOverview({ snap, pools }) {
     { key: 'prevMonth', label: '上月用量', value: usage ? usage.prevMonth : null, hint: usage && usage.prevMonth == null ? '开始统计于 ' + fmtDateTime(usage.trackingSince) + '，未覆盖上个完整自然月' : '上个自然月 1 日–月末累计的输入+输出 token' },
     { key: 'monthForecast', label: '预计本月总用量', value: usage ? usage.monthForecast : null, hint: '按本月已过时间线性外推：本月用量 × 当月总时长 / 已过时间（统计起点晚于月初时从统计起点算）' },
   ]
+  const head = h('div', { className: 'kp-ov-head' },
+    h('button', {
+      className: 'kp-collapse-btn', type: 'button',
+      'aria-expanded': collapsed ? 'false' : 'true',
+      'aria-label': collapsed ? '展开用量总览' : '收起用量总览',
+      title: collapsed ? '展开用量总览' : '收起用量总览',
+      onClick: onToggle,
+    }, collapsed ? '▸' : '▾'),
+    h('span', { className: 'kp-ov-title' }, '用量总览'),
+    h('span', { className: 'kp-ov-note' }, usage
+      ? '单位 B · 输入 + 输出' + (usage.trackingSince ? ' · 统计自 ' + fmtDateTime(usage.trackingSince) : '')
+      : 'auto-router 未提供 usageSummary（需要更新 auto-router）'))
+  if (collapsed) return h('section', { className: 'kp-overview', 'aria-label': '用量总览' }, head)
   return h('section', { className: 'kp-overview', 'aria-label': '用量总览' },
-    h('div', { className: 'kp-ov-head' },
-      h('span', { className: 'kp-ov-title' }, '用量总览'),
-      h('span', { className: 'kp-ov-note' }, usage
-        ? '单位 B · 输入 + 输出' + (usage.trackingSince ? ' · 统计自 ' + fmtDateTime(usage.trackingSince) : '')
-        : 'auto-router 未提供 usageSummary（需要更新 auto-router）')),
+    head,
     h('div', { className: 'kp-ov-kpis' },
       kpis.map((k) => h('div', { key: k.key, className: 'kp-kpi' },
         h('div', { className: 'kp-kpi-label' }, k.label),
         h('div', { className: 'kp-kpi-value', title: k.value == null ? k.hint : fmtTokensExact(k.value) + ' — ' + k.hint }, fmtTokens(k.value))))),
+    h(CallMetrics, { usage }),
     h(DailyUsageChart, { usage }),
     h('div', { className: 'kp-ov-quota' },
       h('div', { className: 'kp-ov-quota-row' },
@@ -652,10 +732,10 @@ function memberRow(m) {
     h(UsageCell, { m }),
     noticesOf(m).map((n) => h('div', { key: 'note-' + n.key, className: 'kp-notice', 'data-tone': n.tone },
       h('span', { className: 'kp-notice-tag' }, n.tag),
-      h('span', null, n.text))))
+      h('span', { className: 'kp-notice-text', title: n.text }, n.text))))
 }
 
-function PoolCard({ p }) {
+function PoolCard({ p, collapsed, onToggle }) {
   const members = Array.isArray(p.members) ? p.members : []
   const totalServed = members.reduce((sum, m) => sum + (m.usageOnly ? 0 : (m.served || 0)), 0)
   const subParts = [
@@ -665,16 +745,24 @@ function PoolCard({ p }) {
   if (!p.usageOnly && totalServed > 0) subParts.push('已转发 ' + totalServed)
   return h('section', { className: 'kp-pool' },
     h('div', { className: 'kp-pool-head' },
-      h('div', { className: 'kp-pool-title' },
-        h('h2', { className: 'kp-pool-name' }, p.label),
-        h('div', { className: 'kp-pool-sub' }, subParts.flatMap((x, i) => i === 0 ? [x] : [h('span', { key: 'sep' + i, className: 'kp-sep' }, ' · '), x]))),
+      h('div', { className: 'kp-pool-heading' },
+        h('button', {
+          className: 'kp-collapse-btn', type: 'button',
+          'aria-expanded': collapsed ? 'false' : 'true',
+          'aria-label': (collapsed ? '展开 ' : '收起 ') + (p.label || p.id) + ' 成员',
+          title: collapsed ? '展开成员' : '收起成员',
+          onClick: onToggle,
+        }, collapsed ? '▸' : '▾'),
+        h('div', { className: 'kp-pool-title' },
+          h('h2', { className: 'kp-pool-name' }, p.label),
+          h('div', { className: 'kp-pool-sub' }, subParts.flatMap((x, i) => i === 0 ? [x] : [h('span', { key: 'sep' + i, className: 'kp-sep' }, ' · '), x])))),
       p.usageOnly
         ? h('span', { className: 'kp-pill', 'data-tone': 'mute' }, '只读额度')
         : h('div', { className: 'kp-pool-meter' },
             h('span', { className: 'kp-meter-label' }, '并发'),
             h(Bar, { value: p.inflight, max: p.maxConcurrent || 1, wide: true, tone: p.maxConcurrent != null && p.inflight >= p.maxConcurrent ? 'err' : 'active' }),
             h('span', { className: 'kp-meter-num' }, p.inflight + ' / ' + (p.maxConcurrent == null ? '∞' : p.maxConcurrent)))),
-    h('div', { className: 'kp-members' }, members.map(memberRow)))
+    collapsed ? null : h('div', { className: 'kp-members' }, members.map(memberRow)))
 }
 
 function summarize(pools) {
@@ -708,6 +796,17 @@ function summarize(pools) {
 function KeyPoolPanel() {
   const [snap, setSnap] = useState(null)
   const [err, setErr] = useState(null)
+  const [collapsed, setCollapsed] = useState(readCollapsed)
+
+  const toggleCollapsed = (key) => {
+    setCollapsed((prev) => {
+      const next = Object.assign({}, prev)
+      if (next[key]) delete next[key]
+      else next[key] = true
+      writeCollapsed(next)
+      return next
+    })
+  }
 
   const load = useCallback(() => {
     fetch(STATUS_URL, { cache: 'no-store' })
@@ -724,6 +823,20 @@ function KeyPoolPanel() {
 
   const pools = snap && Array.isArray(snap.pools) ? snap.pools : []
   const summary = snap ? summarize(pools) : null
+  const poolIds = pools.map((p) => p.id)
+  const allCollapsed = poolIds.length > 0 && poolIds.every((id) => collapsed[id])
+  const toggleAllPools = () => {
+    setCollapsed((prev) => {
+      const next = Object.assign({}, prev)
+      const collapseAll = !(poolIds.length > 0 && poolIds.every((id) => next[id]))
+      for (const id of poolIds) {
+        if (collapseAll) next[id] = true
+        else delete next[id]
+      }
+      writeCollapsed(next)
+      return next
+    })
+  }
   const usageAt = snap
     ? pools.flatMap((p) => (Array.isArray(p.members) ? p.members : [])).map((m) => m.usage && m.usage.at).filter(Boolean).sort((a, b) => a - b).pop()
     : null
@@ -733,7 +846,9 @@ function KeyPoolPanel() {
       h('header', { className: 'kp-head' },
         h('div', { className: 'kp-head-row' },
           h('h1', { className: 'kp-title' }, 'API 池'),
-          h('span', { className: 'kp-updated' }, snap ? '更新于 ' + fmtTime(snap.at) : (err !== null ? '未连接' : '等待 auto-router…'))),
+          h('span', { className: 'kp-updated' }, snap ? '更新于 ' + fmtTime(snap.at) : (err !== null ? '未连接' : '等待 auto-router…')),
+          pools.length > 0 && h('span', { className: 'kp-head-tools' },
+            h('button', { className: 'kp-mini-btn', type: 'button', onClick: toggleAllPools }, allCollapsed ? '全部展开' : '全部收起'))),
         snap && summary && h('div', { className: 'kp-summary' },
           h('span', null, summary.pools + ' 个账号池'),
           h('span', { className: 'kp-sep' }, '·'),
@@ -744,7 +859,7 @@ function KeyPoolPanel() {
             summary.alerts.map((a) => h('span', { key: a.key, className: 'kp-alert-pill', 'data-tone': a.tone }, a.label))),
           h('span', { className: 'kp-meta-tail' },
             '下次探活 ' + fmtMs(snap.probeInMs) + '后' + (usageAt ? ' · 额度更新 ' + fmtTime(usageAt) : '')))),
-      snap && h(UsageOverview, { snap, pools }),
+      snap && h(UsageOverview, { snap, pools, collapsed: !!collapsed[OVERVIEW_KEY], onToggle: () => toggleCollapsed(OVERVIEW_KEY) }),
       err !== null && snap && h('div', { className: 'kp-banner' },
         h('span', { className: 'kp-banner-tag' }, '连接中断'),
         h('span', null, STATUS_ADDR + ' · ' + err + ' · 当前显示 ' + fmtTime(snap.at) + ' 的快照，每 3 秒自动重试')),
@@ -758,7 +873,7 @@ function KeyPoolPanel() {
       snap && pools.length === 0 && h('div', { className: 'kp-state' },
         h('div', { className: 'kp-state-title' }, 'auto-router 里没有账号池'),
         h('div', { className: 'kp-state-line' }, '检查 auto-router.json 的 pool 配置')),
-      snap && pools.map((p) => h(PoolCard, { key: p.id, p }))))
+      snap && pools.map((p) => h(PoolCard, { key: p.id, p, collapsed: !!collapsed[p.id], onToggle: () => toggleCollapsed(p.id) }))))
 }
 
 function PoolIcon(props) {
@@ -797,5 +912,5 @@ function apply(ctx) {
   }
 }
 
-module.exports = { inject: ['slots'], apply, __test: { fmtTokens, fmtTokensExact, poolQuotaSummary, windowForecastPct, windowRemainingPct, niceCeil, chartSeries, UsageOverview, DailyUsageChart } }
+module.exports = { inject: ['slots'], apply, __test: { fmtTokens, fmtTokensExact, fmtRate, poolQuotaSummary, windowForecastPct, windowRemainingPct, niceCeil, chartSeries, UsageOverview, DailyUsageChart } }
 return module.exports; } });
