@@ -208,11 +208,20 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
     expect(JSON.parse(getDone.body)).toEqual({ shown: ['s1', 's2'], unread: ['s2'] })
   })
 
-  it('resume.* RPCs track active turns, ignore subagents, select sweeps, check live/goal/error, and drop rows', async () => {
-    const subIgnored = await client.call<{ decision: string }>('resume.event', {
+  it('resume.* RPCs track active turns including subagents, select sweeps, check live/goal/error, and drop rows', async () => {
+    const subKept = await client.call<{ decision: string }>('resume.event', {
       sessionId: 'sess-sub', origin: 'subagent', eventType: 'turn/start',
     })
-    expect(subIgnored.decision).toBe('ignored')
+    expect(subKept.decision).toBe('kept')
+    const subStopped = await client.call<{ decision: string }>('resume.event', {
+      sessionId: 'sess-sub', origin: 'subagent', eventType: 'turn/end',
+      reason: { kind: 'aborted', reason: { kind: 'user' } },
+    })
+    expect(subStopped.decision).toBe('dropped')
+    const subRestart = await client.call<{ decision: string }>('resume.event', {
+      sessionId: 'sess-sub', origin: 'subagent', eventType: 'turn/start',
+    })
+    expect(subRestart.decision).toBe('kept')
 
     const kept = await client.call<{ decision: string }>('resume.event', {
       sessionId: 'sess-r1', eventType: 'turn/start',
@@ -220,11 +229,14 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
     expect(kept.decision).toBe('kept')
 
     const selected = await client.call<{ resume: string[]; drop: string[]; live: string[] }>('resume.sweep_select', {
-      headers: [{ id: 'sess-r1' }, { id: 'sess-sub', origin: 'subagent' }],
+      headers: [
+        { id: 'sess-r1' },
+        { id: 'sess-sub', origin: 'subagent', parentSession: 'sess-r1' },
+      ],
       archivedIds: [],
       liveAgents: [],
     })
-    expect(selected.resume).toEqual(['sess-r1'])
+    expect(selected.resume).toEqual(['sess-r1', 'sess-sub'])
 
     expect(await client.call<{ needsResume: boolean }>('resume.check_live', { status: 'running' })).toEqual({ needsResume: false })
     expect(await client.call<{ needsResume: boolean }>('resume.check_live', { status: 'idle' })).toEqual({ needsResume: true })

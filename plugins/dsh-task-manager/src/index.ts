@@ -52,7 +52,13 @@ interface LoaderSlice {
 }
 
 interface PersistenceSlice {
-  list(): Promise<readonly { readonly header: { readonly id: string; readonly origin?: string } }[]>
+  list(): Promise<readonly { readonly header: ResumeHeader }[]>
+}
+
+interface ResumeHeader {
+  readonly id: string
+  readonly origin?: string
+  readonly parentSession?: string
 }
 
 interface ResumeTarget {
@@ -62,6 +68,18 @@ interface ResumeTarget {
 
 interface SessionControllerSlice {
   resolveAgent(sessionId: string): Promise<{ agent?: ResumeTarget; error?: unknown }>
+}
+
+interface SubagentsSlice {
+  prompt(
+    request: {
+      requestId: string
+      childSessionId: string
+      delivery: 'queue'
+      content: Array<{ type: 'text'; text: string }>
+    },
+    signal: AbortSignal,
+  ): Promise<unknown>
 }
 
 interface WorkspaceSlice {
@@ -382,6 +400,126 @@ export async function resumeOne(
   }
 }
 
+/** Topmost stored ancestor of `id` through `parentSession` edges (cycle-guarded). */
+function rootSessionId(id: string, byId: Map<string, ResumeHeader>): string {
+  let current = id
+  for (let step = 0; step < 64; step += 1) {
+    const parent = byId.get(current)?.parentSession
+    if (parent === undefined || !byId.has(parent)) break
+    current = parent
+  }
+  return current
+}
+
+/** Resume one interrupted subagent child through its live tree root. */
+export async function resumeSubagent(
+  ctx: Context,
+  core: CoreCaller,
+  controller: SessionControllerSlice,
+  id: string,
+  rootId: string,
+  prompt: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const preLive = (ctx.get('agents') as AgentsSlice | undefined)?.get?.(id)
+  if (preLive !== undefined) {
+    const preDecision = await checkLiveNeedsResume(ctx, core, id, preLive.status, signal)
+    if (preDecision === 'abort') return
+    if (preDecision === 'running') {
+      logInfo(ctx, `dsh-task-manager: subagent "${id}" already has a running agent; leaving it alone`)
+      return
+    }
+  }
+  if (signal.aborted) return
+
+  let root = (ctx.get('agents') as AgentsSlice | undefined)?.get?.(rootId) as ResumeTarget | undefined
+  if (root === undefined) {
+    let resolved: { agent?: ResumeTarget; error?: unknown }
+    try {
+      resolved = await controller.resolveAgent(rootId)
+    } catch (error) {
+      const kind = await classifyResolveError(ctx, core, rootId, error, signal)
+      if (kind === 'abort') return
+      if (kind === 'held') {
+        logWarn(ctx, `dsh-task-manager: root session "${rootId}" is held by another writer; keeping row`)
+        return
+      }
+      logWarn(ctx, `dsh-task-manager: root session "${rootId}" failed to resume: ${renderThrown(error)}`)
+      await dropRow(ctx, core, id)
+      return
+    }
+    if (signal.aborted) return
+    if (resolved.error !== undefined || resolved.agent === undefined) {
+      const kind = await classifyResolveError(ctx, core, rootId, resolved.error, signal)
+      if (kind === 'abort') return
+      if (kind === 'held') {
+        logWarn(ctx, `dsh-task-manager: root session "${rootId}" is held by another writer; keeping row`)
+        return
+      }
+      logWarn(ctx, `dsh-task-manager: root session "${rootId}" could not be resumed: ${renderThrown(resolved.error ?? 'no agent')}`)
+      await dropRow(ctx, core, id)
+      return
+    }
+    root = resolved.agent
+  }
+  if (signal.aborted) return
+
+  const goals = ctx.get('goals') as GoalsSlice | undefined
+  let phase: string | undefined
+  try {
+    phase = goals?.get(root)?.phase
+  } catch (error) {
+    logWarn(ctx, `dsh-task-manager: could not read goal for "${rootId}": ${renderThrown(error)}`)
+    await dropRow(ctx, core, id)
+    return
+  }
+  let blocks: boolean
+  try {
+    const res = await core.call<{ blocks?: boolean }>('resume.check_goal', phase !== undefined ? { phase } : {})
+    blocks = res.blocks === true
+  } catch (error) {
+    if (!signal.aborted) {
+      logWarn(ctx, `dsh-task-manager: could not check goal phase for "${rootId}"; keeping row: ${renderThrown(error)}`)
+    }
+    return
+  }
+  if (signal.aborted) return
+  if (blocks) {
+    logInfo(ctx, `dsh-task-manager: root session "${rootId}" has a ${phase ?? "blocking"} goal; leaving subagent "${id}" stopped`)
+    await dropRow(ctx, core, id)
+    return
+  }
+
+  const subagents = ctx.get('subagents') as SubagentsSlice | undefined
+  if (typeof subagents?.prompt !== 'function') {
+    logWarn(ctx, `dsh-task-manager: this host cannot resume subagent "${id}"; dropping row`)
+    await dropRow(ctx, core, id)
+    return
+  }
+
+  // Drop before prompt() so the new turn/start event re-records cleanly.
+  await dropRow(ctx, core, id)
+  if (signal.aborted) {
+    await core.call('resume.event', { sessionId: id, eventType: 'turn/start' }).catch(() => undefined)
+    return
+  }
+  try {
+    await subagents.prompt({
+      requestId: randomUUID(),
+      childSessionId: id,
+      delivery: 'queue',
+      content: [{ type: 'text', text: prompt }],
+    }, signal)
+    logInfo(ctx, `dsh-task-manager: resumed interrupted subagent "${id}"`)
+  } catch (error) {
+    if (signal.aborted) {
+      await core.call('resume.event', { sessionId: id, eventType: 'turn/start' }).catch(() => undefined)
+      return
+    }
+    logWarn(ctx, `dsh-task-manager: subagent "${id}" failed to resume: ${renderThrown(error)}`)
+  }
+}
+
 /** Run one serial boot sweep over interrupted sessions, spaced by `delayMs`. */
 export async function runResumeSweep(
   ctx: Context,
@@ -399,9 +537,12 @@ export async function runResumeSweep(
   }
   const snapshots = await persistence.list()
   if (signal.aborted) return
+  const headersById = new Map<string, ResumeHeader>()
+  for (const snapshot of snapshots) headersById.set(snapshot.header.id, snapshot.header)
   const headers = snapshots.map((snapshot) => ({
     id: snapshot.header.id,
     ...(snapshot.header.origin !== undefined ? { origin: snapshot.header.origin } : {}),
+    ...(snapshot.header.parentSession !== undefined ? { parentSession: snapshot.header.parentSession } : {}),
   }))
 
   let archivedIds: string[] = []
@@ -458,7 +599,11 @@ export async function runResumeSweep(
       if (!completed) return
     }
     if (signal.aborted) return
-    await resumeOne(ctx, core, controller, id, prompt, signal)
+    if (headersById.get(id)?.origin === 'subagent') {
+      await resumeSubagent(ctx, core, controller, id, rootSessionId(id, headersById), prompt, signal)
+    } else {
+      await resumeOne(ctx, core, controller, id, prompt, signal)
+    }
   }
 }
 
