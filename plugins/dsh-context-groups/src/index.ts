@@ -124,7 +124,9 @@ export function apply(ctx: Context, pluginConfig: PluginConfig = {}): void {
     const job = (async (): Promise<ServerOutcome> => {
       try {
         if (state.scope === undefined) state.scope = createScope(ctx, agent)
-        if (state.host === undefined) state.host = new McpClientHost(state.scope.ctx)
+        // The web profile already provides ctx.mcpClientHost from mcp-manager;
+        // isolate the per-agent host so its service registration does not collide.
+        if (state.host === undefined) state.host = new McpClientHost(state.scope.ctx.isolate('mcpClientHost'))
         const resolved = state.host.validate(server.raw as never, ['context-groups', group.id, server.serverName])
         const instance = state.host.mount(resolved)
         try {
