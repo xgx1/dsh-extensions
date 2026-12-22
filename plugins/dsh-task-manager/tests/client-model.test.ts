@@ -234,6 +234,20 @@ describe('Sidebar done reducer, dismissals, and serialized save queue', () => {
     expect(sameDone(cleared, { shown: [], unread: ['s2', 's1'] })).toBe(true)
   })
 
+  it('caps unread at 500 without dropping shown entries when a completion overflows the server limit', () => {
+    const rows = Array.from({ length: 500 }, (_, i) => makeSummary(`old-${i}`, { updatedAt: i + 1 }))
+    const list = makeList([...rows, makeSummary('newest', { updatedAt: 1000 })])
+    const full: SidebarDoneState = { shown: ['old-0'], unread: rows.map((r) => r.id) }
+    const seen = new Set<string>(['newest'])
+    const next = reduceDone(full, list, makeStatus({}), seen)
+    expect(next.unread).toHaveLength(500)
+    expect(next.unread).toContain('newest')
+    expect(next.unread).toContain('old-0')
+    expect(next.shown).toEqual(['old-0', 'newest'])
+    expect(next.unread).not.toContain('old-1')
+    expect(sameDone(next, reduceDone(next, list, makeStatus({}), seen))).toBe(true)
+  })
+
   it('does not announce done while root or subagent is waiting on user input', () => {
     const seen = new Set<string>(['root'])
     const list = makeList([

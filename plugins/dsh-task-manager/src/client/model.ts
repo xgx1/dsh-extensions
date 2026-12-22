@@ -352,6 +352,8 @@ export function statusLabel(t: Translate, status: Status): string {
 
 // --- Sidebar Session Classification & Done Persistence (dsh-sidebar-taskbar parity) ---
 export const EMPTY_DONE: SidebarDoneState = { shown: [], unread: [] }
+/** Rust core rejects (400) any sidebar-done array over MAX_SIDEBAR_IDS, so the client caps before saving. */
+export const SIDEBAR_DONE_LIMIT = 500
 export type SidebarGroupKind = 'waiting' | 'running' | 'done'
 export interface SidebarRow {
   id: SessionId; title: string; taskTitle?: string; failed?: boolean; active?: boolean
@@ -454,7 +456,16 @@ export function reduceDone(
     if (!wasRunning && facts === undefined) continue
     if (wasRunning || facts?.completionUnread === true) { shown.add(id); announced.add(id); seenRunning.delete(id) }
   }
-  const next: SidebarDoneState = { shown: list.ids.filter((id) => shown.has(id)), unread: list.ids.filter((id) => announced.has(id)) }
+  const announcedIds = list.ids.filter((id) => announced.has(id))
+  let unread = announcedIds
+  if (announcedIds.length > SIDEBAR_DONE_LIMIT) {
+    const keep = new Set(announcedIds.filter((id) => shown.has(id)).slice(0, SIDEBAR_DONE_LIMIT))
+    const rest = announcedIds.filter((id) => !keep.has(id))
+      .sort((a, b) => (list.byId[b]?.updatedAt ?? 0) - (list.byId[a]?.updatedAt ?? 0))
+    for (const id of rest) { if (keep.size >= SIDEBAR_DONE_LIMIT) break; keep.add(id) }
+    unread = announcedIds.filter((id) => keep.has(id))
+  }
+  const next: SidebarDoneState = { shown: unread.filter((id) => shown.has(id)), unread }
   return sameDone(state, next) ? state : next
 }
 export function dismissDone(state: SidebarDoneState, id: SessionId): SidebarDoneState {
