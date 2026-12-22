@@ -221,7 +221,7 @@ test('method guards return 405 with Allow', async () => {
   dispose()
 })
 
-test('send requires a reported target and forwards mode=queue prompt', async () => {
+test('send requires a target unless sessionId is given, and forwards mode=queue prompt', async () => {
   const controller = makeController()
   const { routes, dispose } = makeCtx({ controller })
   const send = routes.get(SEND_PATH)
@@ -249,20 +249,22 @@ test('send requires a reported target and forwards mode=queue prompt', async () 
   dispose()
 })
 
-test('optional sessionId guards races against a switched target', async () => {
+test('explicit sessionId wins after the reported target changed or disappeared', async () => {
   const controller = makeController()
   const { routes, dispose } = makeCtx({ controller })
   await reportTarget(routes, 'session-main')
   const send = routes.get(SEND_PATH)
-  const stale = await invoke(send, { method: 'POST', body: { requestId: 'req-1', text: 'hi', sessionId: 'session-other' } })
-  assert.equal(stale.status, 409)
-  assert.equal(stale.json.error.code, 'target-changed')
-  assert.equal(stale.json.error.sessionId, 'session-main')
-  assert.equal(controller.calls.length, 0)
-
-  const fresh = await invoke(send, { method: 'POST', body: { requestId: 'req-1', text: 'hi', sessionId: 'session-main' } })
-  assert.equal(fresh.status, 200)
+  const switched = await invoke(send, { method: 'POST', body: { requestId: 'req-1', text: 'hi', sessionId: 'session-other' } })
+  assert.equal(switched.status, 200)
+  assert.equal(switched.json.sessionId, 'session-other')
   assert.equal(controller.calls.length, 1)
+  assert.equal(controller.calls[0].request.sessionId, 'session-other')
+
+  await reportTarget(routes, null)
+  const afterClear = await invoke(send, { method: 'POST', body: { requestId: 'req-1', text: 'hi', sessionId: 'session-main' } })
+  assert.equal(afterClear.status, 200)
+  assert.equal(afterClear.json.sessionId, 'session-main')
+  assert.equal(controller.calls.length, 2)
   dispose()
 })
 

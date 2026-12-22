@@ -280,13 +280,9 @@ export function apply(ctx) {
           sendError(res, 400, 'bad-request', `sessionId, when present, must be a non-empty string of at most ${MAX_SESSION_ID_CHARS} characters without control characters`)
           return
         }
-        const current = target
-        if (current === null) {
-          sendError(res, 409, 'no-target', 'no DSH browser tab has reported a current session yet')
-          return
-        }
-        if (sessionId !== undefined && sessionId !== current.sessionId) {
-          sendError(res, 409, 'target-changed', 'the reported DSH session changed since the target was read', { extra: { sessionId: current.sessionId } })
+        const resolvedSessionId = sessionId !== undefined ? sessionId : target ? target.sessionId : undefined
+        if (resolvedSessionId === undefined) {
+          sendError(res, 409, 'no-target', 'no sessionId was supplied and no DSH browser tab has reported a current session')
           return
         }
         const controller = ctx.get('sessionController')
@@ -294,10 +290,10 @@ export function apply(ctx) {
           sendError(res, 503, 'unavailable', 'sessionController.prompt is unavailable in this composition')
           return
         }
-        const key = `${current.sessionId}\u0000${requestId}`
+        const key = `${resolvedSessionId}\u0000${requestId}`
         let task = inFlight.get(key)
         if (task === undefined) {
-          task = dispatchPrompt(controller, current.sessionId, requestId, text)
+          task = dispatchPrompt(controller, resolvedSessionId, requestId, text)
           if (inFlight.size < MAX_COALESCED) {
             inFlight.set(key, task)
             const cleanup = () => { if (inFlight.get(key) === task) inFlight.delete(key) }
@@ -306,7 +302,7 @@ export function apply(ctx) {
         }
         const outcome = await task
         if (outcome.ok) {
-          sendJson(res, 200, { ok: true, accepted: true, sessionId: current.sessionId, requestId })
+          sendJson(res, 200, { ok: true, accepted: true, sessionId: resolvedSessionId, requestId })
         } else {
           sendError(res, outcome.status, outcome.code, outcome.message, outcome.extra === undefined ? undefined : { extra: outcome.extra })
         }
