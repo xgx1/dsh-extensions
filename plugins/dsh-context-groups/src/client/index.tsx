@@ -232,7 +232,7 @@ function ContextGroupsPanel({ current }: { current?: Observable<SessionBinding> 
         )}
         {data !== undefined && !data.snapshotLive && (
           <div className="cg-notice">
-            尚未取到技能目录快照，成员只显示配置的显式技能名。{data.snapshotError ? `原因：${data.snapshotError}` : ''}
+            技能目录快照{data.snapshotError ? `读取失败：${data.snapshotError}` : '正在后台读取'}；成员暂只显示配置的显式技能名。
           </div>
         )}
 

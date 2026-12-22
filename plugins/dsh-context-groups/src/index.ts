@@ -31,8 +31,15 @@ interface AgentState {
   readonly servers: Map<string, ServerState>
   readonly loading: Map<string, Promise<ServerOutcome>>
   readonly failures: Map<string, string>
+  inventory?: InventoryState
   scope?: Scope
   host?: McpClientHost
+}
+
+interface InventoryState {
+  names?: Map<string, SkillSummary>
+  error?: string
+  pending?: Promise<void>
 }
 
 type ServerOutcome = { serverName: string; ok: boolean; error?: string }
@@ -239,23 +246,41 @@ export function apply(ctx: Context, pluginConfig: PluginConfig = {}): void {
     return undefined
   }
 
-  const buildStatePayload = async (sessionId: string | null): Promise<GroupStateResponse> => {
-    const agent = findAgent(sessionId)
-    const state = agent === undefined ? undefined : states.get(agent)
-    let snapshotNames: Map<string, SkillSummary> | undefined
-    let snapshotError: string | undefined
-    if (agent !== undefined) {
+  // Skill discovery reads every skill file; cache it per agent so the 3s panel
+  // poll stays cheap instead of rescanning the catalog on every GET.
+  const inventoryOf = (agent: Agent, state: AgentState): InventoryState => {
+    const inventory = state.inventory ?? (state.inventory = {})
+    if (inventory.names !== undefined || inventory.error !== undefined || inventory.pending !== undefined) {
+      return inventory
+    }
+    inventory.pending = (async () => {
       try {
-        const signal = AbortSignal.timeout(4000)
+        const signal = AbortSignal.timeout(30000)
         const host = ctx.workingDirectory.host(agent.session)
         const lookup = host === undefined
           ? { cwd: await ctx.workingDirectory.ensure(agent, signal), signal, scope: agent }
           : { cwd: host.cwd, host: host.id, signal, scope: agent }
         const snapshot = await ctx.skills.snapshot(lookup)
-        snapshotNames = new Map(snapshot.skills.map(skill => [skill.name, skill]))
+        if (states.get(agent) !== state) return
+        inventory.names = new Map(snapshot.skills.map(skill => [skill.name, skill]))
       } catch (error) {
-        snapshotError = errorMessage(error)
+        if (states.get(agent) === state) inventory.error = errorMessage(error)
+      } finally {
+        inventory.pending = undefined
       }
+    })()
+    return inventory
+  }
+
+  const buildStatePayload = async (sessionId: string | null): Promise<GroupStateResponse> => {
+    const agent = findAgent(sessionId)
+    const state = agent === undefined ? undefined : states.get(agent)
+    let snapshotNames: Map<string, SkillSummary> | undefined
+    let snapshotError: string | undefined
+    if (agent !== undefined && state !== undefined) {
+      const inventory = inventoryOf(agent, state)
+      snapshotNames = inventory.names
+      snapshotError = inventory.error
     }
     const groupedSkills = new Map<string, string[]>()
     for (const group of config.groups) groupedSkills.set(group.id, [])
