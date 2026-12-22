@@ -1,0 +1,7 @@
+# dsh-context-groups bundle patch: inserts the plugin row into the web
+# profile roster. The node half (exports ".") loads context-groups.toml,
+# filters the skill catalog, and lazily mounts group MCP servers on load_group;
+# the "dsh.client" declaration in package.json loads the read-only browser panel.
+- insert:
+    - id: dsh-context-groups
+      name: 'dsh-context-groups'
