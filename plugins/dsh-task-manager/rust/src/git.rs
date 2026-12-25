@@ -129,15 +129,22 @@ pub async fn create_worktree(repo_root: &Path, worktree_dir: &Path, branch: &str
         })?;
     }
     let target = worktree_dir.to_string_lossy().to_string();
-    git_output(repo_root, &["worktree", "add", "-b", branch, &target], 30)
+    let _ = git_output(repo_root, &["worktree", "prune"], 10).await;
+    let branch_ref = format!("refs/heads/{branch}");
+    let branch_exists = git_output(repo_root, &["show-ref", "--verify", "--quiet", &branch_ref], 10)
         .await
-        .map(|_| ())
-        .map_err(|e| {
-            OrchestratorError::new(
-                ErrorCode::WorktreeFailed,
-                format!("git worktree add failed: {e}"),
-            )
-        })
+        .is_ok();
+    let add_res = if branch_exists {
+        git_output(repo_root, &["worktree", "add", &target, branch], 30).await
+    } else {
+        git_output(repo_root, &["worktree", "add", "-b", branch, &target], 30).await
+    };
+    add_res.map(|_| ()).map_err(|e| {
+        OrchestratorError::new(
+            ErrorCode::WorktreeFailed,
+            format!("git worktree add failed: {e}"),
+        )
+    })
 }
 
 /// Best-effort rollback / cleanup of a worktree and its branch.

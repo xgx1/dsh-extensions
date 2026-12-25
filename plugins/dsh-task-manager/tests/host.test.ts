@@ -369,6 +369,22 @@ describe('host-bridge (8 frozen callbacks)', () => {
     expect(resumedMessages[0]).toMatchObject({ role: 'user', content: [{ type: 'text', text: 'go' }], source: { kind: 'task-manager' } })
 
     await expect(bridge('deliverMessage', { sessionId: 's-miss', text: 'x', source: 'task-manager' })).rejects.toMatchObject({ code: 'DELIVERY_UNAVAILABLE' })
+
+    const unarchived: string[] = []
+    const archivedMsgs: unknown[] = []
+    const archivedBridge = createHostBridge({
+      workspaces: () => ({
+        create: async () => ({}),
+        archivedSessionIds: ['s-arch'],
+        unarchiveSession: async (id) => { unarchived.push(id) },
+      }),
+      agents: () => ({
+        get: (id) => (id === 's-arch' ? { followup: (m) => archivedMsgs.push(m), status: 'idle' } : undefined),
+      }),
+    })
+    await expect(archivedBridge('deliverMessage', { sessionId: 's-arch', text: 'resume', source: 'task-manager' })).resolves.toEqual({ transport: 'live' })
+    expect(unarchived).toEqual(['s-arch'])
+    expect(archivedMsgs).toHaveLength(1)
   })
 
   it('readTimelineProgress, selectModel, and listModelCatalog bridge cleanly and degrade gracefully', async () => {

@@ -52,6 +52,7 @@ interface WorkspaceRegistryLike {
   create(path: string, title?: string): Promise<WorkspaceHandle>
   list?(): readonly WorkspaceLike[]
   readonly archivedSessionIds?: readonly string[]
+  unarchiveSession?(sessionId: string): Promise<void>
 }
 
 interface ModelCatalogGroupLike {
@@ -148,6 +149,11 @@ export function createHostBridge(services: HostServices): (method: string, param
     text: string,
     source: 'task-manager' | 'user',
   ): Promise<{ transport: 'live' | 'resumed' }> => {
+    // Unarchive before followup so ArchivedSessionGate does not silently block resumed task sessions.
+    const ws = services.workspaces?.()
+    if (ws?.archivedSessionIds?.includes(sessionId) && typeof ws.unarchiveSession === 'function') {
+      await ws.unarchiveSession(sessionId).catch(() => {})
+    }
     const live = services.agents?.()?.get(sessionId)
     if (live !== undefined) {
       live.followup(outboundMessage(text, source))

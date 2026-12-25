@@ -1282,6 +1282,14 @@ impl TaskManagerEngine {
             || msg.contains("402")
     }
 
+    /// Errors tied to the persisted session itself (missing bound cwd or poisoned tool_call history)
+    /// that will always repeat if the same sessionId is reused.
+    fn is_unrecoverable_session_error(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("working-directory: directory does not exist")
+            || lower.contains("thought_signature")
+    }
+
     fn is_in_band_quota_or_error_reply(text: &str) -> bool {
         let trimmed = text.trim();
         if !trimmed.starts_with('⚠') {
@@ -1787,7 +1795,11 @@ impl TaskManagerEngine {
         handoff_note: Option<&str>,
     ) -> Result<StartResult> {
         let task = self.load_task(task_id)?;
-        if !force_new_session && let Some(existing_sid) = task.exec_session_id.clone() {
+        let dir_exists = Path::new(&task.directory).is_dir();
+        if !force_new_session
+            && dir_exists
+            && let Some(existing_sid) = task.exec_session_id.clone()
+        {
             let base_brief = briefs::execution_brief(&task, true);
             let brief = match handoff_note {
                 Some(note) => format!("{note}\n\n{base_brief}"),
@@ -1821,7 +1833,12 @@ impl TaskManagerEngine {
         let mut created_worktree: Option<(PathBuf, PathBuf, String)> = None;
         let (exec_dir, wt_branch, wt_path) = match run_mode {
             RunMode::Cwd => {
-                let dir = git::ensure_project_dir(Path::new(&task.directory)).await?;
+                let target_dir = if Path::new(&task.directory).is_dir() {
+                    Path::new(&task.directory)
+                } else {
+                    Path::new(&task.project)
+                };
+                let dir = git::ensure_project_dir(target_dir).await?;
                 (
                     dir,
                     task.worktree_branch.clone(),
@@ -1896,9 +1913,16 @@ impl TaskManagerEngine {
         prospective.model = chosen_model.clone();
         let base_brief = briefs::execution_brief(
             &prospective,
-            task.status == Status::Failed || force_new_session,
+            task.status == Status::Failed || force_new_session || !dir_exists,
         );
-        let brief = match handoff_note {
+        let effective_handoff = handoff_note.or_else(|| {
+            if !dir_exists && task.exec_session_id.is_some() {
+                Some("【工作目录已重建交接】原任务工作目录已不存在（历史 worktree 已清理），已重新准备干净目录并新开会话接力。请先核查仓库现状与已有提交，避免重复劳动，接着完成剩余工作并提交正式汇报。")
+            } else {
+                None
+            }
+        });
+        let brief = match effective_handoff {
             Some(note) => format!("{note}\n\n{base_brief}"),
             None => base_brief,
         };
@@ -1928,6 +1952,9 @@ impl TaskManagerEngine {
             t.worktree_branch = wt_branch;
             t.worktree_path = wt_path;
             t.exec_session_id = Some(session_id.clone());
+            if !dir_exists {
+                t.test_session_id = None;
+            }
             t.escalation_index = chosen_idx;
             if let Some(ref m) = chosen_model {
                 t.model = Some(m.clone());
@@ -2241,14 +2268,40 @@ impl TaskManagerEngine {
                 }
             }
         };
-        let diff = git::diff_summary(Path::new(&task.directory)).await;
-        let is_followup = !force_new_session && task.test_session_id.is_some();
-        let test_sid = if force_new_session {
-            self.create_exec_session(&task.directory).await?.session_id
+        let mut work_dir = task.directory.clone();
+        let dir_exists = Path::new(&work_dir).is_dir();
+        if !dir_exists {
+            if task.run_mode == RunMode::Worktree {
+                let _wt_guard = self.worktree_lock.lock().await;
+                let short = short_task_id(&task.id);
+                let branch = format!("task/{short}");
+                let wt_dir = self.store.state_dir().join("worktrees").join(&short);
+                let repo_root = PathBuf::from(&task.project);
+                git::create_worktree(&repo_root, &wt_dir, &branch).await?;
+                work_dir = wt_dir.to_string_lossy().to_string();
+                let _ = self.store.mutate_task(&task.id, |t| {
+                    t.directory = work_dir.clone();
+                    t.worktree_branch = Some(branch.clone());
+                    t.worktree_path = Some(work_dir.clone());
+                    Ok(())
+                });
+            } else {
+                work_dir = git::ensure_project_dir(Path::new(&task.project)).await?;
+                let _ = self.store.mutate_task(&task.id, |t| {
+                    t.directory = work_dir.clone();
+                    Ok(())
+                });
+            }
+        }
+        let diff = git::diff_summary(Path::new(&work_dir)).await;
+        let effective_force_new = force_new_session || !dir_exists;
+        let is_followup = !effective_force_new && task.test_session_id.is_some();
+        let test_sid = if effective_force_new {
+            self.create_exec_session(&work_dir).await?.session_id
         } else {
             match task.test_session_id.clone() {
                 Some(existing) => existing,
-                None => self.create_exec_session(&task.directory).await?.session_id,
+                None => self.create_exec_session(&work_dir).await?.session_id,
             }
         };
         if let Err(err) = self
@@ -2933,7 +2986,24 @@ impl TaskManagerEngine {
                     t.auto_retries = 0;
                     Ok(())
                 })?;
-                let started = self.start_execution_locked(tid, None).await?;
+                let cur = self.load_task(tid)?;
+                let last_rep_unrecoverable = cur
+                    .reports
+                    .last()
+                    .is_some_and(|r| Self::is_unrecoverable_session_error(&r.text));
+                let dir_missing = !Path::new(&cur.directory).is_dir();
+                let started = if last_rep_unrecoverable || dir_missing {
+                    self.start_execution_inner_locked(
+                        tid,
+                        None,
+                        true,
+                        None,
+                        Some("【会话自愈交接】原会话因工作目录缺失或上游 thought_signature 400 不可恢复，已重建目录并新开会话接力。请先核查仓库当前改动与进度，避免重复劳动，接着完成剩余工作并提交正式汇报。"),
+                    )
+                    .await?
+                } else {
+                    self.start_execution_locked(tid, None).await?
+                };
                 Ok(StatusActionResult {
                     ok: true,
                     task: Some(started.task),
@@ -5621,12 +5691,13 @@ impl TaskManagerEngine {
                     let retry_note = format!(
                         "【自动重试 {attempt}/{MAX_AUTO_RETRIES}】上一轮异常结束（{err_note}），请接着已完成进度继续执行并提交正式汇报。"
                     );
+                    let force_new = Self::is_unrecoverable_session_error(err_note);
                     let retry_ok = if fresh.phase == TaskPhase::Testing {
                         self.launch_or_wake_test_session_inner_locked(
                             &fresh.id,
                             fresh.report.as_ref(),
                             fresh.pending_acceptance_feedback.as_deref(),
-                            false,
+                            force_new,
                             None,
                             Some(&retry_note),
                         )
@@ -5636,7 +5707,7 @@ impl TaskManagerEngine {
                         self.start_execution_inner_locked(
                             &fresh.id,
                             None,
-                            false,
+                            force_new,
                             None,
                             Some(&retry_note),
                         )
@@ -10982,5 +11053,80 @@ mod tests {
         .await
         .unwrap();
         assert!(missing["attachment"].is_null());
+    }
+
+    #[tokio::test]
+    async fn retry_rotates_session_when_directory_missing_or_thought_signature_400() {
+        assert!(Orchestrator::is_unrecoverable_session_error(
+            "UNKNOWN: working-directory: directory does not exist: \"/tmp/gone\""
+        ));
+        assert!(Orchestrator::is_unrecoverable_session_error(
+            "INVALID_REQUEST: 400 Function call is missing a thought_signature in functionCall parts"
+        ));
+        assert!(!Orchestrator::is_unrecoverable_session_error(
+            "RATE_LIMIT: 429"
+        ));
+
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("recover-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let created = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("缺失目录与坏会话恢复".into()),
+                    content: "执行并回报".into(),
+                    project: proj_str.clone(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: Some("agy-acp/gemini-4-neon".into()),
+                    skip_test: None,
+                    start_now: true,
+                    source: None,
+                    attachments: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let sid1 = created.exec_session_id.clone().unwrap();
+
+        // 1. Simulate missing directory -> retry must rotate session and restore valid directory
+        engine
+            .store
+            .mutate_task(&created.id, |t| {
+                t.status = Status::Failed;
+                t.directory = tmp.path().join("deleted-wt").to_string_lossy().to_string();
+                Ok(())
+            })
+            .unwrap();
+        let retried1 = engine.update_status(&created.id, "retry", None).await.unwrap();
+        let t1 = retried1.task.unwrap();
+        assert_eq!(t1.status, Status::Running);
+        assert_eq!(t1.directory, proj_str);
+        let sid2 = t1.exec_session_id.clone().unwrap();
+        assert_ne!(sid2, sid1, "must rotate away from session bound to deleted directory");
+
+        // 2. Simulate Gemini thought_signature 400 -> retry must rotate to fresh session
+        engine
+            .store
+            .mutate_task(&created.id, |t| {
+                t.status = Status::Failed;
+                t.push_report(TaskReport {
+                    text: "INVALID_REQUEST: 400 Function call is missing a thought_signature".into(),
+                    at: now_ms(),
+                    evidence: None,
+                    status: Some("failed".into()),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let retried2 = engine.update_status(&created.id, "retry", None).await.unwrap();
+        let t2 = retried2.task.unwrap();
+        assert_eq!(t2.status, Status::Running);
+        assert_ne!(t2.exec_session_id.as_deref(), Some(sid2.as_str()));
     }
 }
