@@ -335,15 +335,10 @@ fn routing_warnings(routing: &ModelRoutingConfig, catalog: &[ModelCatalogEntry])
             ));
         }
     }
-    match routing.escalation_ladder.len() {
-        0 => warnings.push(
-            "escalationLadder 为空：执行与测试会话无法派发，请至少配置 1 档模型".to_string(),
-        ),
-        1 => warnings.push(
-            "escalationLadder 只有 1 档：开发与测试会话会使用同一档模型，如需分级升级请再配置至少 1 档"
-                .to_string(),
-        ),
-        _ => {}
+    if routing.escalation_ladder.is_empty() {
+        warnings.push(
+            "escalationLadder 为空：任务执行会话无法派发，请至少配置 1 档模型".to_string(),
+        );
     }
     warnings
 }
