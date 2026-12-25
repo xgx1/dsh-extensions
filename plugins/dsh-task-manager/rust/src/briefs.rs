@@ -6,6 +6,14 @@ use crate::models::{
 };
 use std::fmt::Write;
 
+/// Shared negative instruction for task-dispatched sessions: all structured reporting goes through
+/// `task_report` / `task_acceptance_submit`, so the chat reply itself must not repeat it as a summary.
+const NO_SUMMARY_RULE: &str = "最终答复不要在对话正文写「结论」「总结」「回顾」「小结」之类的收尾段落或客套句；任务结果只通过 `task_report` / `task_acceptance_submit` 写回任务卡片，对话正文非必要不输出文字，需要时只写一句极简说明";
+
+/// Shorter variant used by one-shot verdict nudges.
+const NO_SUMMARY_NUDGE: &str =
+    "提交后立即结束本轮，不要写「结论」「总结」等收尾段落或客套句；对话正文只作必要说明。";
+
 /// Routing brief delivered to the global console manager.
 pub fn global_manager_brief(
     text: &str,
@@ -101,13 +109,15 @@ pub fn execution_brief(task: &TaskRecord, is_retry: bool) -> String {
         1. 多步骤拆解与进度请使用官方 `@deepseek-ai/dsh-timeline` 工具管理；任务台只维护任务清单。\n\
         2. 遇需用户决策的问题调用 `task_question` 挂在卡片上；若问题导致当前及后续依赖无法继续，传 `blocking: true` 暂停当前与下游链条等待用户回复。\n\
         3. 全部完成后必须调用 `task_report`（`taskId: \"{}\"`, `status: \"done\" | \"failed\"`）提交 Markdown 汇报（含改动文件、实现要点、已做自检与未做项）；{}本工具支持多次/再次汇报，每次响应返工后都必须再次调用 `task_report`。\n\
-        4. 若在 worktree 分支工作，严禁自动 `git merge` 到主分支。",
+        4. 若在 worktree 分支工作，严禁自动 `git merge` 到主分支。\n\
+        5. `task_report` 已承载面向任务的完整汇报；{}。",
         task.id,
         if task.skip_test {
             ""
         } else {
             "提交 `done` 后系统会自动拉起更高一档模型的独立测试会话进行测试与补测，发现问题会直接打回本会话修复；"
-        }
+        },
+        NO_SUMMARY_RULE
     );
     out
 }
@@ -277,8 +287,9 @@ pub fn test_session_brief(
         3. **第三步（提交正式裁决）**：\n\
            - 若发现**任何**测试失败、代码缺陷、行为不符或需求遗漏：调用 `task_report`（`taskId: \"{}\"`, `status: \"done\"`, `verdict: \"reject\"`, `text`: 写清具体失败原因、复现步骤、相关文件/测试名与修复要点），系统会自动打回原开发会话修复后再交回本会话复测。\n\
            - 若确认**零问题**且所有测试（含新补测试）全绿：调用 `task_report`（`taskId: \"{}\"`, `status: \"done\"`, `verdict: \"pass\"`, `text`: 测试通过摘要与补测清单, `evidence`: 关键命令与结果），系统将正式放行下游任务。\n\
-        4. **严禁**直接输出文字就结束而不调 `task_report`；测试会话可补写测试代码，但业务功能缺陷请打回开发会话修复，不要替开发掩盖问题。",
-        task.id, task.id
+        4. **严禁**直接输出文字就结束而不调 `task_report`；测试会话可补写测试代码，但业务功能缺陷请打回开发会话修复，不要替开发掩盖问题。\n\
+        5. **最终答复不写结尾总结**：{}。",
+        task.id, task.id, NO_SUMMARY_RULE
     );
     out
 }
@@ -384,8 +395,9 @@ pub fn acceptance_session_brief(
            - `changedFiles`：本次改动了哪些文件。\n\
            - `notDone`：本次哪些东西没有做或存在未覆盖范围（若无请明确写「无」）。\n\
            **不要**提前在用户生产桌面启动待验收程序：用户在验收面板点「一键启动」自己启动（也是意外关闭后的重启方式）。\n\
-        5. **严禁**只发文字而不调用 `task_acceptance_submit`。",
-        gate.id, gate.id
+        5. **严禁**只发文字而不调用 `task_acceptance_submit`。\n\
+        6. **最终答复不写结尾总结**：{}。",
+        gate.id, gate.id, NO_SUMMARY_RULE
     );
     out
 }
@@ -396,13 +408,15 @@ pub fn verdict_nudge_brief(is_acceptance: bool, id_desc: &str) -> String {
         format!(
             "# 提醒：请提交正式验收裁决\n\n\
             你刚结束本轮回复，但尚未调用 `task_acceptance_submit`（{id_desc}）。系统不会把纯文本回复当作验收通过。\n\
-            请立即调用 `task_acceptance_submit` 提交 `verdict: \"pass\"`（附完整 `manualGuide`：启动命令 + 功能点清单 + 阅读清单 readingList + 验收通过标准 passCriteria + 改动文件 + 未做项）或 `verdict: \"reject\"`（附 `rejectGoals`）。"
+            请立即调用 `task_acceptance_submit` 提交 `verdict: \"pass\"`（附完整 `manualGuide`：启动命令 + 功能点清单 + 阅读清单 readingList + 验收通过标准 passCriteria + 改动文件 + 未做项）或 `verdict: \"reject\"`（附 `rejectGoals`）。\n\
+            {NO_SUMMARY_NUDGE}"
         )
     } else {
         format!(
             "# 提醒：请提交正式测试裁决\n\n\
             你刚结束本轮回复，但尚未调用 `task_report` 提交 `verdict`（{id_desc}）。系统不会把纯文本回复当作测试通过。\n\
-            请立即调用 `task_report` 并显式传入 `verdict: \"pass\"` 或 `verdict: \"reject\"`。"
+            请立即调用 `task_report` 并显式传入 `verdict: \"pass\"` 或 `verdict: \"reject\"`。\n\
+            {NO_SUMMARY_NUDGE}"
         )
     }
 }
@@ -528,5 +542,58 @@ mod tests {
         assert!(notif.contains("task-12345678"));
         assert!(notif.contains("全部测试通过"));
         assert!(notif.contains("cargo test: 42 passed"));
+    }
+
+    #[test]
+    fn task_dispatched_briefs_forbid_trailing_summary_text() {
+        assert!(NO_SUMMARY_RULE.contains("不要"));
+        assert!(NO_SUMMARY_RULE.contains("结论"));
+        assert!(NO_SUMMARY_RULE.contains("总结"));
+        assert!(NO_SUMMARY_RULE.contains("task_report"));
+        assert!(NO_SUMMARY_NUDGE.contains("不要"));
+        assert!(NO_SUMMARY_NUDGE.contains("结论"));
+        assert!(NO_SUMMARY_NUDGE.contains("总结"));
+
+        let task = sample_task();
+        let exec = execution_brief(&task, false);
+        assert!(exec.contains(NO_SUMMARY_RULE));
+        assert!(exec.contains("最终答复"));
+
+        let test_brief = test_session_brief(&task, None, None, false, None);
+        assert!(test_brief.contains("最终答复不写结尾总结"));
+        assert!(test_brief.contains(NO_SUMMARY_RULE));
+
+        let gate = AcceptanceGate {
+            id: "gate-1".into(),
+            title: "验收".into(),
+            goal_ids: vec!["goal-1".into()],
+            blocking: true,
+            decisions: std::collections::BTreeMap::new(),
+            order: 1,
+            acceptance_session_id: None,
+            acceptance_model: None,
+            acceptance_state: crate::models::AcceptanceState::Idle,
+            acceptance_round: 0,
+            acceptance_nudge_count: 0,
+            acceptance_auto_retries: 0,
+            acceptance_last_note: None,
+            manual_guide: None,
+            skip_acceptance: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let goals = vec![AcceptanceGoalBriefInput {
+            goal_id: "goal-1".into(),
+            goal_title: "目标".into(),
+            tasks_summary: "完成".into(),
+        }];
+        let acc = acceptance_session_brief("/repo/demo", &gate, &goals, &[], &[], false);
+        assert!(acc.contains("最终答复不写结尾总结"));
+        assert!(acc.contains(NO_SUMMARY_RULE));
+
+        let test_nudge = verdict_nudge_brief(false, "任务 `task-12345678`");
+        assert!(test_nudge.contains(NO_SUMMARY_NUDGE));
+        let acc_nudge = verdict_nudge_brief(true, "验收圈 `gate-1`");
+        assert!(acc_nudge.contains(NO_SUMMARY_NUDGE));
     }
 }
