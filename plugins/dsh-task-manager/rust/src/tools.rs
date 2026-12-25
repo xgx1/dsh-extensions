@@ -941,6 +941,17 @@ fn format_task_list_text(
             rv.routing.ai_auto_select,
             rv.routing.escalation_ladder.join(" -> ")
         );
+        if rv.routing.ai_auto_select {
+            let _ = write!(
+                out,
+                "\n任务 `model` 只能从 escalationLadder 选择（阶梯外路由会被拒绝）：[{}]",
+                rv.routing.escalation_ladder.join(", ")
+            );
+        } else {
+            out.push_str(
+                "\nAI 自动选模已关闭：task_create/task_refactor 传入的 model 会被忽略，执行模型仅按 ladder 决定",
+            );
+        }
         let routes: Vec<&str> = rv
             .available_models
             .iter()
@@ -953,7 +964,12 @@ fn format_task_list_text(
             } else {
                 String::new()
             };
-            let _ = write!(out, "\n可用模型：[{}]{}", routes[..shown].join(", "), extra);
+            let _ = write!(
+                out,
+                "\n宿主可用模型（仅配置参考，不等同允许集合）：[{}]{}",
+                routes[..shown].join(", "),
+                extra
+            );
         }
     }
     out
@@ -1289,6 +1305,93 @@ mod tests {
         assert!(
             list_text.contains("gate-final"),
             "task_list text must include acceptance gates: {list_text}"
+        );
+    }
+
+    /// task_list 是管理者 LLM 唯一的模型白名单提示来源：阶梯约束、宿主目录仅作参考、aiAutoSelect
+    /// 关闭会忽略 per-task model 三段文案必须同时在场（之前合并冲突曾把它们整段丢掉）。
+    #[test]
+    fn task_list_text_explains_routing_whitelist_in_both_auto_select_modes() {
+        use crate::models::{ModelCatalogEntry, ModelRoutingConfig};
+
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": "t-route",
+            "title": "路由白名单",
+            "content": "content",
+            "status": "queued",
+            "project": "/tmp/route-proj",
+            "directory": "/tmp/route-proj",
+            "runMode": "cwd",
+            "needsReview": false,
+            "acknowledged": false,
+            "autoRetries": 0,
+            "questions": [],
+            "createdAt": 1,
+            "updatedAt": 1
+        }))
+        .unwrap();
+        let ladder = vec![
+            "sensenova/deepseek-flash".to_string(),
+            "nvidia-nim/moonshotai/kimi-k3.1-pro".to_string(),
+            "agy-acp/gemini-3-pro".to_string(),
+        ];
+        let catalog: Vec<ModelCatalogEntry> = [
+            ("sensenova/deepseek-flash", "sensenova", "deepseek-flash"),
+            ("nvidia-nim/moonshotai/kimi-k3.1-pro", "nvidia-nim", "moonshotai/kimi-k3.1-pro"),
+            ("agy-acp/gemini-3-pro", "agy-acp", "gemini-3-pro"),
+            ("deepseek-account/deepseek-v4-pro", "deepseek-account", "deepseek-v4-pro"),
+        ]
+        .into_iter()
+        .map(|(route, provider, model)| ModelCatalogEntry {
+            route: route.to_string(),
+            provider: provider.to_string(),
+            model: model.to_string(),
+            name: model.to_string(),
+            provider_name: String::new(),
+        })
+        .collect();
+        let view = |ai_auto_select: bool| RoutingView {
+            routing: ModelRoutingConfig {
+                manager_model: Some("sensenova/deepseek-flash".into()),
+                acceptance_model: Some("agy-acp/gemini-3-pro".into()),
+                ai_auto_select,
+                escalation_ladder: ladder.clone(),
+            },
+            available_models: catalog.clone(),
+            warnings: Vec::new(),
+        };
+
+        // aiAutoSelect=true：阶梯内路线列表 + 阶梯约束 + 宿主目录仅作参考。
+        let tasks = std::slice::from_ref(&task);
+        let on = format_task_list_text(tasks, &[], tasks, Some(&view(true)));
+        let expected_rule = format!(
+            "任务 `model` 只能从 escalationLadder 选择（阶梯外路由会被拒绝）：[{}]",
+            ladder.join(", ")
+        );
+        assert!(on.contains(&expected_rule), "missing ladder rule in task_list text: {on}");
+        let rule_prefix = "阶梯外路由会被拒绝）：[";
+        let rule_start = on.find(rule_prefix).unwrap() + rule_prefix.len();
+        let rule_end = rule_start + on[rule_start..].find(']').unwrap();
+        assert!(
+            !on[rule_start..rule_end].contains("deepseek-account"),
+            "the ladder rule must list ladder routes only: {on}"
+        );
+        assert!(
+            on.contains("宿主可用模型（仅配置参考，不等同允许集合）：["),
+            "host catalog must be labelled reference-only: {on}"
+        );
+        assert!(!on.contains("AI 自动选模已关闭"), "auto-select is on: {on}");
+
+        // aiAutoSelect=false：必须提示 per-task model 会被忽略。
+        let off = format_task_list_text(tasks, &[], tasks, Some(&view(false)));
+        assert!(
+            off.contains("AI 自动选模已关闭：task_create/task_refactor 传入的 model 会被忽略"),
+            "missing auto-select-off warning in task_list text: {off}"
+        );
+        assert!(!off.contains("只能从 escalationLadder 选择"), "off mode uses the off warning: {off}");
+        assert!(
+            off.contains("宿主可用模型（仅配置参考，不等同允许集合）：["),
+            "host catalog must stay labelled reference-only: {off}"
         );
     }
 
