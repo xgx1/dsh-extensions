@@ -9840,6 +9840,17 @@ mod tests {
                 .unwrap()
                 .has_open_blocking_questions()
         );
+        let blocked_task = engine.store.get_task(&tid).unwrap().unwrap();
+        assert_eq!(blocked_task.status, Status::Paused);
+        assert_eq!(blocked_task.pause_source, Some(PauseSource::Engine));
+        assert!(
+            blocked_task
+                .pause_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("外环打回达到上限")),
+            "acceptance outer-loop breaker must persist an explicit reason: {:?}",
+            blocked_task.pause_reason
+        );
 
         // Escape hatch `rerun_acceptance` resumes acceptance, then `pass` with full guide notifies PM (NOT Dev)!
         engine
@@ -10424,6 +10435,17 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .has_open_blocking_questions()
+        );
+        let top_task = engine.store.get_task(&t.id).unwrap().unwrap();
+        assert_eq!(top_task.status, Status::Paused);
+        assert_eq!(top_task.pause_source, Some(PauseSource::Engine));
+        assert!(
+            top_task
+                .pause_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("最高档模型重试上限")),
+            "ladder-top block must persist an explicit reason: {:?}",
+            top_task.pause_reason
         );
     }
 
@@ -11045,6 +11067,162 @@ mod tests {
         assert_eq!(resumed.status, Status::Queued);
         assert_eq!(resumed.pause_source, None);
         assert_eq!(resumed.pause_reason, None);
+    }
+
+    #[tokio::test]
+    async fn manager_upsert_paused_true_requires_reason_even_when_already_paused() {
+        let (dir, _bridge, engine) = make_engine();
+        let proj = dir.path().join("user-pause-keep-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let input = |paused: Option<bool>, reason: Option<&str>| RefactorPlanInput {
+            project: proj_str.clone(),
+            upsert_tasks: vec![TaskUpsertInput {
+                id: Some("pt-user".into()),
+                title: Some("人工暂停任务".into()),
+                content: Some("验证主控无权把人工暂停改判为自动暂停".into()),
+                attachments: None,
+                goal_id: None,
+                batch: None,
+                depends_on: None,
+                run_mode: None,
+                needs_review: None,
+                paused,
+                pause_reason: reason.map(ToString::to_string),
+                model: None,
+                skip_test: Some(true),
+            }],
+            auto_start: Some(false),
+            ..Default::default()
+        };
+
+        engine
+            .refactor_project_plan(input(Some(false), None), None)
+            .await
+            .unwrap();
+        let paused = engine
+            .update_status("pt-user", "pause", Some("手动暂停核实数据"))
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(paused.pause_source, Some(PauseSource::User));
+        let paused_at = paused.paused_at.unwrap();
+
+        // Re-listing an already paused task still demands an explicit reason, so a routine
+        // refactor can never silently reclassify a human's own pause.
+        let err = engine
+            .refactor_project_plan(input(Some(true), None), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("pauseReason"),
+            "unexpected: {}",
+            err.message
+        );
+        let after = engine.store.get_task("pt-user").unwrap().unwrap();
+        assert_eq!(after.status, Status::Paused);
+        assert_eq!(after.pause_source, Some(PauseSource::User));
+        assert_eq!(after.pause_reason.as_deref(), Some("手动暂停核实数据"));
+        assert_eq!(after.paused_at, Some(paused_at));
+
+        // With an explicit reason the manager's own pause decision is attributed to it.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        engine
+            .refactor_project_plan(
+                input(Some(true), Some("等用户确认磁盘清理范围后再继续")),
+                None,
+            )
+            .await
+            .unwrap();
+        let reattributed = engine.store.get_task("pt-user").unwrap().unwrap();
+        assert_eq!(reattributed.status, Status::Paused);
+        assert_eq!(reattributed.pause_source, Some(PauseSource::Manager));
+        assert_eq!(
+            reattributed.pause_reason.as_deref(),
+            Some("等用户确认磁盘清理范围后再继续")
+        );
+        assert!(reattributed.paused_at.unwrap() > paused_at);
+    }
+
+    #[tokio::test]
+    async fn state_snapshot_only_heals_statuses_predating_the_active_turn() {
+        let (dir, _bridge, engine) = make_engine();
+        let proj = dir.path().join("heal-guard-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let t = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("陈旧状态自愈".into()),
+                    content: "验证自愈只针对上一轮遗留状态".into(),
+                    project: proj_str,
+                    run_mode: None,
+                    needs_review: None,
+                    source: None,
+                    start_now: true,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    skip_test: Some(true),
+                    attachments: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let exec_sid = t.exec_session_id.clone().unwrap();
+
+        // 1. A Failed status left over from an earlier turn still heals on a fresh active turn.
+        engine
+            .store
+            .mutate_task(&t.id, |rec| {
+                rec.status = Status::Failed;
+                Ok(())
+            })
+            .unwrap();
+        engine
+            .record_session_event(&exec_sid, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        let healed = engine
+            .state_snapshot()
+            .await
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|x| x.id == t.id)
+            .unwrap();
+        assert_eq!(
+            healed.status,
+            Status::Running,
+            "stale failed status must still heal once a fresh turn is active"
+        );
+
+        // 2. A Failed status produced inside the active turn must not be resurrected by /state.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        engine
+            .store
+            .mutate_task(&t.id, |rec| {
+                rec.status = Status::Failed;
+                Ok(())
+            })
+            .unwrap();
+        let after = engine
+            .state_snapshot()
+            .await
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|x| x.id == t.id)
+            .unwrap();
+        assert_eq!(
+            after.status,
+            Status::Failed,
+            "/state must not reopen a failure recorded inside the active turn"
+        );
     }
 
     #[tokio::test]

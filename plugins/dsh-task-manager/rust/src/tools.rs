@@ -1308,4 +1308,80 @@ mod tests {
         .unwrap_err();
         assert_eq!(bad.code, ErrorCode::InvalidInput);
     }
+
+    #[tokio::test]
+    async fn task_refactor_rejects_reasonless_auto_pause_and_task_list_shows_its_reason() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let engine = TaskManagerEngine::new(
+            store,
+            Arc::new(DummyBridge(AtomicUsize::new(0))),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: None,
+            },
+        );
+        let proj = tmp.path().join("demo").to_string_lossy().to_string();
+
+        // The manager tool itself rejects a pause with no explanation.
+        let err = call(
+            &engine,
+            "task_refactor",
+            json!({
+                "project": proj,
+                "autoStart": false,
+                "upsertTasks": [{ "id": "t-silent", "title": "静默暂停", "content": "等确认", "paused": true }]
+            }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("pauseReason"),
+            "unexpected: {}",
+            err.message
+        );
+
+        let paused = call(
+            &engine,
+            "task_refactor",
+            json!({
+                "project": proj,
+                "autoStart": false,
+                "upsertTasks": [{
+                    "id": "t-paused",
+                    "title": "等用户拍板",
+                    "content": "等确认",
+                    "paused": true,
+                    "pauseReason": "等用户确认是否恢复盘点任务"
+                }]
+            }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        assert_eq!(paused.data["tasks"][0]["pauseSource"], "manager");
+
+        let listed = call(
+            &engine,
+            "task_list",
+            json!({ "project": proj, "status": "paused" }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        let text = listed.data["text"].as_str().unwrap();
+        assert!(
+            text.contains("（暂停原因：等用户确认是否恢复盘点任务）"),
+            "task_list text must surface the pause reason: {text}"
+        );
+        assert!(
+            !text.contains("t-silent"),
+            "a rejected reasonless pause must leave no task behind: {text}"
+        );
+    }
 }
