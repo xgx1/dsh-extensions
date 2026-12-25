@@ -72,7 +72,11 @@ function jsonResponse(res: ServerResponse, status: number, body: unknown): void 
 function renderGuidance(config: ContextGroupsConfig): string {
   const lines = [
     '## Context groups',
-    'Grouped skills and MCP servers stay hidden until their group is loaded. Before using a hidden skill or MCP server, call `load_group` with one or more group ids. Load only groups needed for the current task; already loaded groups are idempotent.',
+    'Skills and MCP servers in the groups below stay hidden until their group is loaded. Loading is cheap and idempotent, so load proactively instead of working without the right skills or tools:',
+    '- At the start of every task, and again whenever the work moves into another domain, compare the request with every group description and call `load_group` once with all matching group ids.',
+    '- When unsure whether a group applies, load it: an unneeded group costs a few catalog lines, a missing one means working without its skills and MCP tools.',
+    '- After loading, read the skill catalog on the next step and use the matching skill instead of improvising.',
+    '- Do not conclude that a skill or MCP tool is unavailable until the group whose description covers it is loaded.',
   ]
   for (const group of config.groups) {
     const parts: string[] = []
@@ -170,6 +174,7 @@ export function apply(ctx: Context, pluginConfig: PluginConfig = {}): void {
     lines.push(`Loaded groups: ${ids.join(', ')}`)
     if (already.size > 0) lines.push(`Already loaded: ${[...already].join(', ')}`)
     lines.push('Grouped skills from these groups are now eligible for the session skill catalog (catalog updates apply on the next step).')
+    lines.push('Next: open the matching skill from the updated catalog before acting, and call load_group again whenever the task reaches another group\'s domain.')
     if (outcomes.length === 0) {
       if (selected.every(group => group.mcp.length === 0)) lines.push('MCP servers: none in these groups')
       else lines.push('MCP servers: all already connected')
@@ -184,7 +189,7 @@ export function apply(ctx: Context, pluginConfig: PluginConfig = {}): void {
 
   const tool = defineTool({
     name: 'load_group',
-    description: 'Load one or more context groups. Loading a group reveals its grouped skills in the session skill catalog on the next step and connects its MCP servers. Call this before using a grouped skill or MCP server; repeating an already loaded group is safe.',
+    description: 'Load one or more context groups: reveals their skills in the session skill catalog on the next step and connects their MCP servers. Call it at the start of a task and whenever the task enters another domain, passing every group whose description matches; when in doubt, include the group. Repeating an already loaded group is harmless.',
     guidance: {
       section: 'context-groups',
       order: 'MCP_SERVERS',

@@ -1,6 +1,6 @@
 # dsh-context-groups
 
-把 `~/.dsh/skills/` 的技能与 MCP 连接按命名组收起来：默认只把组目录和描述交给模型，调用 `load_group` 后才放出该组技能目录并挂载该组 MCP。侧边栏同时提供只读的分组清单面板。
+把 `~/.dsh/skills/` 的技能与 MCP 连接按命名组收起来：默认只把组目录和描述交给模型，调用 `load_group` 后才放出该组技能目录并挂载该组 MCP。每个会话的右侧栏提供只读的分组清单页。
 
 分组只作用于 `~/.dsh/skills`（`user-dsh` 源）。项目级 `.dsh/skills`、`.agents/skills`、bundled/runtime 与插件提供的技能不参与分组，始终保持可见。
 
@@ -54,7 +54,8 @@ url = "http://127.0.0.1:8000/mcp"
 
 ## 浏览器面板
 
-- 侧边栏 icon（id `context-groups`，order 16）与主区域只读清单。
+- 跟随会话：注册右侧栏页类型 `contextGroups`（id `dsh-context-groups/panel`），从会话 header 的分组按钮或右侧栏引导页打开；不再占用左侧栏面板列表。
+- 提示词鼓励模型主动加载：每个任务开头、任务换领域时对照组描述一次性加载所有匹配组，拿不准就加载。
 - 显示组名、id、描述、技能成员、来源根、MCP 状态与当前会话是否已加载。
 - 每 3 秒轮询 `GET /plugins/dsh-context-groups/state?sessionId=...`；不提供任何加载/修改操作。
 - 宿主插件没有当前会话状态时面板仍显示配置目录，并明确提示已加载状态可能为未加载。

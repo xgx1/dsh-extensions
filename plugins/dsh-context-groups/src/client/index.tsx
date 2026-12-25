@@ -1,15 +1,19 @@
 /**
- * Read-only Context Groups browser panel.
- *
- * Mounts a main inventory panel and a sidebar icon. State comes only from the
- * host plugin's GET route; this half never loads groups or changes config.
+ * Read-only Context Groups browser panel, shown as a page in each Session's
+ * right sidebar.
+*
+ * Registers a right-sidebar page type (opened from the sidebar guide or the
+ * Session header button). State comes only from the host plugin's GET route;
+ * this half never loads groups or changes config.
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
 import { STATE_ROUTE, type GroupStateResponse, type GroupView, type McpStatus } from '../protocol.ts'
 import { installStyles } from './styles.ts'
 
-const PANEL_ID = 'context-groups'
-const PANEL_ORDER = 16
+const TAB_ID = 'dsh-context-groups/panel'
+const TAB_KIND = 'contextGroups'
+const HEADER_ID = 'context-groups'
+const TITLE = '上下文分组'
 const POLL_MS = 3000
 
 interface Observable<T> {
@@ -39,6 +43,21 @@ interface ClientContext {
   effect(factory: () => void | (() => void), label?: string): void
   slots: Slots
   uiSession?: UiSessionAccess
+  sidebarRight: { openTab(kind: string): void }
+  sidebarRightTabs: {
+    register(definition: {
+      readonly id: string
+      readonly kind: string
+      readonly title: () => string
+      readonly guide?: readonly {
+        readonly id: string
+        readonly order: number
+        readonly title: () => string
+        readonly description?: () => string
+        readonly icon?: ComponentType<{ size?: number }>
+      }[]
+    }): () => void
+  }
 }
 
 const MCP_LABELS: Record<McpStatus, string> = {
@@ -204,7 +223,7 @@ function ContextGroupsPanel({ current }: { current?: Observable<SessionBinding> 
       <div className="cg-inner">
         <header className="cg-head">
           <div>
-            <h1 className="cg-title">上下文分组</h1>
+            <h1 className="cg-title">{TITLE}</h1>
             <p className="cg-sub">按需加载的技能组与 MCP 连接；本面板只读，加载由模型调用 load_group 完成。</p>
           </div>
           <div className="cg-head-actions">
@@ -277,7 +296,15 @@ function ContextGroupsIcon({ size = 18 }: { size?: number }) {
   )
 }
 
-export const inject = ['slots', 'uiSession'] as const
+function HeaderButton({ onOpen }: { onOpen: () => void }) {
+  return (
+    <button type="button" className="cg-header-btn" aria-label={TITLE} title={TITLE} onClick={onOpen}>
+      <ContextGroupsIcon size={16} />
+    </button>
+  )
+}
+
+export const inject = ['slots', 'uiSession', 'sidebarRight', 'sidebarRightTabs'] as const
 
 function seated(ctx: ClientContext, slot: string, field: 'id' | 'key', value: string): boolean {
   try {
@@ -292,16 +319,30 @@ function seated(ctx: ClientContext, slot: string, field: 'id' | 'key', value: st
 export function apply(ctx: ClientContext): void {
   const current = ctx.uiSession?.adapter?.current
   ctx.effect(() => installStyles(), 'dsh-context-groups: styles')
-  if (!seated(ctx, 'main', 'key', PANEL_ID)) {
-    ctx.slots.inject('main', () => ctx.slots.register(
-      { name: 'main', key: PANEL_ID },
+  if (!seated(ctx, 'sidebar.right.pane.tab', 'key', TAB_ID)) {
+    ctx.effect(() => ctx.sidebarRightTabs.register({
+      id: TAB_ID,
+      kind: TAB_KIND,
+      title: () => TITLE,
+      guide: [{
+        id: 'context-groups',
+        order: 60,
+        title: () => TITLE,
+        description: () => '本会话已加载的技能组与 MCP 连接',
+        icon: ContextGroupsIcon,
+      }],
+    }), 'dsh-context-groups: tab type')
+    ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register(
+      { name: 'sidebar.right.pane.tab', key: TAB_ID },
       () => <ContextGroupsPanel current={current} />,
     ))
   }
-  if (!seated(ctx, 'sidebar.panellist', 'id', PANEL_ID)) {
-    ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
-      { name: 'sidebar.panellist', id: PANEL_ID, order: PANEL_ORDER, label: '上下文分组' },
-      props => <ContextGroupsIcon size={props?.size} />,
+  if (!seated(ctx, 'conversation.session.header.utilities', 'id', HEADER_ID)) {
+    const openPanel = (): void => { ctx.sidebarRight.openTab(TAB_KIND) }
+    ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register(
+      // Left of the schedule reminder (-5) and the overflow menu (0).
+      { name: 'conversation.session.header.utilities', id: HEADER_ID, order: -6 },
+      () => <HeaderButton onOpen={openPanel} />,
     ))
   }
 }

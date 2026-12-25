@@ -18,7 +18,7 @@ const CSS = [
   '  --cg-warning:var(--md-sys-color-warning,light-dark(#87520d,#ffb86c));',
   '  --cg-error:var(--md-sys-color-error,light-dark(#b71f29,#ffb3ae));',
   '  container-type:inline-size;box-sizing:border-box;height:100%;overflow-y:auto;',
-  '  padding:14px 20px 28px;color:var(--cg-on-surface);font-size:14px;line-height:1.5;',
+  '  padding:12px 14px 24px;color:var(--cg-on-surface);font-size:14px;line-height:1.5;',
   '}',
   '.cg-root *{box-sizing:border-box}',
   '.cg-inner{max-width:1280px;margin:0 auto}',
@@ -71,7 +71,12 @@ const CSS = [
   '.cg-footer{display:flex;flex-wrap:wrap;gap:6px 12px;margin-top:14px;color:var(--cg-on-subtle);font-size:11.5px}',
   '.cg-footer-path{font-family:var(--cg-mono);overflow-wrap:anywhere}',
   '.cg-loading{padding:28px 4px;color:var(--cg-on-subtle);font-size:13px}',
-  '@media (max-width:620px){.cg-root{padding:12px 12px 24px}.cg-grid{grid-template-columns:1fr}.cg-head-actions{margin-left:0}}',
+  // The panel lives in the right sidebar, so it adapts to its own width, not the viewport's.
+  '@container (max-width:620px){.cg-inner{padding:0}.cg-grid{grid-template-columns:1fr}.cg-title{font-size:17px}}',
+  '@container (max-width:420px){.cg-head-actions{margin-left:0}}',
+  '.cg-header-btn{display:inline-flex;flex:none;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:28px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}',
+  '.cg-header-btn:focus-visible{color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-interactive-bg-hover)}',
+  '@media (hover:hover){.cg-header-btn:hover{color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-interactive-bg-hover)}}',
   '@media (prefers-reduced-motion:reduce){.cg-root *{scroll-behavior:auto}}',
 ].join('\n')
 
