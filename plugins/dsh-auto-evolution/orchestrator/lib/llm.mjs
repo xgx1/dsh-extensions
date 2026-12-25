@@ -41,7 +41,7 @@ export class LlmClient {
     this.store = store
     this.stats = stats || store?.data?.stats || { llmCalls: 0, llmOk: 0, llmFailed: 0, inFlight: 0, maxInFlight: 0, promptTokens: 0, completionTokens: 0 }
     this.endpoint = String(endpoint || process.env.DSH_AUTO_EVOLUTION_ENDPOINT || 'http://127.0.0.1:10003/v1').replace(/\/+$/, '')
-    this.model = model || process.env.DSH_AUTO_EVOLUTION_MODEL || 'auto'
+    this.model = model || process.env.DSH_AUTO_EVOLUTION_MODEL || 'auto-bg'
     this.apiKey = apiKey || process.env.DSH_AUTO_EVOLUTION_API_KEY || ''
     this.timeoutMs = timeoutMs
     this.maxTokens = maxTokens

@@ -36,7 +36,7 @@ function loadConfig(stateDir) {
     drawingRequireMetadata: fileCfg.drawingRequireMetadata !== false,
     drawingPerViewItems: Number(fileCfg.drawingPerViewItems || 5),
     drawingSkillsPerAspect: Number(fileCfg.drawingSkillsPerAspect ?? 1),
-    publishMaxPerNight: Number(fileCfg.publishMaxPerNight ?? 10),
+    publishMaxPerNight: Number(fileCfg.publishMaxPerNight ?? 0),
     minSkillQuality: Number(fileCfg.minSkillQuality ?? 60),
     dedupeSimilarity: Number(fileCfg.dedupeSimilarity ?? 0.35),
     llmTimeoutMs: Number(fileCfg.llmTimeoutMs || process.env.DSH_AUTO_EVOLUTION_LLM_TIMEOUT_MS || 240000),

@@ -97,3 +97,12 @@
 	path = skills/hermes-skill-evolution
 	url = https://github.com/xgx1/hermes-agent-self-evolution.git
 	branch = main
+[submodule "vendor/dsh-context"]
+	path = vendor/dsh-context
+	url = https://github.com/bowenliang123/dsh-context.git
+[submodule "vendor/dsh-ego-browser"]
+	path = vendor/dsh-ego-browser
+	url = https://github.com/omdsh-dev/dsh-ego-browser.git
+[submodule "vendor/dsh-openviking-enhance"]
+	path = vendor/dsh-openviking-enhance
+	url = https://github.com/A2chitect/dsh-openviking-enhance.git

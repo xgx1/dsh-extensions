@@ -170,7 +170,7 @@ export function createSkillWriter({ stateDir, home = os.homedir(), runDir = null
     const cand = { name, description, _d: tokenSet(description), _n: nameTokens(name) }
     let best = { score: 0, name: null }
     for (const it of loadCorpus()) {
-      if (it.name === name) continue
+      if (it.name === name) return { score: 1.0, name: it.name }
       const score = skillSimilarity(cand, it)
       if (score > best.score) best = { score, name: it.name }
     }
