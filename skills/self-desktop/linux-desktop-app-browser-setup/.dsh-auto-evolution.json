@@ -1,0 +1,23 @@
+{
+  "generatedBy": "dsh-auto-evolution",
+  "name": "linux-desktop-app-browser-setup",
+  "requestedName": "linux-desktop-app-browser-setup",
+  "description": "桌面客户端（微信/QQ）、文件选择器门户、文件管理器与浏览器的选型、配置与验收清单。",
+  "scope": "generic",
+  "projectPath": null,
+  "fallback": null,
+  "line": "memory",
+  "source": "user/memories/preferences/赵世宇/桌面应用与文件管理器.md",
+  "hash": "a30dffa2838da44fc1c974ae6dd0f729ed25579540b6596cfd156fa32e2b5a15",
+  "quality": 95,
+  "qualityNotes": [
+    "body-good",
+    "has-scenario",
+    "has-steps",
+    "has-checks",
+    "desc-ok",
+    "name-kebab"
+  ],
+  "createdAt": "2026-12-16T14:01:26.979Z",
+  "publishedAt": "2026-12-16T14:01:27.962Z"
+}

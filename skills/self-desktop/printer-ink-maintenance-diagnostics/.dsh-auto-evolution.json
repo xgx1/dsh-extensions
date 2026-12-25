@@ -1,0 +1,23 @@
+{
+  "generatedBy": "dsh-auto-evolution",
+  "name": "printer-ink-maintenance-diagnostics",
+  "requestedName": "printer-ink-maintenance-diagnostics",
+  "description": "喷墨打印机黑字发灰/发绿、黑白空白、报错灯闪时的故障判定、清洗维护步骤与纸面验收清单。",
+  "scope": "generic",
+  "projectPath": null,
+  "fallback": null,
+  "line": "memory",
+  "source": "user/memories/preferences/赵世宇/打印与墨水维护.md",
+  "hash": "f1bd324b838d6d6c804da9de7ae13a714af1810e5cc0deb20dec317d9bcad52f",
+  "quality": 95,
+  "qualityNotes": [
+    "body-good",
+    "has-scenario",
+    "has-steps",
+    "has-checks",
+    "desc-ok",
+    "name-kebab"
+  ],
+  "createdAt": "2026-12-16T14:01:27.190Z",
+  "publishedAt": "2026-12-16T14:01:27.968Z"
+}
