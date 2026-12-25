@@ -1,6 +1,6 @@
 # dsh-llm-retry-schedule
 
-DSH 宿主插件：**可配置的模型请求重试预算**（重试次数 + 每次重试等多久），挂在 agent loop 的 `agent/request-error` 恢复扩展点上，用 `prepend: true` 抢在官方 `@deepseek-ai/dsh-llm-retry` 之前接管失败请求。纯 profile-bundle 覆盖层，**零官方源码修改**，也不禁用官方任何一行——官方 `llm-retry` 仍挂载在下面，接住本插件让出去的一切。
+DSH 宿主插件：**可配置的模型请求重试预算**（重试次数 + 每次重试等多久），挂在 agent loop 的 `agent/request-finish` 恢复扩展点上，用 `prepend: true` 抢在官方 `@deepseek-ai/dsh-llm-retry` 之前接管失败请求。纯 profile-bundle 覆盖层，**零官方源码修改**，也不禁用官方任何一行——官方 `llm-retry` 仍挂载在下面，接住本插件让出去的一切。
 
 核心配置校验、规范 `policyKey` 编码、阶梯/抖动延迟计算、`Retry-After` 上限裁剪及按 `(sessionId, provider)` 隔离的重试状态机全部实现在 Rust 核心（`rust/`，`dsh-llm-retry-schedule-core`，stdio NDJSON 侧车进程）；TypeScript 层（`src/core.ts`、`src/index.ts`）仅保留 DSH Cordis 生命周期边界、可取消等待与会话事件写入。
 
@@ -25,7 +25,7 @@ DSH 宿主插件：**可配置的模型请求重试预算**（重试次数 + 每
 
 - `rust/`（`dsh-llm-retry-schedule-core`）：Rust 2024 核心引擎与 1 MiB 有界 stdio NDJSON 协议循环，独占配置校验、`policyKey`、`compute_delay_ms`、`RetryEngine` 状态机与 `llm/retry` / `llm/retry-started` 载荷构建。
 - `src/core.ts`：加固版 stdio NDJSON 客户端（`RetryCoreClient`），管理子进程生命周期、单 `stdin.once('error')`、超时、崩溃重拉与策略重放、优雅 `close -> SIGTERM -> SIGKILL` 关闭，并支持 `CARGO_TARGET_DIR` 与 Windows `.exe`。
-- `src/index.ts`：薄 Cordis 插件入口（`async apply`），加载时调用 Rust `configure` 校验策略，在单一 `ctx.effect` 内管理 `agent/request-error`（`prepend: true`）、`session/event`、`session/disposed` 监听与侧车关闭。
+- `src/index.ts`：薄 Cordis 插件入口（`async apply`），加载时调用 Rust `configure` 校验策略，在单一 `ctx.effect` 内管理 `agent/request-finish`（`prepend: true`）、`session/event`、`session/disposed` 监听与侧车关闭。
 
 ## 默认策略
 
@@ -40,7 +40,7 @@ DSH 宿主插件：**可配置的模型请求重试预算**（重试次数 + 每
 
 ## 机制
 
-- 监听 `agent/request-error`（waterfall），注册时 `prepend: true` → 是链上**最外层**监听器，先于官方 `llm-retry` 拿到失败。
+- 监听 `agent/request-finish`（waterfall），注册时 `prepend: true` → 是链上**最外层**监听器，先于官方 `llm-retry` 拿到失败。`reason.kind` 不是 `error` / `aborted` 的正常结束直接交给下游，不查询重试核心。
 - 归属本插件的失败：**durable 先行**——由 Rust 核心产出 `llm/retry` 与 `llm/retry-started` 载荷，TS 先写 `llm/retry` 会话事件（含 `retryId / retry / maxRetries / delayMs / failure`），再做可被取消的等待，等完复检 `fusedSignal.aborted` 并写 `llm/retry-started`，然后返回 `{ kind: 'retry' }`。事件形状与官方完全一致，Web Chat 的「模型重试」行照旧渲染。
 - 让出（调用 `next()`）的三种情况：失败码不在有效集合里；本 step 的重试预算用尽；provider 路由配了 `mode: 'always'`（先让官方策略表态，它不要才由本插件接手——这样上下文溢出压缩、图片卸载恢复仍归它们各自的 owner）。
 - **计数作用域**：Rust 核心按 `(sessionId, provider)` 独立计数（`HashMap`，无 JS 原型键风险）；只在 `step/start`、`step/end`、`turn/end` 或 `session/disposed` 归零。

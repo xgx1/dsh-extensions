@@ -35,6 +35,8 @@
     "@deepseek-ai/dsh-llm": "link:../../../deepseek-harness/packages/llm/llm",
     "@deepseek-ai/dsh-llm-retry": "link:../../../deepseek-harness/packages/llm/llm-retry",
     "@deepseek-ai/dsh-session": "link:../../../deepseek-harness/packages/core/session",
+    "@deepseek-ai/dsh-session-store": "link:../../../deepseek-harness/packages/core/session-store",
+    "@deepseek-ai/dsh-session-data-persisted": "link:../../../deepseek-harness/packages/session/session-data-persisted",
     "@deepseek-ai/dsh-session-projection": "link:../../../deepseek-harness/packages/session/session-projection",
     "@deepseek-ai/dsh-system-prompt": "link:../../../deepseek-harness/packages/core/system-prompt",
     "@deepseek-ai/dsh-tool-registry-native": "link:../../../deepseek-harness/packages/core/tool-registry-native",

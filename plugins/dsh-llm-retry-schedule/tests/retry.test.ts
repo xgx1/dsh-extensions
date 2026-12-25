@@ -64,7 +64,7 @@ async function makeHarness(options: HarnessOptions = {}) {
   }
   await apply(ctx as never, (options.config ?? {}) as never, { sleep, random: () => 0.5 } as never)
 
-  const requestError = listeners.get('agent/request-error')!
+  const requestFinish = listeners.get('agent/request-finish')!
   const sessionEvent = listeners.get('session/event')!
   const sessionDisposed = listeners.get('session/disposed')!
   const next = vi.fn(async () => undefined as never)
@@ -83,23 +83,32 @@ async function makeHarness(options: HarnessOptions = {}) {
     sleep,
     listeners,
     listenerOptions,
-    retry: (overrides: Record<string, unknown> = {}) => requestError({
-      agent: { session },
-      turn: 1,
-      step: 1,
-      provider: 'test-provider',
-      failure: { message: 'boom', code: 'SERVER' },
-      retryPolicy: {
-        mode: 'normal',
-        maxRetries: 5,
-        retryableCodes: ['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'QUOTA'],
-        initialDelayMs: 500,
-        maxDelayMs: 10_000,
-        jitterRatio: 0.1,
-      },
-      signal: new AbortController().signal,
-      ...overrides,
-    }, next),
+    retry: (overrides: Record<string, unknown> = {}) => {
+      const {
+        provider = 'test-provider',
+        failure = { message: 'boom', code: 'SERVER' },
+        reason,
+        config,
+        ...rest
+      } = overrides
+      return requestFinish({
+        agent: { session },
+        turn: 1,
+        step: 1,
+        config: { provider, model: 'test-model', ...config as Record<string, unknown> },
+        reason: reason ?? { kind: 'error', failure },
+        retryPolicy: {
+          mode: 'normal',
+          maxRetries: 5,
+          retryableCodes: ['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'QUOTA'],
+          initialDelayMs: 500,
+          maxDelayMs: 10_000,
+          jitterRatio: 0.1,
+        },
+        signal: new AbortController().signal,
+        ...rest,
+      }, next)
+    },
     sessionEvent: (event: Record<string, unknown>, target: FakeSession = session) => sessionEvent(target, event),
     sessionDisposed: (target: FakeSession = session) => sessionDisposed(target),
     dispose,
@@ -137,7 +146,15 @@ describe('llm-retry-schedule plugin (real Rust core)', () => {
     const h = await makeHarness()
     expect(name).toBe('llm-retry-schedule')
     expect(inject).toEqual(['agents', 'sessions'])
-    expect(h.listenerOptions.get('agent/request-error')).toEqual({ prepend: true })
+    expect(h.listenerOptions.get('agent/request-finish')).toEqual({ prepend: true })
+  })
+
+  it('delegates a normal finish without consulting the retry core', async () => {
+    const h = await makeHarness()
+    await expect(h.retry({ reason: { kind: 'stop' } })).resolves.toBeUndefined()
+    expect(h.next).toHaveBeenCalledTimes(1)
+    expect(h.appended).toHaveLength(0)
+    expect(h.waits).toHaveLength(0)
   })
 
   it('rejects invalid config at apply time without registering listeners', async () => {

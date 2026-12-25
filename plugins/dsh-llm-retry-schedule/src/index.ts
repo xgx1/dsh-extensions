@@ -5,7 +5,7 @@
  * The Rust core owns 100% of schedule validation, canonical policy-key
  * computation, tiered delay/jitter math, Retry-After capping, effective
  * retryable-code resolution, and per-session/per-provider retry state.
- * This module owns only Cordis plugin wiring: `agent/request-error` waterfall
+ * This module owns only Cordis plugin wiring: `agent/request-finish` waterfall
  * registration (`prepend: true`), downstream `next()` delegation, cancellable
  * waits, durable `llm/retry` / `llm/retry-started` session appends, and
  * lifecycle/session-reset cleanup inside one `ctx.effect`.
@@ -14,8 +14,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, RequestErrorAction } from '@deepseek-ai/dsh-agent'
-import type { LlmFailure, ResolvedRetryPolicy } from '@deepseek-ai/dsh-llm'
+import type { RequestFinishAction, RequestFinishPayload } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-llm-retry/types'
 import type {} from '@deepseek-ai/dsh-session'
 import {
@@ -59,17 +58,6 @@ export interface RetryInternals {
   coreOptions?: RetryCoreClientOptions
 }
 
-/** The `agent/request-error` payload this plugin reads. */
-interface RequestErrorPayload {
-  agent: Agent
-  turn: number
-  step: number
-  provider: string
-  failure: LlmFailure
-  retryPolicy: ResolvedRetryPolicy | undefined
-  signal: AbortSignal
-}
-
 /** Events whose arrival closes the retry series of the step they belong to. */
 const SERIES_END_EVENTS: ReadonlySet<string> = new Set(['step/start', 'step/end', 'turn/end'])
 
@@ -93,10 +81,10 @@ export function cancellableDelay(delayMs: number, signal: AbortSignal): Promise<
 }
 
 type DownstreamOutcome =
-  | { readonly type: 'decision'; readonly decision: RequestErrorAction }
+  | { readonly type: 'decision'; readonly decision: RequestFinishAction }
   | { readonly type: 'error'; readonly error: unknown }
 
-async function settleDownstream(next: () => Promise<RequestErrorAction>): Promise<DownstreamOutcome> {
+async function settleDownstream(next: () => Promise<RequestFinishAction>): Promise<DownstreamOutcome> {
   try {
     return { type: 'decision', decision: await next() }
   } catch (error: unknown) {
@@ -138,18 +126,22 @@ export async function apply(
   const random = internals.random ?? Math.random
   const sleep = internals.sleep ?? cancellableDelay
   const lifetime = new AbortController()
-  const active = new Set<Promise<RequestErrorAction>>()
+  const active = new Set<Promise<RequestFinishAction>>()
 
-  function track(operation: Promise<RequestErrorAction>): Promise<RequestErrorAction> {
+  function track(operation: Promise<RequestFinishAction>): Promise<RequestFinishAction> {
     const tracked = operation.finally(() => active.delete(tracked))
     active.add(tracked)
     return tracked
   }
 
   async function recover(
-    { agent, turn, step, provider, failure, retryPolicy, signal }: RequestErrorPayload,
-    next: () => Promise<RequestErrorAction>,
-  ): Promise<RequestErrorAction> {
+    payload: RequestFinishPayload,
+    next: () => Promise<RequestFinishAction>,
+  ): Promise<RequestFinishAction> {
+    const { agent, turn, step, config, reason, retryPolicy, signal } = payload
+    if (reason.kind !== 'error' && reason.kind !== 'aborted') return next()
+    const { failure } = reason
+    const provider = config.provider
     const fusedSignal = AbortSignal.any([signal, lifetime.signal])
     if (fusedSignal.aborted) return
 
@@ -206,11 +198,11 @@ export async function apply(
   }
 
   ctx.effect(() => {
-    const disposeListener = ctx.on('agent/request-error', (
-      payload: RequestErrorPayload,
-      next: () => Promise<RequestErrorAction>,
+    const disposeListener = ctx.on('agent/request-finish', (
+      payload: RequestFinishPayload,
+      next: () => Promise<RequestFinishAction>,
     ) => {
-      if (lifetime.signal.aborted) return Promise.resolve<RequestErrorAction>(undefined)
+      if (lifetime.signal.aborted) return Promise.resolve<RequestFinishAction>(undefined)
       return track(recover(payload, next))
     }, { prepend: true })
 

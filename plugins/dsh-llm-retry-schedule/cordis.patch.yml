@@ -1,7 +1,7 @@
 # dsh-llm-retry-schedule bundle patch: inserts one row into whatever profile
 # selects this bundle.
 #
-# The row registers itself on the `agent/request-error` waterfall with
+# The row registers itself on the `agent/request-finish` waterfall with
 # `prepend: true`, so it owns transient model-request failures before the
 # shipped `llm-retry` row does; that row stays mounted and keeps every failure
 # this one declines (a code outside the effective set, an exhausted budget, or
