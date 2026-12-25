@@ -696,6 +696,7 @@ mod tests {
             id: id.into(),
             title: format!("Task {id}"),
             content: "do work".into(),
+            attachments: Vec::new(),
             status,
             project: "/p".into(),
             directory: "/p".into(),

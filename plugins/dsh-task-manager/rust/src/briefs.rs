@@ -495,6 +495,7 @@ mod tests {
             id: "task-12345678".into(),
             title: "修复编译错误".into(),
             content: "清理 clippy 告警并通过全部单测".into(),
+            attachments: Vec::new(),
             status: Status::Running,
             project: "/repo/demo".into(),
             directory: "/state/worktrees/task1234".into(),

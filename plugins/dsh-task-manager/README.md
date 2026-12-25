@@ -8,11 +8,11 @@ DSH Web GUI 统一任务台：**薄 TypeScript 边界负责 DSH Cordis 交互与
 
 ```
 DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
-  src/index.ts        -- RPC req/res ->  main.rs / rpc.rs   11 条 RPC 方法
-  src/tools-entry.ts  -- tool.call   ->  tools.rs           7 个角色鉴权工具
+  src/index.ts        -- RPC req/res ->  main.rs / rpc.rs   12 条 RPC 方法
+  src/tools-entry.ts  -- tool.call   ->  tools.rs           8 个角色鉴权工具
   src/host-bridge.ts  <- host_req    --  orchestrator.rs    两层路由/重构/自动链式调度/模型升级/续跑
                                          graph.rs           纯 DAG 校验/级联暂停/软硬验收门禁
-  src/client/         -- 15 HTTP API ->  http.rs            15 条 /plugins/... 路由
+  src/client/         -- HTTP API     ->  http.rs            13 条 Rust 路由 + 2 条 TS 附件流式路由
                                          store.rs           SQLite WAL STRICT (v2 + project_graphs)
 ```
 
@@ -26,22 +26,47 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
 |---|---|---|
 | `task_dispatch` | `global`, `general` | 路由给项目管理器并创建/复用卡片 |
 | `task_create` | `project`, `general` | 在指定项目创建卡片（支持 `goalId`/`batch`/`dependsOn`/`model`） |
-| `task_refactor` | `project`, `general` | 跨批次原子重构项目目标圈、验收圈、任务去重合并与插队重排；评审型验收圈（`skipAcceptance: true`）用 `reviewBrief` 写清「要阅读哪些内容（`readingList`）」与「验收通过标准（`passCriteria`）」 |
+| `task_refactor` | `project`, `general` | 跨批次原子重构项目目标圈、验收圈、任务去重合并与插队重排 |
 | `task_start` | `project`, `general` | 启动或唤醒全功能执行会话（`cwd` / 并发自动 `worktree`，零自动 merge） |
 | `task_question` | `global`, `project`, `exec`, `general` | 向卡片挂问题与推荐答案（支持 `blocking: true` 级联暂停下游） |
 | `task_report` | `exec`, `project`, `general` | 开发提交执行汇报（自动交由更高一档模型的独立测试会话）；测试会话传 `verdict: "pass" \| "reject"` 放行下游或打回开发（内环上限 3 轮） |
-| `task_acceptance_submit` | `exec`, `project`, `general` | 验收圈独立验收会话提交逐模块冒烟裁决：`pass` 硬校验必填人工测试文档（`readingList` 阅读清单 / `passCriteria` 验收通过标准 / `launch` 启动命令 / `deviceNotes` 设备说明 / `features` 功能点清单 / `changedFiles` / `notDone`）并直通人工验收面板，`reject` 打回测试会话补复现用例再返工开发（外环上限 2 轮） |
+| `task_acceptance_submit` | `exec`, `project`, `general` | 验收圈独立验收会话提交逐模块冒烟裁决：`pass` 硬校验必填人工测试文档（`launch` 启动命令 / `deviceNotes` 设备说明 / `features` 功能点清单 / `changedFiles` / `notDone`）并直通人工验收面板，`reject` 打回测试会话补复现用例再返工开发（外环上限 2 轮） |
 | `task_list` | 全部角色 | 查询任务清单、项目编排图、模型路由配置与管理器注册表 |
 
-## 15 条 HTTP 路由（`/plugins/dsh-task-manager`）
+## 12 条 HTTP 路由（`/plugins/dsh-task-manager`）
 
 - `GET /state`、`GET /context`
 - `POST /dispatch`、`POST /tasks`、`POST /start`、`POST /answer`、`POST /status`
-- `POST /resume-paused`（一键恢复全部暂停任务：级联解除阻塞下游并继续原会话流程，返回 resumed/failed 明细）
-- `POST /retry-failed`（一键重试全部失败任务：按项目筛选依次重新执行，返回 retried/failed 明细）
 - `POST /graph/action`（定稿/取消定稿、暂停/恢复、启动目标、验收/打回升级返工、请求重构）
 - `GET|PUT /routing`（管理器推荐模型、AI 自动选模开关、返工升级阶梯与实时模型目录）
 - `GET|PUT /sidebar-done`、`POST /trigger`、`POST /reconcile`
+
+### 任务附件（图片 / 视频 / 文件）
+
+另注册 2 条 TS 宿主侧二进制路由（不进 Rust `http.routes`，绕过现有 JSON 512 KiB 上限与纯字符串通道）：
+
+- `POST /plugins/dsh-task-manager/attachments/upload?name=<encoded>&kind=image|file`
+  - `kind=image`：读取上限 `min(imageLimits.maxImageBytes, imageLimits.maxMessageImageBytes)`（默认 50 MiB），只接受 `image/png|jpeg|webp|gif` 四种栅格图，超限返回 `413 { code: 'IMAGE_TOO_LARGE' }`，坏类型返回 `415 { code: 'UNSUPPORTED_IMAGE_TYPE' }`；写入 `ctx.attachments.saveImages`（归一化 + 内容寻址），返回 `{ kind: 'image', attachment: ImageAttachmentRef }`。
+  - `kind=file`：视频及任意文件逐 chunk 流式写入 `ctx.attachments.saveFileStream`（不缓冲、不落临时文件、不设大小上限），返回 `{ kind: 'file', attachment: FileAttachmentRef }`；客户端中断时通过 `AbortController` 中止写入。
+- `GET|HEAD /plugins/dsh-task-manager/attachment?taskId=<taskId>&id=<attachmentId>`
+  - 先用 Rust RPC `task.attachment_ref { taskId, attachmentId }` 校验附件确实登记在该任务上（不存在/不属于该任务返回 404），不接受任意路径或任意 id。
+  - 图片：`ctx.attachments.readImage` 返回原图字节，`Content-Type` 取 `mediaType`，`Cache-Control: private, max-age=31536000, immutable`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: sandbox; default-src 'none'`。
+  - 文件/视频：`ctx.attachments.fileHostPath` 取宿主绝对路径并 `fs.stat` 校验大小 == `ref.bytes`；支持单段 `Range: bytes=a-b`（206 + `Content-Range`/`Accept-Ranges`/`Content-Length`），不合规区间返回 416；无 Range 返回 200 完整流；用 `createReadStream` + `pipe(res)` 流式输出，不整文件入内存；MIME 按扩展名映射（mp4/webm/mov/mkv/avi/m4v/ogv 等，其余 `application/octet-stream`）；`HEAD` 只回头部（含 Range 时的 206 头）。
+  - 其它方法 405（`Allow: GET, HEAD`）；缺参数 400；附件服务未装配 503；失败响应统一 `{ error, code }` 且 `Cache-Control: no-store`。
+
+任务记录（`TaskRecord.attachments`，serde default，旧任务透明）只保存引用：`image` 为 `{ attachmentId, mediaType, bytes, width, height, name? }`，`file/video` 为 `{ attachmentId, name, bytes }`，每项带 `addedAt`，`kind` 为 `"image" | "file"`。单任务最多 **20** 个附件（`MAX_TASK_ATTACHMENTS`），按 `attachmentId` 去重，校验失败返回 `INVALID_INPUT`；`task_create`、`task_refactor.upsertTasks[]`（提供则替换，不传保留）与 `POST /tasks` 都接受 `attachments`，`task_refactor.mergeTasks[]` 合并为并集去重（目标在前）。
+
+**大视频策略与限制：**
+
+- 视频一律走 `kind=file` 的流式通道，不经 `kind=image`（不受 50 MiB 图片上限与图片归一化约束），也不进多模态图片通道；`task-manager.db` 只增几百字节的 ref。
+- 上传与读取都不整文件入内存：上传按 `IncomingMessage` 背压流式写盘，读取按 `createReadStream` + Range 206 按需切片，浏览器 `<video>` 可拖动进度。
+- 不抽首帧缩略图、不做服务端转码（浏览器 `preload="metadata"` 自取首帧）；文件名只作展示与 MIME 推断，不参与宿主路径拼接（`fileHostPath` 由 attachment 服务按 `attachmentId` 解析）。
+- 未挂到任务的上传对象是未引用附件，由 `~/.dsh/bin/dsh-disk-gc.mjs` 在 2 小时后回收；任务删除不删字节（内容寻址共享）。
+- 现有 JSON 端点（`POST /tasks` 等）仍保持 512 KiB 上限，只携带附件 ref（几十个也远低于上限），附件字节永不进 JSON。
+
+## 任务附件（Rust 数据模型）
+
+`rust/src/models.rs`：`TaskAttachment`（tag=`kind`，`image`/`file` 两态）、`ImageAttachmentRef`、`FileAttachmentRef`、`MAX_TASK_ATTACHMENTS = 20`、`validate_task_attachments` 与 `merge_task_attachments`。RPC 新增 `task.attachment_ref { taskId, attachmentId }`（兼容 `id` 别名）→ `{ attachment: TaskAttachment | null }`。
 
 ## 构建与测试
 

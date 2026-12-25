@@ -13,6 +13,12 @@ pub const MAX_AUTO_RETRIES: u32 = 3;
 pub const MAX_CONCURRENT_PER_PROJECT: usize = 3;
 pub const MAX_SIDEBAR_IDS: usize = 500;
 pub const MAX_SESSION_ID_CHARS: usize = 256;
+/// 单任务卡片允许挂载的附件数量上限（与 DSH 单消息图片上限对齐）。
+pub const MAX_TASK_ATTACHMENTS: usize = 20;
+/// 附件展示名最大字符数（与 attachment-local 的 255 字节叶名清洗保守对齐）。
+pub const MAX_TASK_ATTACHMENT_NAME_CHARS: usize = 255;
+/// 图片通道接受的 4 种栅格图媒体类型（与 DSH attachment 服务一致）。
+pub const TASK_IMAGE_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -139,6 +145,177 @@ pub struct TaskReport {
     pub status: Option<String>,
 }
 
+/// DSH `ImageAttachmentRef` 的持久化镜像（camelCase JSON，attachmentId 为 `sha256:<64 hex>`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachmentRef {
+    pub attachment_id: String,
+    pub media_type: String,
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// DSH `FileAttachmentRef` 的持久化镜像（原样文件，含视频）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileAttachmentRef {
+    pub attachment_id: String,
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// 任务卡片附件：归一化图片（image）或原样文件/视频（file）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TaskAttachment {
+    Image {
+        #[serde(rename = "attachment")]
+        attachment: ImageAttachmentRef,
+        #[serde(default = "now_ms")]
+        added_at: i64,
+    },
+    File {
+        #[serde(rename = "attachment")]
+        attachment: FileAttachmentRef,
+        #[serde(default = "now_ms")]
+        added_at: i64,
+    },
+}
+
+impl TaskAttachment {
+    pub fn attachment_id(&self) -> &str {
+        match self {
+            TaskAttachment::Image { attachment, .. } => &attachment.attachment_id,
+            TaskAttachment::File { attachment, .. } => &attachment.attachment_id,
+        }
+    }
+
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            TaskAttachment::Image { .. } => "image",
+            TaskAttachment::File { .. } => "file",
+        }
+    }
+}
+
+fn validate_attachment_id(id: &str, field: &str) -> Result<()> {
+    let Some(hex) = id.strip_prefix("sha256:") else {
+        return Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!("{field}: attachmentId must start with sha256:"),
+        ));
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!("{field}: attachmentId must be sha256: followed by 64 hex characters"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_attachment_name(name: &str, required: bool, field: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        if required {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("{field}: attachment name must not be empty"),
+            ));
+        }
+        return Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!("{field}: attachment name must not be blank when present"),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!("{field}: attachment name contains control characters"),
+        ));
+    }
+    if trimmed.chars().count() > MAX_TASK_ATTACHMENT_NAME_CHARS {
+        return Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!("{field}: attachment name exceeds {MAX_TASK_ATTACHMENT_NAME_CHARS} characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// 校验并归一化一个任务卡片的附件列表：逐项校验、按 attachmentId 去重（保留先出现者）、限制总数。
+pub fn validate_task_attachments(raw: Vec<TaskAttachment>) -> Result<Vec<TaskAttachment>> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(raw.len());
+    let mut out: Vec<TaskAttachment> = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.into_iter().enumerate() {
+        let field = format!("attachments[{idx}]");
+        match &item {
+            TaskAttachment::Image { attachment, .. } => {
+                validate_attachment_id(&attachment.attachment_id, &field)?;
+                if attachment.bytes == 0 {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        format!("{field}: image attachment bytes must be greater than 0"),
+                    ));
+                }
+                if !TASK_IMAGE_MEDIA_TYPES.contains(&attachment.media_type.as_str()) {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "{field}: unsupported image mediaType {:?}; expected one of {}",
+                            attachment.media_type,
+                            TASK_IMAGE_MEDIA_TYPES.join(", ")
+                        ),
+                    ));
+                }
+                if attachment.width == 0 || attachment.height == 0 {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        format!("{field}: image attachment width and height must be greater than 0"),
+                    ));
+                }
+                if let Some(name) = attachment.name.as_deref() {
+                    validate_attachment_name(name, false, &field)?;
+                }
+            }
+            TaskAttachment::File { attachment, .. } => {
+                validate_attachment_id(&attachment.attachment_id, &field)?;
+                if attachment.bytes == 0 {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        format!("{field}: file attachment bytes must be greater than 0"),
+                    ));
+                }
+                validate_attachment_name(&attachment.name, true, &field)?;
+            }
+        }
+        if seen.insert(item.attachment_id().to_string()) {
+            out.push(item);
+        }
+    }
+    if out.len() > MAX_TASK_ATTACHMENTS {
+        return Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "task attachments exceed maximum of {MAX_TASK_ATTACHMENTS} (got {})",
+                out.len()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+/// 合并两组任务附件：保留先出现顺序按 attachmentId 去重，并重新执行校验与上限检查。
+pub fn merge_task_attachments(base: &[TaskAttachment], extra: &[TaskAttachment]) -> Result<Vec<TaskAttachment>> {
+    let mut combined = Vec::with_capacity(base.len() + extra.len());
+    combined.extend(base.iter().cloned());
+    combined.extend(extra.iter().cloned());
+    validate_task_attachments(combined)
+}
+
 pub const MAX_TEST_ROUNDS: u32 = 3;
 pub const MAX_ACCEPTANCE_ROUNDS: u32 = 2;
 pub const MAX_VERDICT_NUDGES: u32 = 1;
@@ -158,6 +335,8 @@ pub struct TaskRecord {
     pub id: String,
     pub title: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<TaskAttachment>,
     pub status: Status,
     pub project: String,
     pub directory: String,
@@ -967,5 +1146,186 @@ mod tests {
         assert_eq!(summary[0].total, 2);
         assert_eq!(summary[0].waiting, 1);
         assert_eq!(summary[0].unread_done, 1);
+    }
+
+    fn image_attachment(id_hex: &str, media_type: &str) -> TaskAttachment {
+        TaskAttachment::Image {
+            attachment: ImageAttachmentRef {
+                attachment_id: format!("sha256:{id_hex}"),
+                media_type: media_type.into(),
+                bytes: 12_345,
+                width: 800,
+                height: 600,
+                name: Some("shot.png".into()),
+            },
+            added_at: 100,
+        }
+    }
+
+    fn file_attachment(id_hex: &str) -> TaskAttachment {
+        TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{id_hex}"),
+                name: "demo.mp4".into(),
+                bytes: 52_428_800,
+            },
+            added_at: 200,
+        }
+    }
+
+    #[test]
+    fn task_attachment_serializes_with_kind_and_camel_case_refs() {
+        let image = image_attachment(&"a".repeat(64), "image/png");
+        let value = serde_json::to_value(&image).unwrap();
+        assert_eq!(value["kind"], "image");
+        assert_eq!(value["attachment"]["attachmentId"], format!("sha256:{}", "a".repeat(64)));
+        assert_eq!(value["attachment"]["mediaType"], "image/png");
+        assert_eq!(value["attachment"]["width"], 800);
+        assert_eq!(value["addedAt"], 100);
+        let roundtrip: TaskAttachment = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip, image);
+
+        let file = file_attachment(&"b".repeat(64));
+        let value = serde_json::to_value(&file).unwrap();
+        assert_eq!(value["kind"], "file");
+        assert_eq!(value["attachment"]["name"], "demo.mp4");
+        assert_eq!(value["attachment"]["bytes"], 52_428_800);
+    }
+
+    #[test]
+    fn validate_task_attachments_dedups_and_enforces_limits() {
+        let a = image_attachment(&"a".repeat(64), "image/jpeg");
+        let b = file_attachment(&"b".repeat(64));
+        let deduped = validate_task_attachments(vec![a.clone(), b.clone(), a.clone()]).unwrap();
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0], a);
+        assert_eq!(deduped[1], b);
+
+        let many: Vec<TaskAttachment> = (0..=MAX_TASK_ATTACHMENTS)
+            .map(|i| file_attachment(&format!("{i:064x}")))
+            .collect();
+        let err = validate_task_attachments(many).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+
+        let merged = merge_task_attachments(std::slice::from_ref(&a), &[a.clone(), b.clone()]).unwrap();
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn validate_task_attachments_rejects_bad_refs_and_metadata() {
+        let bad_id = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: "md5:abc".into(),
+                name: "x.bin".into(),
+                bytes: 1,
+            },
+            added_at: 1,
+        };
+        assert!(validate_task_attachments(vec![bad_id]).is_err());
+
+        let short_id = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: "sha256:abcd".into(),
+                name: "x.bin".into(),
+                bytes: 1,
+            },
+            added_at: 1,
+        };
+        assert!(validate_task_attachments(vec![short_id]).is_err());
+
+        let zero_bytes = TaskAttachment::Image {
+            attachment: ImageAttachmentRef {
+                attachment_id: format!("sha256:{}", "c".repeat(64)),
+                media_type: "image/png".into(),
+                bytes: 0,
+                width: 10,
+                height: 10,
+                name: None,
+            },
+            added_at: 1,
+        };
+        assert!(validate_task_attachments(vec![zero_bytes]).is_err());
+
+        let bad_media = image_attachment(&"d".repeat(64), "image/svg+xml");
+        assert!(validate_task_attachments(vec![bad_media]).is_err());
+
+        let unnamed_file = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{}", "e".repeat(64)),
+                name: "   ".into(),
+                bytes: 7,
+            },
+            added_at: 1,
+        };
+        assert!(validate_task_attachments(vec![unnamed_file]).is_err());
+
+        let long_name = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{}", "f".repeat(64)),
+                name: "x".repeat(MAX_TASK_ATTACHMENT_NAME_CHARS + 1),
+                bytes: 7,
+            },
+            added_at: 1,
+        };
+        assert!(validate_task_attachments(vec![long_name]).is_err());
+    }
+
+    #[test]
+    fn task_record_attachments_default_empty_and_roundtrip() {
+        let legacy = r#"{"id":"t-legacy","title":"Demo","content":"Body","status":"queued","project":"/p","directory":"/p","runMode":"cwd","needsReview":false,"acknowledged":false,"autoRetries":0,"questions":[],"createdAt":1,"updatedAt":2}"#;
+        let rec: TaskRecord = serde_json::from_str(legacy).unwrap();
+        assert!(rec.attachments.is_empty());
+        assert!(!serde_json::to_string(&rec).unwrap().contains("attachments"));
+
+        let mut with_attachments = rec.clone();
+        with_attachments.attachments = vec![
+            image_attachment(&"a".repeat(64), "image/png"),
+            file_attachment(&"b".repeat(64)),
+        ];
+        let raw = serde_json::to_string(&with_attachments).unwrap();
+        let back: TaskRecord = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.attachments, with_attachments.attachments);
+    }
+
+    #[test]
+    fn validate_task_attachments_accepts_the_exact_limit_and_rejects_control_chars_and_blank_names() {
+        let exact: Vec<TaskAttachment> = (0..MAX_TASK_ATTACHMENTS)
+            .map(|i| file_attachment(&format!("{i:064x}")))
+            .collect();
+        let validated = validate_task_attachments(exact).unwrap();
+        assert_eq!(validated.len(), MAX_TASK_ATTACHMENTS);
+
+        let control = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{}", "a".repeat(64)),
+                name: "bad\nname.mp4".into(),
+                bytes: 1,
+            },
+            added_at: 1,
+        };
+        assert!(validate_task_attachments(vec![control]).is_err());
+
+        let blank_image_name = TaskAttachment::Image {
+            attachment: ImageAttachmentRef {
+                attachment_id: format!("sha256:{}", "b".repeat(64)),
+                media_type: "image/png".into(),
+                bytes: 1,
+                width: 1,
+                height: 1,
+                name: Some("   ".into()),
+            },
+            added_at: 1,
+        };
+        assert!(validate_task_attachments(vec![blank_image_name]).is_err());
+
+        let missing_added_at: TaskAttachment = serde_json::from_value(serde_json::json!({
+            "kind": "file",
+            "attachment": { "attachmentId": format!("sha256:{}", "c".repeat(64)), "name": "a.bin", "bytes": 3 }
+        }))
+        .unwrap();
+        match missing_added_at {
+            TaskAttachment::File { added_at, .. } => assert!(added_at > 0),
+            TaskAttachment::Image { .. } => panic!("expected a file attachment"),
+        }
     }
 }

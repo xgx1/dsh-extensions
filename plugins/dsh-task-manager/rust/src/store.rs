@@ -605,6 +605,7 @@ mod tests {
             id: id.into(),
             title: "测试任务".into(),
             content: "做一件事".into(),
+            attachments: Vec::new(),
             status: Status::Queued,
             project: "/tmp/proj".into(),
             directory: "/tmp/proj".into(),

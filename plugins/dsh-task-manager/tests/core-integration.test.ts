@@ -245,4 +245,47 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
     expect(await client.call<{ writerHeld: boolean }>('resume.classify_error', { message: 'ordinary failure' })).toEqual({ writerHeld: false })
     expect(await client.call<{ ok: boolean }>('resume.drop', { sessionId: 'sess-r1' })).toEqual({ ok: true })
   })
+
+  it('task attachments persist through POST /tasks and resolve via task.attachment_ref', async () => {
+    const imageId = `sha256:${'a'.repeat(64)}`
+    const fileId = `sha256:${'b'.repeat(64)}`
+    const attachmentBody = {
+      title: 'Attachment E2E',
+      content: 'Carry image and clip',
+      project: stateDir,
+      runMode: 'cwd',
+      attachments: [
+        { kind: 'image', attachment: { attachmentId: imageId, mediaType: 'image/png', bytes: 120, width: 4, height: 4, name: 'shot.png' }, addedAt: 11 },
+        { kind: 'file', attachment: { attachmentId: fileId, name: 'clip.mp4', bytes: 600 * 1024 }, addedAt: 22 },
+        { kind: 'file', attachment: { attachmentId: fileId, name: 'clip.mp4', bytes: 600 * 1024 }, addedAt: 33 },
+      ],
+    }
+    const created = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/tasks', query: '', contentType: 'application/json', bodyTooLarge: false,
+      body: JSON.stringify(attachmentBody),
+    })
+    expect(created.status).toBe(201)
+    const task = JSON.parse(created.body) as { id: string; attachments: Array<{ kind: string; attachment: { attachmentId: string } }> }
+    expect(task.attachments.map((a) => a.attachment.attachmentId)).toEqual([imageId, fileId])
+
+    const found = await client.call<{ attachment: { kind: string; attachment: { attachmentId: string; name?: string; mediaType?: string } } | null }>(
+      'task.attachment_ref', { taskId: task.id, attachmentId: imageId },
+    )
+    expect(found.attachment?.kind).toBe('image')
+    expect(found.attachment?.attachment.attachmentId).toBe(imageId)
+    expect(found.attachment?.attachment.mediaType).toBe('image/png')
+
+    const viaAlias = await client.call<{ attachment: { kind: string } | null }>('task.attachment_ref', { taskId: task.id, id: fileId })
+    expect(viaAlias.attachment?.kind).toBe('file')
+    const missing = await client.call<{ attachment: unknown }>('task.attachment_ref', { taskId: task.id, attachmentId: `sha256:${'c'.repeat(64)}` })
+    expect(missing.attachment).toBeNull()
+
+    const badBody = { ...attachmentBody, attachments: [{ kind: 'file', attachment: { attachmentId: 'bad', name: 'x.bin', bytes: 1 } }] }
+    const rejected = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/tasks', query: '', contentType: 'application/json', bodyTooLarge: false,
+      body: JSON.stringify(badBody),
+    })
+    expect(rejected.status).toBe(400)
+    expect(JSON.parse(rejected.body)).toMatchObject({ code: 'INVALID_INPUT' })
+  })
 })

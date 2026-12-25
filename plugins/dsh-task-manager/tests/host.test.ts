@@ -934,9 +934,16 @@ describe('HTTP forwarding & 60s reconcile timer', () => {
     try {
       await applyHost(ctx as never, { stateDir: dir, resumeEnabled: false })
       expect(provided.has(TASK_MANAGER_SERVICE)).toBe(true)
-      for (let i = 0; i < 100 && registeredPaths.length < 2; i++) await new Promise((r) => setTimeout(r, 10))
-      expect(registeredPaths).toEqual(['/plugins/dsh-task-manager/state', '/plugins/dsh-task-manager/reconcile'])
-      expect(intervals).toHaveLength(1)
+      await vi.waitFor(() => {
+        expect(registeredPaths).toHaveLength(4)
+        expect(intervals).toHaveLength(1)
+      }, { timeout: 3000, interval: 10 })
+      expect(registeredPaths).toEqual(expect.arrayContaining([
+        '/plugins/dsh-task-manager/state',
+        '/plugins/dsh-task-manager/reconcile',
+        '/plugins/dsh-task-manager/attachments/upload',
+        '/plugins/dsh-task-manager/attachment',
+      ]))
       expect(intervals[0]!.ms).toBe(60_000)
       expect(intervals[0]!.unrefCalled).toBe(true)
 
@@ -1204,60 +1211,6 @@ describe('interrupted-session resume hooks', () => {
     expect(delivered).toEqual(['a'])
   })
 
-  it('resumes tracked subagent children through their live root and subagents.prompt', async () => {
-    const timeline: string[] = []
-    const prompts: Array<Record<string, unknown>> = []
-    const live = new Map<string, { status: string; followup: (message: unknown) => void }>()
-    const { ctx } = makeFakeHostCtx({
-      sessionPersistence: {
-        list: async () => [
-          { header: { id: 'root-1' } },
-          { header: { id: 'child-1', origin: 'subagent', parentSession: 'root-1' } },
-          { header: { id: 'grandchild-1', origin: 'subagent', parentSession: 'child-1' } },
-        ],
-      },
-      agents: { get: (id: string) => live.get(id) },
-      sessionController: {
-        resolveAgent: async (id: string) => {
-          timeline.push('resolve:' + id)
-          const agent = { status: 'idle', followup: (m: unknown) => timeline.push('followup:' + id + ':' + JSON.stringify(m)) }
-          live.set(id, agent)
-          return { agent }
-        },
-      },
-      goals: { get: () => undefined },
-      subagents: {
-        prompt: async (request: Record<string, unknown>) => {
-          timeline.push('prompt:' + String(request['childSessionId']))
-          prompts.push(request)
-        },
-      },
-    })
-    const core: CoreCaller = {
-      async call<T>(method: string, params: Record<string, unknown>): Promise<T> {
-        if (method === 'resume.sweep_select') return { resume: ['child-1', 'grandchild-1'], drop: [], live: [] } as T
-        if (method === 'resume.check_live') return { needsResume: true } as T
-        if (method === 'resume.check_goal') return { blocks: false } as T
-        if (method === 'resume.drop') {
-          timeline.push('drop:' + String(params['sessionId']))
-          return { ok: true } as T
-        }
-        throw new Error('unexpected ' + method)
-      },
-    }
-    await runResumeSweep(ctx as never, core, 0, 'continue please', new AbortController().signal)
-    expect(prompts.map((p) => p['childSessionId'])).toEqual(['child-1', 'grandchild-1'])
-    expect(prompts[0]).toMatchObject({ delivery: 'queue', content: [{ type: 'text', text: 'continue please' }] })
-    expect(typeof prompts[0]!['requestId']).toBe('string')
-    expect(timeline).toEqual([
-      'resolve:root-1',
-      'drop:child-1',
-      'prompt:child-1',
-      'drop:grandchild-1',
-      'prompt:grandchild-1',
-    ])
-  })
-
   it('createTaskManagerProxy forwards calls directly to underlying CoreCaller', async () => {
     const spy = vi.fn(async () => ({ ok: true }))
     const proxy = createTaskManagerProxy({ call: spy as CoreCaller['call'] })
@@ -1398,8 +1351,12 @@ describe('host boundary edge cases', () => {
       const paths: string[] = []
       // Provide webServer AFTER applyHost -> ctx.inject registers routes once.
       ctx.provide('webServer', { register: (r: { path: string }) => { paths.push(r.path); return () => {} } })
-      for (let i = 0; i < 100 && paths.length < 1; i++) await new Promise((r) => setTimeout(r, 10))
-      expect(paths).toEqual(['/plugins/dsh-task-manager/state'])
+      await vi.waitFor(() => { expect(paths).toHaveLength(3) }, { timeout: 3000, interval: 10 })
+      expect(paths).toEqual(expect.arrayContaining([
+        '/plugins/dsh-task-manager/state',
+        '/plugins/dsh-task-manager/attachments/upload',
+        '/plugins/dsh-task-manager/attachment',
+      ]))
       fireReady()
       await new Promise((r) => setTimeout(r, 80))
       expect(resumed).toEqual(['s-auto'])

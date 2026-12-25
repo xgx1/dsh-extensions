@@ -7,6 +7,11 @@ import {
   SIDEBAR_DONE_PATH,
   STATUSES,
   ApiError,
+  MAX_TASK_ATTACHMENTS,
+  attachmentDisplayName,
+  attachmentKindForFile,
+  attachmentReadUrl,
+  attachmentUploadUrl,
   buildSessionTaskMap,
   classifySidebarSessions,
   collectPendingAcceptanceGates,
@@ -16,6 +21,8 @@ import {
   dismissDone,
   filterTasks,
   formatRelativeTime,
+  formatBytes,
+  isVideoFileName,
   isAwaitingAcceptance,
   isSafeHttpUrl,
   isSubagentSession,
@@ -45,6 +52,7 @@ import {
   type SessionSummary,
   type SidebarDoneState,
   type ProjectGraph,
+  type TaskAttachment,
   type TaskRecord,
 } from '../src/client/model.ts'
 import { computeGanttPlan, computeMetroLayout, computeProjectGraphLayout } from '../src/client/graph-layout.ts'
@@ -633,5 +641,66 @@ describe('Project DAG layout, official Timeline projection, and model escalation
     expect(gantt.gateLines).toHaveLength(2)
     expect(gantt.connectors.some((c) => c.kind === 'dep')).toBe(true)
     expect(gantt.connectors.some((c) => c.kind === 'rework')).toBe(true)
+  })
+})
+
+describe('Task attachment helpers & metadata', () => {
+  it('routes only the four raster image media types to kind=image', () => {
+    expect(attachmentKindForFile({ type: 'image/png', name: 'a.png' })).toBe('image')
+    expect(attachmentKindForFile({ type: 'image/jpeg', name: 'a.jpg' })).toBe('image')
+    expect(attachmentKindForFile({ type: 'image/webp' })).toBe('image')
+    expect(attachmentKindForFile({ type: 'IMAGE/GIF; charset=binary' })).toBe('image')
+    expect(attachmentKindForFile({ type: 'image/heic', name: 'a.heic' })).toBe('file')
+    expect(attachmentKindForFile({ type: 'video/mp4', name: 'a.mp4' })).toBe('file')
+    expect(attachmentKindForFile({ type: '', name: 'a.png' })).toBe('file')
+    expect(attachmentKindForFile({})).toBe('file')
+  })
+
+  it('detects video filenames and builds encoded upload/read URLs', () => {
+    expect(isVideoFileName('clip.MP4')).toBe(true)
+    expect(isVideoFileName('a.webm')).toBe(true)
+    expect(isVideoFileName('a.mov')).toBe(true)
+    expect(isVideoFileName('notes.txt')).toBe(false)
+    expect(isVideoFileName('mp4')).toBe(false)
+    expect(attachmentUploadUrl('shot 01.png', 'image'))
+      .toBe('/plugins/dsh-task-manager/attachments/upload?name=shot%2001.png&kind=image')
+    expect(attachmentReadUrl('task/1', 'sha256:' + 'a'.repeat(64)))
+      .toBe('/plugins/dsh-task-manager/attachment?taskId=task%2F1&id=sha256%3A' + 'a'.repeat(64))
+    expect(MAX_TASK_ATTACHMENTS).toBe(20)
+  })
+
+  it('formats byte sizes, resolves display names and round-trips TaskRecord.attachments', () => {
+    expect(formatBytes(0)).toBe('0 B')
+    expect(formatBytes(512)).toBe('512 B')
+    expect(formatBytes(1536)).toBe('1.5 KB')
+    expect(formatBytes(50 * 1024 * 1024)).toBe('50.0 MB')
+    expect(formatBytes(200 * 1024 * 1024)).toBe('200 MB')
+    const image: TaskAttachment = {
+      kind: 'image',
+      attachment: { attachmentId: 'sha256:aa', mediaType: 'image/png', bytes: 10, width: 2, height: 3, name: 'shot.png' },
+    }
+    expect(attachmentDisplayName(image)).toBe('shot.png')
+    expect(attachmentDisplayName({ kind: 'image', attachment: { ...image.attachment, name: undefined } })).toBe('sha256:aa')
+    expect(attachmentDisplayName({ kind: 'file', attachment: { attachmentId: 'sha256:bb', name: 'clip.mp4', bytes: 20 } })).toBe('clip.mp4')
+    const task = makeTask({
+      attachments: [image, { kind: 'file', attachment: { attachmentId: 'sha256:bb', name: 'clip.mp4', bytes: 20 } }],
+    })
+    expect(task.attachments).toHaveLength(2)
+    expect(DICTS.zh['attachLargeVideoHint']).toContain('50 MiB')
+    expect(DICTS.en['attachLargeVideoHint']).toContain('50 MiB')
+  })
+
+  it('handles byte formatting boundaries, blank image names and every supported video extension', () => {
+    expect(formatBytes(-5)).toBe('0 B')
+    expect(formatBytes(Number.NaN)).toBe('0 B')
+    expect(formatBytes(1024 * 1024 * 1024)).toBe('1.0 GB')
+    for (const ext of ['.mp4', '.webm', '.m4v', '.mov', '.mkv', '.avi', '.ogv']) {
+      expect(isVideoFileName('clip' + ext)).toBe(true)
+    }
+    expect(isVideoFileName('clip.mp4.txt')).toBe(false)
+    expect(attachmentDisplayName({
+      kind: 'image',
+      attachment: { attachmentId: 'sha256:cc', mediaType: 'image/png', bytes: 1, width: 1, height: 1, name: '   ' },
+    })).toBe('sha256:cc')
   })
 })
