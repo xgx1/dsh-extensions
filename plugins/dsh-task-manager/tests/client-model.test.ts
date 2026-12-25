@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   API_BASE,
+  AUTO_DECISION_SOURCES,
   DICTS,
   EMPTY_DONE,
   SIDEBAR_CHANNEL,
@@ -12,6 +13,7 @@ import {
   attachmentKindForFile,
   attachmentReadUrl,
   attachmentUploadUrl,
+  answerSourceLabel,
   buildSessionTaskMap,
   classifySidebarSessions,
   collectPendingAcceptanceGates,
@@ -22,6 +24,13 @@ import {
   filterTasks,
   formatRelativeTime,
   formatBytes,
+  gateGoalDecision,
+  gateReviewWindowLabel,
+  gateReviewWindowRemainingMs,
+  isAutoAnsweredQuestion,
+  isAutoDecisionSource,
+  isGateGoalAutoAccepted,
+  isNeedsAttention,
   isVideoFileName,
   isAwaitingAcceptance,
   isSafeHttpUrl,
@@ -43,6 +52,8 @@ import {
   sameDone,
   saveSidebarDone,
   nextEscalatedModel,
+  questionAnswerSource,
+  questionDefaultAnswer,
   shortModelName,
   shortPath,
   waitingRoots,
@@ -313,7 +324,7 @@ describe('Task filtering, progress, PollGuard, and API errors', () => {
       makeTask({ id: 'f1', status: 'failed', project: '/p/b', updatedAt: 50 }),
     ]
     const allA = filterTasks(tasks, { project: '/p/a', status: 'all' })
-    expect(allA.counts).toEqual({ all: 4, queued: 1, running: 1, waiting: 1, awaitingAcceptance: 1, paused: 0, done: 1, failed: 0 })
+    expect(allA.counts).toEqual({ all: 4, queued: 1, running: 1, waiting: 1, awaitingAcceptance: 1, needsAttention: 0, paused: 0, done: 1, failed: 0 })
     expect(allA.filtered.map((t) => t.id)).toEqual(['d1', 'r1', 'w1', 'q1'])
 
     const onlyWait = filterTasks(tasks, { project: '/p/a', status: 'waiting' })
@@ -351,7 +362,7 @@ describe('Task filtering, progress, PollGuard, and API errors', () => {
 
     const all = filterTasks(tasks, { project: '/p/v', status: 'all' })
     expect(all.counts).toEqual({
-      all: 5, queued: 0, running: 1, waiting: 3, awaitingAcceptance: 2, paused: 0, done: 3, failed: 0,
+      all: 5, queued: 0, running: 1, waiting: 3, awaitingAcceptance: 2, needsAttention: 0, paused: 0, done: 3, failed: 0,
     })
     expect(filterTasks(tasks, { project: '/p/v', status: 'waiting' }).filtered.map((t) => t.id)).toEqual([
       'done-open-q', 'run-open-q', 'wait-pure',
@@ -360,7 +371,7 @@ describe('Task filtering, progress, PollGuard, and API errors', () => {
       'done-open-q', 'done-unack',
     ])
     // Count parity invariant: every filter tab count matches its filtered length.
-    for (const tab of ['all', 'queued', 'running', 'waiting', 'awaitingAcceptance', 'paused', 'done', 'failed'] as const) {
+    for (const tab of ['all', 'queued', 'running', 'waiting', 'awaitingAcceptance', 'needsAttention', 'paused', 'done', 'failed'] as const) {
       expect(filterTasks(tasks, { project: '/p/v', status: tab }).filtered).toHaveLength(all.counts[tab])
     }
   })
@@ -444,6 +455,52 @@ describe('Task filtering, progress, PollGuard, and API errors', () => {
       expect(layout.summary.awaitingAcceptance).toBe(0)
       if (accState === 'running') expect(layout.summary.running).toBe(1)
     }
+  })
+
+  it('filters needsAttention tasks, derives question defaults/sources and gate auto-accept helpers', () => {
+    const tasks = [
+      makeTask({ id: 'att-1', status: 'running', project: '/p/n', needsAttention: true, attentionReason: '预算耗尽', updatedAt: 20 }),
+      makeTask({ id: 'att-2', status: 'failed', project: '/p/n', updatedAt: 10 }),
+    ]
+    const res = filterTasks(tasks, { project: '/p/n', status: 'needsAttention' })
+    expect(res.filtered.map((t) => t.id)).toEqual(['att-1'])
+    expect(res.counts.needsAttention).toBe(1)
+    expect(isNeedsAttention(tasks[0]!)).toBe(true)
+    expect(isNeedsAttention(tasks[1]!)).toBe(false)
+
+    expect(questionDefaultAnswer({ recommendation: '推荐', defaultAnswer: '默认' })).toBe('推荐')
+    expect(questionDefaultAnswer({ defaultAnswer: ' 默认 ', options: [{ label: '选项', isDefault: true }] })).toBe('默认')
+    expect(questionDefaultAnswer({ options: [{ label: '选项一' }, { label: '选项二', isDefault: true }] })).toBe('选项二')
+    expect(questionDefaultAnswer({})).toBeUndefined()
+    expect(questionAnswerSource({})).toBeUndefined()
+    expect(isAutoAnsweredQuestion({ answer: { text: 'A', at: 1 } })).toBe(false)
+    expect(isAutoAnsweredQuestion({ answer: { text: 'A', at: 1, source: 'recommendation' } })).toBe(true)
+    const t = (k: string) => lookupTranslation('zh', k)
+    expect(answerSourceLabel(t, 'default')).toBe('自动：按默认')
+    expect(answerSourceLabel(t, 'timeout-default')).toBe('自动：超时默认')
+    expect(answerSourceLabel(t, undefined)).toBe('人工答复')
+
+    expect(AUTO_DECISION_SOURCES).toEqual(['auto', 'auto-risk', 'timeout-default'])
+    expect(isAutoDecisionSource('auto')).toBe(true)
+    expect(isAutoDecisionSource('auto-risk')).toBe(true)
+    expect(isAutoDecisionSource('timeout-default')).toBe(true)
+    expect(isAutoDecisionSource('user')).toBe(false)
+    expect(isAutoDecisionSource(undefined)).toBe(false)
+
+    const gate = {
+      id: 'g', title: '门控', goalIds: ['g1', 'g2'], blocking: true,
+      decisions: {
+        g1: { verdict: 'accepted' as const, at: 1, source: 'auto' },
+        g2: { verdict: 'accepted' as const, at: 1, source: 'user' },
+      },
+      order: 1, createdAt: 1, updatedAt: 1, reviewWindowUntil: 1_000 + 5 * 60_000,
+    }
+    expect(gateGoalDecision(gate, 'g1')).toEqual({ verdict: 'accepted', at: 1, source: 'auto' })
+    expect(isGateGoalAutoAccepted(gate, 'g1')).toBe(true)
+    expect(isGateGoalAutoAccepted(gate, 'g2')).toBe(false)
+    expect(gateReviewWindowRemainingMs(gate, 1_000)).toBe(5 * 60_000)
+    expect(gateReviewWindowLabel(t, gate, 1_000)).toBe('复议窗口剩余 5 分钟')
+    expect(gateReviewWindowLabel(t, gate, 1_000 + 6 * 60_000)).toBe('复议窗口已结束（仍可人工打回覆写）')
   })
 
   it('invalidates stale polls and parses structured API error codes', () => {

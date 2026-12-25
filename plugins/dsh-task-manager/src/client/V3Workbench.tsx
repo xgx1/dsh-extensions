@@ -7,8 +7,8 @@
  */
 import { useState } from 'react'
 import {
-  apiJson, lookupTranslation, shortPath,
-  type AcceptanceBatchRecord, type LocaleId, type MergeExecuteResult, type MergePreviewResult,
+  apiJson, formatRelativeTime, lookupTranslation, shortPath,
+  type AcceptanceBatchRecord, type AutoDecision, type LocaleId, type MergeExecuteResult, type MergePreviewResult,
   type OwnerSessionRecord, type PendingDecision, type StructureReviewReport,
   type SystemModeView, type TaskRecord, type Translate,
 } from './model.ts'
@@ -212,7 +212,7 @@ export function PendingDecisionsSection({
                   <div>{d.question}</div>
                   <div className="dsh-taskm-row-meta">
                     <span className={`dsh-taskm-pill ${d.riskLevel === 'high' || d.riskLevel === 'destructive' ? 'is-warn' : ''}`}>{d.riskLevel}</span>
-                    <span className="dsh-taskm-pill">{d.autoApplied ? 'AI已先采用默认' : '等待拍板'}</span>
+                    <span className="dsh-taskm-pill">{d.autoApplied ? t('autoDecisionReviewable') : t('pendingHumanTag')}</span>
                   </div>
                 </td>
                 <td>{d.purpose}</td>
@@ -230,6 +230,38 @@ export function PendingDecisionsSection({
             ))}
           </tbody>
         </table>
+      </div>
+    </section>
+  )
+}
+
+export function DecisionsAuditSection({
+  localeId, decisions,
+}: {
+  localeId: LocaleId
+  decisions: readonly AutoDecision[]
+}) {
+  const t: Translate = (k) => lookupTranslation(localeId, k)
+  if (decisions.length === 0) return null
+  const sorted = [...decisions].sort((a, b) => b.at - a.at)
+  return (
+    <section className="dsh-taskm-section" data-decisions-audit="" aria-label={t('decisionAuditTitle')}>
+      <h3 className="dsh-taskm-section-title">{`${t('decisionAuditTitle')} (${sorted.length})`}</h3>
+      <div className="dsh-taskm-audit-list">
+        {sorted.map((d) => (
+          <div key={d.id} className="dsh-taskm-q-card" data-audit-row={d.id} data-audit-action={d.action}>
+            <div className="dsh-taskm-meta-row">
+              <span className="dsh-taskm-pill" data-audit-source={d.source}>{d.source}</span>
+              <span className="dsh-taskm-pill" data-audit-action-pill="">{d.action}</span>
+              {d.safetyLevel ? (
+                <span className={`dsh-taskm-pill ${d.safetyLevel === 'l2_restricted' || d.safetyLevel === 'l3_destructive' ? 'is-warn' : ''}`} data-audit-safety={d.safetyLevel}>{d.safetyLevel}</span>
+              ) : null}
+              {d.actor ? <span className="dsh-taskm-pill">{`${t('auditActorLabel')}: ${d.actor}`}</span> : null}
+              <span className="dsh-taskm-meta">{formatRelativeTime(d.at, localeId)}</span>
+            </div>
+            <div className="dsh-taskm-content">{d.detail}</div>
+          </div>
+        ))}
       </div>
     </section>
   )
@@ -511,6 +543,13 @@ export function StuckAndPauseBanners({ task, localeId }: { task: TaskRecord; loc
         : null
   return (
     <>
+      {task.needsAttention ? (
+        <div className="dsh-taskm-banner is-warn" data-needs-attention-banner="" role="status">
+          <span className="dsh-taskm-banner-text">
+            {`${t('attentionBannerPrefix')}${task.attentionReason ?? t('attentionDefaultReason')}`}
+          </span>
+        </div>
+      ) : null}
       {task.status === 'paused' && (task.pauseReason || pauseLabel) ? (
         <div className="dsh-taskm-banner is-warn" data-pause-audit-banner="" role="status">
           <span className="dsh-taskm-banner-text">
@@ -527,6 +566,22 @@ export function StuckAndPauseBanners({ task, localeId }: { task: TaskRecord; loc
             <li><strong>可选方案：</strong>{task.stuckAlert.decisionOptions.join(' / ')}</li>
             <li><strong>首推选择：</strong><code>{task.stuckAlert.recommendedChoice}</code></li>
           </ol>
+        </div>
+      ) : null}
+      {(task.riskNotes?.length ?? 0) > 0 ? (
+        <div className="dsh-taskm-section" data-risk-notes="">
+          <h4 className="dsh-taskm-section-title">{`${t('riskNotesTitle')} (${task.riskNotes!.length})`}</h4>
+          <ul className="dsh-taskm-evidence">
+            {task.riskNotes!.map((note, idx) => <li key={idx}>{note}</li>)}
+          </ul>
+        </div>
+      ) : null}
+      {(task.assumptions?.length ?? 0) > 0 ? (
+        <div className="dsh-taskm-section" data-assumptions="">
+          <h4 className="dsh-taskm-section-title">{`${t('assumptionsTitle')} (${task.assumptions!.length})`}</h4>
+          <ul className="dsh-taskm-evidence">
+            {task.assumptions!.map((note, idx) => <li key={idx}>{note}</li>)}
+          </ul>
         </div>
       ) : null}
     </>

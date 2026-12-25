@@ -247,14 +247,14 @@ fn all_specs() -> Vec<ToolSpec> {
 
         ToolSpec {
             name: "task_question".into(),
-            description: "向用户发起非阻塞提问并挂在任务卡片上，任务进入 waiting 状态。".into(),
+            description: "登记任务决策问题并挂在任务卡片上。普通问题请给出 recommendation 作为默认答案（系统按默认自动答复并继续，不阻塞任务）；仅不可逆安全门/确需人工确认时传 blocking: true，不要用普通提问让用户拍板。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "taskId": { "type": "string", "description": "任务 ID" },
-                    "text": { "type": "string", "description": "需要用户拍板的问题内容" },
-                    "recommendation": { "type": "string", "description": "推荐选项或默认建议" },
-                    "blocking": { "type": "boolean", "description": "为 true 时暂停当前任务并联动阻塞所有下游依赖，待用户回复后自动恢复" }
+                    "text": { "type": "string", "description": "需要决策的问题内容" },
+                    "recommendation": { "type": "string", "description": "推荐选项/默认答案；系统按它自动答复并继续" },
+                    "blocking": { "type": "boolean", "description": "仅不可逆/安全门传 true：暂停当前任务并联动阻塞所有下游依赖，待人工确认后自动恢复；普通问题保持 false（按默认自动答复）" }
                 },
                 "required": ["taskId", "text"],
                 "additionalProperties": false
@@ -670,7 +670,7 @@ pub async fn call(
                 .add_question(&a.task_id, &a.text, a.recommendation.as_deref(), a.blocking)
                 .await?;
             let text = format!(
-                "已在任务 {} 上登记非阻塞问题 {}，状态切换为 waiting。",
+                "已在任务 {} 上登记决策问题 {}。",
                 task.id, question.id
             );
             Ok(ToolOutput {
@@ -1016,6 +1016,16 @@ mod tests {
             let req = spec.output_schema["required"].as_array().unwrap();
             assert!(req.iter().any(|v| v == "text"));
         }
+        let question = specs(ToolRole::General)
+            .into_iter()
+            .find(|s| s.name == "task_question")
+            .unwrap();
+        assert!(question.description.contains("recommendation"));
+        assert!(question.description.contains("blocking"));
+        assert!(question.parameters["properties"]["recommendation"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("自动答复"));
     }
 
     #[tokio::test]

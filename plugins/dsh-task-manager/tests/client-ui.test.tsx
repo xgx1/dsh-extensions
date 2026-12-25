@@ -961,7 +961,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     const waitingTab = container.querySelector('button[data-filter-tab="waiting"]')!
     const acceptTab = container.querySelector('button[data-filter-tab="awaitingAcceptance"]')!
     const doneTab = container.querySelector('button[data-filter-tab="done"]')!
-    expect(waitingTab.textContent).toContain('等待回复')
+    expect(waitingTab.textContent).toContain('待人工确认')
     expect(waitingTab.textContent).toContain('1')
     expect(acceptTab.textContent).toContain('等待验收')
     expect(acceptTab.textContent).toContain('2')
@@ -2241,6 +2241,157 @@ describe('Schema v3 unified 3-view UI, mode capsule, pending decisions & accepta
       // Human one-click merge & cleanup
       await clickNode(container.querySelector('button[data-wt-merge="t-wt"]')!)
       expect(calls.some((c) => c.url.endsWith('/worktree/merge'))).toBe(true)
+
+      await act(async () => { root.unmount() })
+    } finally {
+      globalThis.fetch = savedFetch
+    }
+  })
+})
+
+describe('Autonomous orchestration UI: auto decisions, needsAttention, override and gate review window', () => {
+  it('renders needsAttention state, audit log, auto-answered override and safety-gate questions', async () => {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = []
+    const autoQ = {
+      id: 'q-auto', text: '用哪种缓存策略？', recommendation: '按推荐采用 LRU', at: 100,
+      answer: { text: '按推荐采用 LRU', at: 200, source: 'recommendation' },
+    }
+    const overriddenQ = {
+      id: 'q-ov', text: '输出目录？', recommendation: '默认 out', at: 110,
+      answer: { text: '人工改的 dist', at: 210, source: 'user', overriddenFrom: 'recommendation' },
+    }
+    const safetyQ = { id: 'q-safety', text: '可以删掉生产库吗？', blocking: true, safety: 'irreversible', at: 120 }
+    const baseTask = {
+      id: 't-needs', displayCode: 'TASK-010', title: '自治编排改造', content: '改造任务台',
+      status: 'running', project: '/p/demo', directory: '/p/demo', runMode: 'cwd',
+      needsReview: false, acknowledged: false, autoRetries: 1,
+      needsAttention: true, attentionReason: '重试预算耗尽', assumptions: ['按只读盘点推进'],
+      riskNotes: ['未收敛测试意见'], retryBudgetUsed: 3, nextRetryAt: Date.now() + 120_000,
+      escalationIndex: 2, modelHistory: [{ model: 'a/one', reason: '首次执行', at: 1 }, { model: 'b/two', reason: '失败升级', at: 2 }],
+      questions: [autoQ, overriddenQ, safetyQ],
+      createdAt: 100, updatedAt: 300,
+    }
+    const otherTask = { ...baseTask, id: 't-other', displayCode: 'TASK-011', needsAttention: false, questions: [], updatedAt: 100 }
+    const baseState = {
+      schemaVersion: 3,
+      tasks: [baseTask, otherTask],
+      projects: [], console: { projects: {} }, graphs: [], timeline: {},
+      decisionsAudit: [
+        { id: 'd1', at: 250, project: '/p/demo', taskId: 't-needs', action: 'question-auto-answer', source: 'auto', safetyLevel: 'l0_safe', detail: '自动按推荐答复', actor: 'system' },
+      ],
+    }
+    const savedFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : undefined
+      calls.push({ url, method, body: parsedBody })
+      if (url.endsWith('/state')) return new Response(JSON.stringify(baseState), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.endsWith('/context')) return new Response(JSON.stringify({ defaultDirectory: '/p/demo', workspaces: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.endsWith('/answer') && method === 'POST') {
+        return new Response(JSON.stringify({ task: { ...baseTask, questions: [{ ...autoQ, answer: { text: '我更正的决定', at: 300, source: 'user', overriddenFrom: 'recommendation' } }] } }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+    const env = installDomEnv()
+    cleanups.push(env.restore)
+    try {
+      const container = env.doc.createElement('div')
+      env.doc.body.appendChild(container)
+      const root = createRoot(container as unknown as HTMLElement)
+      await act(async () => { root.render(<TaskPanel localeId="zh" />) })
+      await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+      expect(container.querySelector('[data-needs-attention-banner]')?.textContent).toContain('重试预算耗尽')
+      expect(container.querySelector('[data-risk-notes]')?.textContent).toContain('未收敛测试意见')
+      expect(container.querySelector('[data-assumptions]')?.textContent).toContain('按只读盘点推进')
+      expect(container.querySelector('[data-retry-budget="3"]')).not.toBeNull()
+      expect(container.querySelector('[data-escalation-index="2"]')).not.toBeNull()
+      expect(container.querySelector('[data-next-retry-at]')).not.toBeNull()
+      expect(container.querySelector('[data-audit-row="d1"]')?.textContent).toContain('自动按推荐答复')
+
+      expect(container.querySelector('[data-question-id="q-auto"] [data-answer-source-pill="recommendation"]')?.textContent).toContain('自动：按推荐')
+      expect(container.querySelector('[data-question-id="q-ov"] [data-overridden-from="recommendation"]')).not.toBeNull()
+      expect(container.querySelector('[data-override-toggle="q-ov"]')).toBeNull()
+      expect(container.querySelector('[data-question-id="q-safety"] [data-safety-gate="irreversible"]')).not.toBeNull()
+      expect(container.querySelector('[data-question-id="q-safety"] [data-awaiting-human="true"]')).not.toBeNull()
+      expect(container.querySelector('input[data-reply-input="q-safety"]')).not.toBeNull()
+
+      const attTab = container.querySelector('button[data-filter-tab="needsAttention"]')!
+      expect(attTab.textContent).toContain('需关注')
+      expect(attTab.textContent).toContain('1')
+      await clickNode(attTab)
+      expect(container.querySelectorAll('button[data-task-id]').map((el) => el.getAttribute('data-task-id'))).toEqual(['t-needs'])
+
+      await clickNode(container.querySelector('button[data-override-toggle="q-auto"]')!)
+      const overrideInput = container.querySelector('input[data-override-input="q-auto"]')
+      expect(overrideInput).not.toBeNull()
+      await changeNode(overrideInput!, '我更正的决定')
+      await clickNode(container.querySelector('button[data-override-submit="q-auto"]')!)
+      const answerCall = calls.find((c) => c.url.endsWith('/answer') && c.method === 'POST')
+      expect(answerCall?.body).toEqual({ taskId: 't-needs', questionId: 'q-auto', text: '我更正的决定' })
+
+      await act(async () => { root.unmount() })
+    } finally {
+      globalThis.fetch = savedFetch
+    }
+  })
+
+  it('shows auto-accepted, safety-sensitive and review-window badges on acceptance gates', async () => {
+    const now = Date.now()
+    const mkTask = (id: string, goalId: string, acknowledged: boolean, updatedAt: number) => ({
+      id, displayCode: id.toUpperCase(), title: id + ' 任务', content: 'x', status: 'done',
+      project: '/p/demo', directory: '/p/demo', runMode: 'cwd', goalId,
+      needsReview: false, acknowledged, autoRetries: 0, questions: [], createdAt: 1, updatedAt,
+    })
+    const graph = {
+      project: '/p/demo', updatedAt: now,
+      goals: [
+        { id: 'g1', title: '目标一', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 },
+        { id: 'g2', title: '目标二', dependsOn: [], finalized: true, paused: false, order: 2, createdAt: 1, updatedAt: 1 },
+      ],
+      gates: [
+        {
+          id: 'gate-auto', title: '自动验收圈', goalIds: ['g1', 'g2'], blocking: true,
+          decisions: { g1: { verdict: 'accepted', at: now - 1000, source: 'auto', note: 'AI 验收通过自动接受' } },
+          order: 1, acceptanceState: 'ready-for-human', reviewWindowUntil: now + 5 * 60_000,
+          safetySensitive: true, autoAccept: true, riskNotes: ['外环熔断风险放行'], createdAt: 1, updatedAt: 1,
+        },
+      ],
+    }
+    const baseState = {
+      schemaVersion: 3,
+      tasks: [mkTask('t1', 'g1', true, 300), mkTask('t2', 'g2', false, 200)],
+      projects: [], console: { projects: {} }, graphs: [graph], timeline: {},
+    }
+    const savedFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/state')) return new Response(JSON.stringify(baseState), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.endsWith('/context')) return new Response(JSON.stringify({ defaultDirectory: '/p/demo', workspaces: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+    const env = installDomEnv()
+    cleanups.push(env.restore)
+    try {
+      const container = env.doc.createElement('div')
+      env.doc.body.appendChild(container)
+      const root = createRoot(container as unknown as HTMLElement)
+      await act(async () => { root.render(<TaskPanel localeId="zh" />) })
+      await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+      expect(container.querySelector('[data-task-gate-auto-accepted="g1"]')).not.toBeNull()
+      expect(container.querySelector('[data-task-gate-safety-sensitive="true"]')).not.toBeNull()
+      expect(container.querySelector('[data-task-gate-review-window=""]')?.textContent).toContain('复议窗口剩余')
+      expect(container.querySelector('[data-task-gate-risk-notes=""]')?.textContent).toContain('外环熔断风险放行')
+
+      await clickNode(container.querySelector('button[data-filter-tab="awaitingAcceptance"]')!)
+      expect(container.querySelector('[data-acceptance-panel="gate-auto"]')).not.toBeNull()
+      expect(container.querySelector('[data-acceptance-gate="gate-auto"]')).not.toBeNull()
+      expect(container.querySelector('[data-gate-auto-accepted="g1"]')).not.toBeNull()
+      expect(container.querySelector('[data-gate-safety-sensitive="true"]')).not.toBeNull()
+      expect(container.querySelector('[data-gate-review-window=""]')?.textContent).toContain('复议窗口剩余')
+      expect(container.querySelector('[data-gate-risk-notes=""]')?.textContent).toContain('外环熔断风险放行')
 
       await act(async () => { root.unmount() })
     } finally {
