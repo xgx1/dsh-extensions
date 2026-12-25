@@ -3,8 +3,9 @@
 
 use crate::models::{
     DecisionRiskLevel, ErrorCode, ModelRoutingConfig, OrchestratorError, RunMode, SidebarDoneState,
-    TaskAttachment,
+    TaskAttachment, now_ms,
 };
+use crate::store::DeviceStatusRow;
 use crate::orchestrator::{CreateTaskInput, GraphActionInput, TaskManagerEngine};
 use crate::v3_engine::{
     CreatePendingDecisionInput, CreateRequirementInput, ModeUpdateInput, ResolveDecisionItem,
@@ -15,7 +16,7 @@ use std::collections::BTreeMap;
 
 pub const MAX_BODY_BYTES: usize = 512 * 1024;
 
-const ROUTES: [&str; 26] = [
+const ROUTES: [&str; 33] = [
     "/plugins/dsh-task-manager/state",
     "/plugins/dsh-task-manager/context",
     "/plugins/dsh-task-manager/dispatch",
@@ -42,6 +43,13 @@ const ROUTES: [&str; 26] = [
     "/plugins/dsh-task-manager/self-check",
     "/plugins/dsh-task-manager/stuck-notify",
     "/plugins/dsh-task-manager/requirements",
+    "/plugins/dsh-task-manager/alerts",
+    "/plugins/dsh-task-manager/alerts/ack",
+    "/plugins/dsh-task-manager/alerts/ack-all",
+    "/plugins/dsh-task-manager/alerts/snooze",
+    "/plugins/dsh-task-manager/alerts/config",
+    "/plugins/dsh-task-manager/alerts/wait-on",
+    "/plugins/dsh-task-manager/device-status",
 ];
 
 pub fn route_paths() -> Vec<String> {
@@ -329,6 +337,55 @@ struct StuckNotifyBody {
     recommended_choice: String,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AlertAckBody {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    by: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AlertAckAllBody {
+    #[serde(default)]
+    by: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AlertSnoozeBody {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    minutes: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AlertWaitOnBody {
+    #[serde(default)]
+    task_id: String,
+    #[serde(default)]
+    wait_on: Option<crate::models::DeviceWait>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DeviceStatusBody {
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    online: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -351,7 +408,8 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
     let allowed = match path {
         "/plugins/dsh-task-manager/state"
         | "/plugins/dsh-task-manager/context"
-        | "/plugins/dsh-task-manager/evidence" => "GET",
+        | "/plugins/dsh-task-manager/evidence"
+        | "/plugins/dsh-task-manager/alerts" => "GET",
         "/plugins/dsh-task-manager/dispatch"
         | "/plugins/dsh-task-manager/tasks"
         | "/plugins/dsh-task-manager/start"
@@ -368,7 +426,13 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
         | "/plugins/dsh-task-manager/owner/rollover"
         | "/plugins/dsh-task-manager/self-check"
         | "/plugins/dsh-task-manager/stuck-notify"
-        | "/plugins/dsh-task-manager/requirements" => "POST",
+        | "/plugins/dsh-task-manager/requirements"
+        | "/plugins/dsh-task-manager/alerts/ack"
+        | "/plugins/dsh-task-manager/alerts/ack-all"
+        | "/plugins/dsh-task-manager/alerts/snooze"
+        | "/plugins/dsh-task-manager/alerts/wait-on"
+        | "/plugins/dsh-task-manager/device-status" => "POST",
+        "/plugins/dsh-task-manager/alerts/config" => "GET, PUT",
         "/plugins/dsh-task-manager/mode"
         | "/plugins/dsh-task-manager/decisions"
         | "/plugins/dsh-task-manager/acceptance/batch"
@@ -636,21 +700,19 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 .action
                 .as_deref()
                 .map(|s| s.trim().to_ascii_lowercase());
-            if act.as_deref() == Some("create") || (!body.items.is_empty() && act.is_none()) {
-                if act.as_deref() == Some("create") {
-                    let input = CreatePendingDecisionInput {
-                        project: body.project.unwrap_or_default(),
-                        task_id: body.task_id.unwrap_or_default(),
-                        question: body.question.unwrap_or_default(),
-                        purpose: body.purpose.unwrap_or_default(),
-                        recommended_default: body.recommended_default.unwrap_or_default(),
-                        risk_level: body.risk_level,
-                    };
-                    return match engine.record_pending_decision(input).await {
-                        Ok(created) => json_response(201, &created),
-                        Err(e) => orch_error_response(e),
-                    };
-                }
+            if act.as_deref() == Some("create") {
+                let input = CreatePendingDecisionInput {
+                    project: body.project.unwrap_or_default(),
+                    task_id: body.task_id.unwrap_or_default(),
+                    question: body.question.unwrap_or_default(),
+                    purpose: body.purpose.unwrap_or_default(),
+                    recommended_default: body.recommended_default.unwrap_or_default(),
+                    risk_level: body.risk_level,
+                };
+                return match engine.record_pending_decision(input).await {
+                    Ok(created) => json_response(201, &created),
+                    Err(e) => orch_error_response(e),
+                };
             }
             if !body.items.is_empty() {
                 match engine.resolve_pending_decisions(body.items).await {
@@ -883,6 +945,87 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 Err(e) => orch_error_response(e),
             }
         }
+        ("GET", "/plugins/dsh-task-manager/alerts") => match engine.alerts_view().await {
+            Ok(view) => json_response(200, &view),
+            Err(e) => orch_error_response(e),
+        },
+        ("POST", "/plugins/dsh-task-manager/alerts/ack") => {
+            let body: AlertAckBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.ack_alert(&body.key, body.by.as_deref()) {
+                Ok(acked) => json_response(200, &json!({ "ok": true, "acked": acked })),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/alerts/ack-all") => {
+            let body: AlertAckAllBody = match parse_optional_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.ack_all_alerts(body.by.as_deref()).await {
+                Ok(acked) => json_response(200, &json!({ "ok": true, "acked": acked })),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/alerts/snooze") => {
+            let body: AlertSnoozeBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine
+                .snooze_alert(&body.key, body.minutes.unwrap_or(30))
+                .await
+            {
+                Ok(snoozed) => json_response(200, &json!({ "ok": true, "snoozed": snoozed })),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("GET", "/plugins/dsh-task-manager/alerts/config") => match engine.notify_config() {
+            Ok(cfg) => json_response(200, &cfg),
+            Err(e) => orch_error_response(e),
+        },
+        ("PUT", "/plugins/dsh-task-manager/alerts/config") => {
+            let cfg: crate::alerts::NotifyConfig = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.save_notify_config(&cfg) {
+                Ok(saved) => json_response(200, &saved),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/alerts/wait-on") => {
+            let body: AlertWaitOnBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.set_task_wait_on(&body.task_id, body.wait_on) {
+                Ok(task) => json_response(200, &json!({ "ok": true, "task": task })),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/device-status") => {
+            let body: DeviceStatusBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            if body.project.trim().is_empty() || body.device_id.trim().is_empty() {
+                return error_response(400, "INVALID_INPUT", "project and deviceId are required");
+            }
+            match engine.record_device_status(&DeviceStatusRow {
+                device_id: body.device_id.trim().to_string(),
+                project: body.project.trim().to_string(),
+                task_id: body.task_id,
+                online: body.online,
+                note: body.note,
+                updated_at: now_ms(),
+            }) {
+                Ok(()) => json_response(200, &json!({ "ok": true })),
+                Err(e) => orch_error_response(e),
+            }
+        }
         _ => orch_error_response(OrchestratorError::new(
             ErrorCode::InternalError,
             "unhandled route dispatch",
@@ -981,7 +1124,7 @@ mod tests {
             },
         );
 
-        assert_eq!(route_paths().len(), 26);
+        assert_eq!(route_paths().len(), 33);
 
         // guide/launch on a project without a manual guide -> 404
         let r_launch = handle_http(

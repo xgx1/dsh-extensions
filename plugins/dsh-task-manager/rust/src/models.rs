@@ -422,6 +422,32 @@ pub struct StuckAlert {
     pub resolution: Option<String>,
 }
 
+/// 任务等待的设备/头显声明（waitOn）：设备离线超过 grace 后派生 device_offline 提醒。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceWait {
+    pub device_id: String,
+    #[serde(default)]
+    pub label: String,
+    /// "tcp" | "adb" | "none"（none = 仅外部 device-status 推送）
+    #[serde(default = "default_probe_kind")]
+    pub probe_kind: String,
+    #[serde(default)]
+    pub probe_target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub urgent: bool,
+}
+
+fn default_probe_kind() -> String {
+    "none".into()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
@@ -480,6 +506,8 @@ pub struct TaskRecord {
     pub batch: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_on: Option<DeviceWait>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_dependency: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1655,6 +1683,10 @@ pub struct StateSnapshot {
     pub owner_sessions: Vec<OwnerSessionRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doc_fingerprints: Vec<DocFingerprint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerts: Vec<crate::alerts::Alert>,
+    #[serde(default)]
+    pub alert_counts: crate::alerts::AlertCounts,
 }
 
 fn default_schema_version_3() -> u32 {

@@ -33,13 +33,26 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
 | `task_acceptance_submit` | `exec`, `project`, `general` | 验收圈独立验收会话提交逐模块冒烟裁决：`pass` 硬校验必填人工测试文档（`launch` 启动命令 / `deviceNotes` 设备说明 / `features` 功能点清单 / `changedFiles` / `notDone`）并直通人工验收面板，`reject` 打回测试会话补复现用例再返工开发（外环上限 2 轮） |
 | `task_list` | 全部角色 | 查询任务清单、项目编排图、模型路由配置与管理器注册表 |
 
-## 12 条 HTTP 路由（`/plugins/dsh-task-manager`）
+## HTTP 路由（`/plugins/dsh-task-manager`，33 条）
 
 - `GET /state`、`GET /context`
 - `POST /dispatch`、`POST /tasks`、`POST /start`、`POST /answer`、`POST /status`
 - `POST /graph/action`（定稿/取消定稿、暂停/恢复、启动目标、验收/打回升级返工、请求重构）
 - `GET|PUT /routing`（管理器推荐模型、AI 自动选模开关、返工升级阶梯与实时模型目录）
 - `GET|PUT /sidebar-done`、`POST /trigger`、`POST /reconcile`
+- 主动提醒：`GET /alerts`、`POST /alerts/ack`、`POST /alerts/ack-all`、`POST /alerts/snooze`、`GET|PUT /alerts/config`、`POST /alerts/wait-on`、`POST /device-status`
+
+## 卡住任务主动提醒（Alerts）
+
+核心在 `rust/src/alerts.rs`（纯派生 + 去重/节流计划）、`rust/src/notifier.rs`（通道 + 命令白名单/超时/环境钉死）、`rust/src/device_probe.rs`（只读 TCP 探针），持久层为 SQLite `alert_state` / `alert_device_status` 两张表与 `meta['notify_config']`。
+
+- **派生即真**：每次 `GET /state`/`GET /alerts` 与 `reconcile` 都从当前 tasks/graphs/决策/设备探针重新派生活动提醒；`alert_state` 只存已读/投递次数/节流历史，重启与重放幂等。
+- **12 类覆盖**：验收圈待人工（用 `is_goal_ready_for_gate` 逐目标判，accepted 残留不误报）、验收圈 Blocked/外环熔断、阻塞/非阻塞 `task_question`、未提交正式裁决（no_verdict）、自动暂停（`pauseSource` 用户暂停永不提醒，legacy 行按原因特征保守识别）、失败、重试上限（retry_cap）、`needsReview`/异常汇报状态、普通 done 未确认汇总（info）、依赖阻塞按「项目×根因」聚合（`dep-root`，绝不逐下游刷屏）、`waitOn` 设备/头显离线（grace 默认 5 分钟，`POST /device-status` 推送优先于探针）、自动决策摘要（info）。
+- **稳定 key**：内容变化即新 key（新 question id、验收轮次/`manualGuide.updatedAt`、pause 原因 hash、report.at）；条件消失自动写 `resolvedAt`。
+- **通道分档**：GUI `AlertCenter`（持久列表、知道了/全部已读/稍后 30 分）+ 侧栏未读角标；`pstool-desktop --notice` 非抢焦点浮窗（仅 attention/urgent，单飞、8s 自退）；`notify-send -a dsh-task-manager -u critical -p` 存档（DND 下仍进通知历史与 waybar 计数）；可选 `canberra-gtk-play` 声音（默认关，仅 urgent 且非静默时段且 DND 关）。
+- **不抢焦点**：浮窗显式钉生产桌面环境（`WAYLAND_DISPLAY=wayland-1`、活着的 `niri.wayland-1.<pid>.sock`，剔除 `AGENT_DESKTOP*`），绝不调用 `niri msg action focus-window`、不切 workspace、不移动指针。
+- **去重限频**：10s 聚合窗、浮窗全局最小间隔 30s/每小时最多 4 个、同项目最多 1 条未已读 urgent 桌面提醒、同 key 重复提醒最多 3 次（urgent +30m/+120m，attention +120m/+240m）、已读抑制后续提醒；`NotifyConfig` 全部阈值与开关可通过 `GET|PUT /alerts/config` 调整（配置损坏回落默认并写 stderr 日志）。
+- **失败降级**：`pstool-desktop` 缺失/无生产桌面 socket/`notify-send` 失败只写 stderr 一行日志，不重试、不阻塞巡检；子进程全部走 `CommandRunner` 可注入单测；`DSH_TASK_MANAGER_NOTIFY=0` 可整体静默 OS 通道（E2E 夹具用）。
 
 ### 任务附件（图片 / 视频 / 文件）
 

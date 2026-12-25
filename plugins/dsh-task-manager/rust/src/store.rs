@@ -11,6 +11,7 @@
 //! When opening a legacy v0.7 database (missing schema_version=2), legacy tables
 //! (`docs`) are dropped cleanly so old tasks are wiped per ADR-0017.
 
+use crate::alerts::{AlertStateRow, NotifyConfig};
 use crate::models::{
     AcceptanceBatchRecord, AutoDecision, ConsoleState, DocFingerprint, ErrorCode, ManagerEntry,
     ModelRoutingConfig, OrchestratorError, OwnerSessionRecord, PendingDecision, ProjectGraph,
@@ -28,6 +29,7 @@ use std::sync::{Mutex, MutexGuard};
 const DB_FILE: &str = "task-manager.db";
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 const MODEL_ROUTING_KEY: &str = "model_routing";
+const NOTIFY_CONFIG_KEY: &str = "notify_config";
 const SCHEMA_VERSION_V2: &str = "2";
 const SCHEMA_VERSION_V3: &str = "3";
 pub const LEGACY_REQUIREMENT_ID: &str = "req-000";
@@ -173,6 +175,30 @@ CREATE TABLE IF NOT EXISTS owner_sessions (
   body TEXT NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS alert_state (
+  key TEXT PRIMARY KEY,
+  alert_json TEXT NOT NULL,
+  first_seen_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  last_notified_at INTEGER,
+  notify_count INTEGER NOT NULL DEFAULT 0,
+  acked_at INTEGER,
+  acked_by TEXT,
+  snoozed_until INTEGER,
+  next_remind_at INTEGER,
+  resolved_at INTEGER,
+  resolve_reason TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS alert_device_status (
+  device_id TEXT PRIMARY KEY,
+  project TEXT NOT NULL,
+  task_id TEXT,
+  online INTEGER NOT NULL,
+  note TEXT,
+  updated_at INTEGER NOT NULL
+) STRICT;
+
 CREATE TRIGGER IF NOT EXISTS trg_tasks_locked_done_immutable
 BEFORE UPDATE ON tasks
 WHEN OLD.locked_done = 1 AND (NEW.status != 'done' OR NEW.locked_done != 1)
@@ -186,6 +212,20 @@ BEGIN
   SELECT RAISE(ABORT, 'task_evidence is append-only and immutable');
 END;
 ";
+
+/// External device online/offline push (authoritative over TCP probe).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceStatusRow {
+    pub device_id: String,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub updated_at: i64,
+}
 
 pub struct Store {
     state_dir: PathBuf,
@@ -679,6 +719,260 @@ impl Store {
         )
         .map_err(|e| db_err("save_routing", e))?;
         Ok(())
+    }
+
+
+    // --- Stuck-task alert state (delivery/ack overlay; active alerts are always re-derived) ---
+
+    pub fn load_alert_states(&self) -> Result<std::collections::HashMap<String, AlertStateRow>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT key, alert_json, first_seen_at, last_seen_at, last_notified_at, notify_count, \
+                 acked_at, acked_by, snoozed_until, next_remind_at, resolved_at, resolve_reason \
+                 FROM alert_state",
+            )
+            .map_err(|e| db_err("prepare load_alert_states", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(AlertStateRow {
+                    key: row.get(0)?,
+                    alert_json: row.get(1)?,
+                    first_seen_at: row.get(2)?,
+                    last_seen_at: row.get(3)?,
+                    last_notified_at: row.get(4)?,
+                    notify_count: row.get::<_, i64>(5)?.max(0) as u32,
+                    acked_at: row.get(6)?,
+                    acked_by: row.get(7)?,
+                    snoozed_until: row.get(8)?,
+                    next_remind_at: row.get(9)?,
+                    resolved_at: row.get(10)?,
+                    resolve_reason: row.get(11)?,
+                })
+            })
+            .map_err(|e| db_err("query load_alert_states", e))?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let row = row.map_err(|e| db_err("read alert_state row", e))?;
+            out.insert(row.key.clone(), row);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_alert_state(&self, row: &AlertStateRow) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO alert_state (key, alert_json, first_seen_at, last_seen_at, last_notified_at, \
+             notify_count, acked_at, acked_by, snoozed_until, next_remind_at, resolved_at, \
+             resolve_reason) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT(key) DO UPDATE SET alert_json = excluded.alert_json, \
+             last_seen_at = excluded.last_seen_at, last_notified_at = excluded.last_notified_at, \
+             notify_count = excluded.notify_count, acked_at = excluded.acked_at, \
+             acked_by = excluded.acked_by, snoozed_until = excluded.snoozed_until, \
+             next_remind_at = excluded.next_remind_at, resolved_at = excluded.resolved_at, \
+             resolve_reason = excluded.resolve_reason",
+            params![
+                row.key,
+                row.alert_json,
+                row.first_seen_at,
+                row.last_seen_at,
+                row.last_notified_at,
+                i64::from(row.notify_count),
+                row.acked_at,
+                row.acked_by,
+                row.snoozed_until,
+                row.next_remind_at,
+                row.resolved_at,
+                row.resolve_reason,
+            ],
+        )
+        .map_err(|e| db_err("upsert_alert_state", e))?;
+        Ok(())
+    }
+
+    /// Persist one derivation pass: changed/new rows upserted, vanished keys resolved.
+    pub fn sync_alert_states(
+        &self,
+        upserts: &[AlertStateRow],
+        resolved: &[AlertStateRow],
+    ) -> Result<()> {
+        if upserts.is_empty() && resolved.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err("begin sync_alert_states", e))?;
+        for row in upserts {
+            tx.execute(
+                "INSERT INTO alert_state (key, alert_json, first_seen_at, last_seen_at, last_notified_at, \
+                 notify_count, acked_at, acked_by, snoozed_until, next_remind_at, resolved_at, \
+                 resolve_reason) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+                 ON CONFLICT(key) DO UPDATE SET alert_json = excluded.alert_json, \
+                 last_seen_at = excluded.last_seen_at, last_notified_at = excluded.last_notified_at, \
+                 notify_count = excluded.notify_count, acked_at = excluded.acked_at, \
+                 acked_by = excluded.acked_by, snoozed_until = excluded.snoozed_until, \
+                 next_remind_at = excluded.next_remind_at, resolved_at = excluded.resolved_at, \
+                 resolve_reason = excluded.resolve_reason",
+                params![
+                    row.key,
+                    row.alert_json,
+                    row.first_seen_at,
+                    row.last_seen_at,
+                    row.last_notified_at,
+                    i64::from(row.notify_count),
+                    row.acked_at,
+                    row.acked_by,
+                    row.snoozed_until,
+                    row.next_remind_at,
+                    row.resolved_at,
+                    row.resolve_reason,
+                ],
+            )
+            .map_err(|e| db_err("upsert alert_state in sync", e))?;
+        }
+        for row in resolved {
+            tx.execute(
+                "UPDATE alert_state SET resolved_at = ?2, resolve_reason = ?3 WHERE key = ?1",
+                params![row.key, row.resolved_at, row.resolve_reason],
+            )
+            .map_err(|e| db_err("resolve alert_state", e))?;
+        }
+        tx.commit().map_err(|e| db_err("commit sync_alert_states", e))
+    }
+
+    pub fn ack_alert(&self, key: &str, by: Option<&str>, now: i64) -> Result<bool> {
+        let conn = self.lock_conn();
+        let n = conn
+            .execute(
+                "UPDATE alert_state SET acked_at = ?2, acked_by = ?3 WHERE key = ?1 AND acked_at IS NULL",
+                params![key, now, by],
+            )
+            .map_err(|e| db_err("ack_alert", e))?;
+        Ok(n > 0)
+    }
+
+    pub fn ack_all_alerts(&self, by: Option<&str>, now: i64, active_keys: &[String]) -> Result<usize> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err("begin ack_all_alerts", e))?;
+        let mut n = 0usize;
+        for key in active_keys {
+            n += tx
+                .execute(
+                    "UPDATE alert_state SET acked_at = ?2, acked_by = ?3 WHERE key = ?1 AND acked_at IS NULL",
+                    params![key, now, by],
+                )
+                .map_err(|e| db_err("ack_all_alerts row", e))?;
+        }
+        tx.commit().map_err(|e| db_err("commit ack_all_alerts", e))?;
+        Ok(n)
+    }
+
+    pub fn snooze_alert(&self, key: &str, until: i64) -> Result<bool> {
+        let conn = self.lock_conn();
+        let n = conn
+            .execute(
+                "UPDATE alert_state SET snoozed_until = ?2 WHERE key = ?1",
+                params![key, until],
+            )
+            .map_err(|e| db_err("snooze_alert", e))?;
+        Ok(n > 0)
+    }
+
+    /// Record that one delivery attempt fired for this alert key.
+    pub fn record_alert_notified(
+        &self,
+        key: &str,
+        now: i64,
+        next_remind_at: Option<i64>,
+    ) -> Result<bool> {
+        let conn = self.lock_conn();
+        let n = conn
+            .execute(
+                "UPDATE alert_state SET notify_count = notify_count + 1, last_notified_at = ?2, \
+                 next_remind_at = ?3 WHERE key = ?1",
+                params![key, now, next_remind_at],
+            )
+            .map_err(|e| db_err("record_alert_notified", e))?;
+        Ok(n > 0)
+    }
+
+    pub fn load_notify_config(&self) -> Result<NotifyConfig> {
+        let raw = self.get_meta(NOTIFY_CONFIG_KEY)?;
+        match raw {
+            Some(json_str) => match serde_json::from_str::<NotifyConfig>(&json_str) {
+                Ok(cfg) => Ok(cfg),
+                Err(e) => {
+                    // Corrupt config falls back to defaults instead of breaking alerts.
+                    eprintln!("[notify] corrupt notify_config, using defaults: {e}");
+                    Ok(NotifyConfig::default())
+                }
+            },
+            None => Ok(NotifyConfig::default()),
+        }
+    }
+
+    pub fn save_notify_config(&self, cfg: &NotifyConfig) -> Result<()> {
+        let body = serde_json::to_string(cfg).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize notify_config: {e}"),
+            )
+        })?;
+        self.set_meta(NOTIFY_CONFIG_KEY, &body)
+    }
+
+    // --- External device status pushes (device-status endpoint) ---
+
+    pub fn upsert_device_status(&self, row: &DeviceStatusRow) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO alert_device_status (device_id, project, task_id, online, note, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(device_id) DO UPDATE SET project = excluded.project, \
+             task_id = excluded.task_id, online = excluded.online, note = excluded.note, \
+             updated_at = excluded.updated_at",
+            params![
+                row.device_id,
+                row.project,
+                row.task_id,
+                i64::from(row.online),
+                row.note,
+                row.updated_at,
+            ],
+        )
+        .map_err(|e| db_err("upsert_device_status", e))?;
+        Ok(())
+    }
+
+    pub fn list_device_status(&self) -> Result<Vec<DeviceStatusRow>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT device_id, project, task_id, online, note, updated_at FROM alert_device_status",
+            )
+            .map_err(|e| db_err("prepare list_device_status", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(DeviceStatusRow {
+                    device_id: row.get(0)?,
+                    project: row.get(1)?,
+                    task_id: row.get(2)?,
+                    online: row.get::<_, i64>(3)? != 0,
+                    note: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| db_err("query list_device_status", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| db_err("read device_status row", e))?);
+        }
+        Ok(out)
     }
 
     // --- External Trigger Deduplication ---
@@ -1460,6 +1754,8 @@ fn init_v3_schema(conn: &mut Connection, db_path: &Path) -> Result<()> {
                  DROP TABLE IF EXISTS decisions_audit;\
                  DROP TABLE IF EXISTS acceptance_batches;\
                  DROP TABLE IF EXISTS owner_sessions;\
+                 DROP TABLE IF EXISTS alert_state;\
+                 DROP TABLE IF EXISTS alert_device_status;\
                  DROP TABLE IF EXISTS meta;",
             )
             .map_err(|e| db_err("drop legacy schema", e))?;
