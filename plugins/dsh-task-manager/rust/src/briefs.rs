@@ -1,8 +1,8 @@
 //! Plain-text / Markdown prompt builders for two-layer managers and execution sessions.
 
 use crate::models::{
-    AcceptanceGate, GoalNode, ManualAcceptanceGuide, TaskQuestion, TaskRecord, TaskReport,
-    WorkspaceBrief,
+    AcceptanceGate, GoalNode, ManualAcceptanceGuide, TaskAttachment, TaskQuestion, TaskRecord,
+    TaskReport, WorkspaceBrief,
 };
 use std::fmt::Write;
 
@@ -14,12 +14,81 @@ const NO_SUMMARY_RULE: &str = "最终答复不要在对话正文写「结论」�
 const NO_SUMMARY_NUDGE: &str =
     "提交后立即结束本轮，不要写「结论」「总结」等收尾段落或客套句；对话正文只作必要说明。";
 
+/// 按三位分组格式化字节数（例如 `12,345`），便于简报列表阅读。
+fn format_byte_count(bytes: u64) -> String {
+    let raw = bytes.to_string();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx > 0 && (raw.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 追加任务附件清单文本；无附件且无派发批次时完全不输出，保持既有简报不变。
+fn push_attachment_section(
+    out: &mut String,
+    attachments: &[TaskAttachment],
+    dispatch_id: Option<&str>,
+) {
+    if attachments.is_empty() && dispatch_id.is_none() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "## 任务附件（{} 个，已随本消息以附件块送达）",
+        attachments.len()
+    );
+    if let Some(id) = dispatch_id {
+        let _ = writeln!(
+            out,
+            "- 派发批次 ID：`{id}`（附件 {} 个；调用 `task_dispatch` 时原样传 `dispatchId`，附件会随卡片转交项目管理器）",
+            attachments.len()
+        );
+    }
+    for item in attachments {
+        match item {
+            TaskAttachment::Image { attachment, .. } => {
+                let name = attachment
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未命名图片");
+                let _ = writeln!(
+                    out,
+                    "- [图片] {name}（{}×{}，{} 字节）",
+                    attachment.width,
+                    attachment.height,
+                    format_byte_count(attachment.bytes)
+                );
+            }
+            TaskAttachment::File { attachment, .. } => {
+                let _ = writeln!(
+                    out,
+                    "- [文件] {}（{} 字节）",
+                    attachment.name,
+                    format_byte_count(attachment.bytes)
+                );
+            }
+        }
+    }
+    if dispatch_id.is_some() {
+        out.push_str("附件已随本条消息送达，请勿再向用户索要附件；调用 `task_dispatch` 时务必传入上述 `dispatchId`。\n");
+    }
+    out.push('\n');
+}
+
 /// Routing brief delivered to the global console manager.
 pub fn global_manager_brief(
     text: &str,
     project_hint: Option<&str>,
     source: Option<&str>,
     workspaces: &[WorkspaceBrief],
+    attachments: &[TaskAttachment],
+    dispatch_id: Option<&str>,
 ) -> String {
     let mut out = String::from("# 新任务派发（大管理器路由）\n\n");
     if let Some(src) = source {
@@ -29,6 +98,7 @@ pub fn global_manager_brief(
         let _ = writeln!(out, "- 指定/建议项目目录：{hint}");
     }
     let _ = writeln!(out, "\n## 任务需求\n{text}\n");
+    push_attachment_section(&mut out, attachments, dispatch_id);
     out.push_str("## 可用工作区列表\n");
     if workspaces.is_empty() {
         out.push_str("- （当前无已登记工作区）\n");
@@ -64,6 +134,7 @@ pub fn project_manager_brief(task: &TaskRecord, reused: bool) -> String {
         let _ = writeln!(out, "- 来源：{src}");
     }
     let _ = writeln!(out, "\n## 任务内容\n{}\n", task.content);
+    push_attachment_section(&mut out, &task.attachments, None);
     out.push_str(
         "## 执行要求\n\
         1. 先用 `task_list` 查看该项目已有任务清单与编排图（`graphs`），检查与现有批次是否重复、重叠或存在先后依赖。\n\
@@ -92,6 +163,7 @@ pub fn execution_brief(task: &TaskRecord, is_retry: bool) -> String {
         let _ = writeln!(out, "- 隔离分支：`{branch}`（严禁自动执行 `git merge`）");
     }
     let _ = writeln!(out, "\n## 任务需求\n{}\n", task.content);
+    push_attachment_section(&mut out, &task.attachments, None);
 
     if !task.questions.is_empty() {
         out.push_str("## 问答记录\n");
@@ -273,6 +345,7 @@ pub fn test_session_brief(
     }
     let _ = writeln!(out, "- 当前测试返工轮次：{}", task.test_round);
     let _ = writeln!(out, "\n## 任务需求\n{}\n", task.content);
+    push_attachment_section(&mut out, &task.attachments, None);
 
     if let Some(fb) = acceptance_feedback.map(str::trim).filter(|s| !s.is_empty()) {
         let _ = writeln!(
@@ -369,6 +442,7 @@ pub fn acceptance_session_brief(
     worktree_notes: &[String],
     diff_summaries: &[(String, String)],
     is_followup: bool,
+    attachments: &[TaskAttachment],
 ) -> String {
     let heading = if is_followup {
         "# 验收会话复验（返工后重新冒烟）"
@@ -397,6 +471,7 @@ pub fn acceptance_session_brief(
             g.goal_id, g.goal_title, g.tasks_summary
         );
     }
+    push_attachment_section(&mut out, attachments, None);
 
     if !diff_summaries.is_empty() {
         out.push_str("\n## 工作区改动摘要（Git）\n");
@@ -553,7 +628,7 @@ pub fn owner_rollover_brief(
         format!("# Owner 主会话静默换代交接单（第 {rollover_count} 次）"),
         format!("- 项目：{project}"),
         format!("- 上一代只读归档主会话：{prev_session_id}"),
-        format!("- 当前在途子代理：0（安全静默换代边界）"),
+        "- 当前在途子代理：0（安全静默换代边界）".to_string(),
         format!("- 未确认待审决策数：{pending_decisions}"),
         String::new(),
         "## 未完成任务快照".into(),
@@ -580,7 +655,7 @@ pub fn owner_rollover_brief(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{QuestionAnswer, RunMode, Status};
+    use crate::models::{FileAttachmentRef, ImageAttachmentRef, QuestionAnswer, RunMode, Status};
 
     fn sample_task() -> TaskRecord {
         TaskRecord {
@@ -645,11 +720,103 @@ mod tests {
             Some("/mnt/Storage/projects-legacy/MyAI"),
             Some("webhook"),
             &ws,
+            &[],
+            None,
         );
         assert!(brief.contains("MyAI"));
         assert!(brief.contains("/mnt/Storage/projects-legacy/MyAI"));
         assert!(brief.contains("webhook"));
         assert!(brief.contains("task_dispatch"));
+        assert!(!brief.contains("任务附件"));
+    }
+
+    fn sample_attachments() -> Vec<TaskAttachment> {
+        vec![
+            TaskAttachment::Image {
+                attachment: ImageAttachmentRef {
+                    attachment_id: format!("sha256:{}", "a".repeat(64)),
+                    media_type: "image/png".into(),
+                    bytes: 12_345,
+                    width: 800,
+                    height: 600,
+                    name: Some("shot.png".into()),
+                },
+                added_at: 100,
+            },
+            TaskAttachment::File {
+                attachment: FileAttachmentRef {
+                    attachment_id: format!("sha256:{}", "b".repeat(64)),
+                    name: "demo.mp4".into(),
+                    bytes: 52_428_800,
+                },
+                added_at: 200,
+            },
+        ]
+    }
+
+    #[test]
+    fn attachment_sections_render_global_project_exec_and_test_briefs() {
+        let atts = sample_attachments();
+        let global = global_manager_brief(
+            "派发带附件任务",
+            None,
+            None,
+            &[],
+            &atts,
+            Some("dsp-test-123"),
+        );
+        assert!(global.contains("## 任务附件（2 个，已随本消息以附件块送达）"));
+        assert!(global.contains("- 派发批次 ID：`dsp-test-123`"));
+        assert!(global.contains("- [图片] shot.png（800×600，12,345 字节）"));
+        assert!(global.contains("- [文件] demo.mp4（52,428,800 字节）"));
+        assert!(global.contains("dispatchId"));
+        assert!(global.contains("请勿再向用户索要附件"));
+
+        let mut task = sample_task();
+        task.attachments = atts.clone();
+        let pm = project_manager_brief(&task, false);
+        let exec = execution_brief(&task, false);
+        let test = test_session_brief(&task, None, None, false, None);
+        for brief in [&pm, &exec, &test] {
+            assert!(brief.contains("## 任务附件（2 个，已随本消息以附件块送达）"));
+            assert!(brief.contains("- [图片] shot.png（800×600，12,345 字节）"));
+            assert!(brief.contains("- [文件] demo.mp4（52,428,800 字节）"));
+        }
+        let plain = sample_task();
+        assert!(!project_manager_brief(&plain, false).contains("任务附件"));
+        assert!(!execution_brief(&plain, false).contains("任务附件"));
+        assert!(!test_session_brief(&plain, None, None, false, None).contains("任务附件"));
+
+        let gate = AcceptanceGate {
+            id: "gate-1".into(),
+            title: "验收".into(),
+            goal_ids: vec!["g1".into()],
+            blocking: false,
+            decisions: Default::default(),
+            order: 0,
+            acceptance_session_id: None,
+            acceptance_model: None,
+            acceptance_state: crate::models::AcceptanceState::Idle,
+            acceptance_round: 0,
+            acceptance_nudge_count: 0,
+            acceptance_auto_retries: 0,
+            acceptance_last_note: None,
+            manual_guide: None,
+            skip_acceptance: false,
+            created_at: 1,
+            updated_at: 2,
+        };
+        let goals = vec![AcceptanceGoalBriefInput {
+            goal_id: "g1".into(),
+            goal_title: "目标一".into(),
+            tasks_summary: "- 任务一\n".into(),
+        }];
+        let acc = acceptance_session_brief("/proj", &gate, &goals, &[], &[], false, &atts);
+        assert!(acc.contains("## 任务附件（2 个，已随本消息以附件块送达）"));
+        assert!(acc.contains("- [图片] shot.png（800×600，12,345 字节）"));
+        assert!(acc.contains("- [文件] demo.mp4（52,428,800 字节）"));
+        let acc_plain = acceptance_session_brief("/proj", &gate, &goals, &[], &[], false, &[]);
+        assert!(!acc_plain.contains("任务附件"));
     }
 
     #[test]
@@ -726,7 +893,7 @@ mod tests {
             goal_title: "目标".into(),
             tasks_summary: "完成".into(),
         }];
-        let acc = acceptance_session_brief("/repo/demo", &gate, &goals, &[], &[], false);
+        let acc = acceptance_session_brief("/repo/demo", &gate, &goals, &[], &[], false, &[]);
         assert!(acc.contains("最终答复不写结尾总结"));
         assert!(acc.contains(NO_SUMMARY_RULE));
 

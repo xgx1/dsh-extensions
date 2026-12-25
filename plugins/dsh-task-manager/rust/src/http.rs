@@ -1,4 +1,4 @@
-//! Exact 15 HTTP routes under `/plugins/dsh-task-manager` with strict method,
+//! Exact 26 HTTP routes under `/plugins/dsh-task-manager` with strict method,
 //! body-size (413), content-type (415), JSON validation (400), and `Cache-Control: no-store`.
 
 use crate::models::{
@@ -169,6 +169,8 @@ struct DispatchBody {
     project: Option<String>,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    attachments: Vec<TaskAttachment>,
 }
 
 #[derive(Deserialize)]
@@ -418,7 +420,12 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 Err(res) => return res,
             };
             match engine
-                .assign_to_console(&body.text, body.project.as_deref(), body.source.as_deref())
+                .assign_to_console(
+                    &body.text,
+                    body.project.as_deref(),
+                    body.source.as_deref(),
+                    &body.attachments,
+                )
                 .await
             {
                 Ok(out) => json_response(200, &out),
@@ -636,21 +643,19 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 .action
                 .as_deref()
                 .map(|s| s.trim().to_ascii_lowercase());
-            if act.as_deref() == Some("create") || (!body.items.is_empty() && act.is_none()) {
-                if act.as_deref() == Some("create") {
-                    let input = CreatePendingDecisionInput {
-                        project: body.project.unwrap_or_default(),
-                        task_id: body.task_id.unwrap_or_default(),
-                        question: body.question.unwrap_or_default(),
-                        purpose: body.purpose.unwrap_or_default(),
-                        recommended_default: body.recommended_default.unwrap_or_default(),
-                        risk_level: body.risk_level,
-                    };
-                    return match engine.record_pending_decision(input).await {
-                        Ok(created) => json_response(201, &created),
-                        Err(e) => orch_error_response(e),
-                    };
-                }
+            if act.as_deref() == Some("create") {
+                let input = CreatePendingDecisionInput {
+                    project: body.project.unwrap_or_default(),
+                    task_id: body.task_id.unwrap_or_default(),
+                    question: body.question.unwrap_or_default(),
+                    purpose: body.purpose.unwrap_or_default(),
+                    recommended_default: body.recommended_default.unwrap_or_default(),
+                    risk_level: body.risk_level,
+                };
+                return match engine.record_pending_decision(input).await {
+                    Ok(created) => json_response(201, &created),
+                    Err(e) => orch_error_response(e),
+                };
             }
             if !body.items.is_empty() {
                 match engine.resolve_pending_decisions(body.items).await {
@@ -1266,5 +1271,45 @@ mod tests {
         assert_eq!(rejected.status, 400);
         let err_body: Value = serde_json::from_str(&rejected.body).unwrap();
         assert_eq!(err_body["code"], "INVALID_INPUT");
+
+        let dispatch_body = json!({
+            "text": "派发带附件任务",
+            "attachments": [
+                {
+                    "kind": "file",
+                    "attachment": {
+                        "attachmentId": format!("sha256:{}", "c".repeat(64)),
+                        "name": "clip.mp4",
+                        "bytes": 1024
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let dispatched = handle_http(
+            &engine,
+            req("POST", "/plugins/dsh-task-manager/dispatch", &dispatch_body),
+        )
+        .await;
+        assert_eq!(dispatched.status, 200);
+        let dispatch_result: Value = serde_json::from_str(&dispatched.body).unwrap();
+        assert!(
+            dispatch_result["dispatchId"]
+                .as_str()
+                .unwrap()
+                .starts_with("dsp-")
+        );
+
+        let bad_dispatch = json!({
+            "text": "坏附件派发",
+            "attachments": [{ "kind": "file", "attachment": { "attachmentId": "bad", "name": "x.bin", "bytes": 1 } }]
+        })
+        .to_string();
+        let rejected_dispatch = handle_http(
+            &engine,
+            req("POST", "/plugins/dsh-task-manager/dispatch", &bad_dispatch),
+        )
+        .await;
+        assert_eq!(rejected_dispatch.status, 400);
     }
 }

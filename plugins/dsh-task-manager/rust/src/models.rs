@@ -327,6 +327,19 @@ pub fn merge_task_attachments(
     validate_task_attachments(combined)
 }
 
+/// 快速派发时暂存的附件包：`POST /dispatch` 保存、`task_dispatch` 消费后删除。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchBundle {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub text_hash: String,
+    #[serde(default)]
+    pub attachments: Vec<TaskAttachment>,
+    pub created_at: i64,
+}
+
 pub const MAX_TEST_ROUNDS: u32 = 3;
 pub const MAX_ACCEPTANCE_ROUNDS: u32 = 2;
 pub const MAX_VERDICT_NUDGES: u32 = 1;

@@ -1054,6 +1054,7 @@ mod tests {
                             session_id: s.session_id.clone(),
                             text: "hi".into(),
                             source: MessageSourceKind::TaskManager,
+                            attachments: Vec::new(),
                         })
                         .await?;
                     let p = bridge.probe_session(s.session_id.clone()).await?;

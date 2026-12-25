@@ -365,6 +365,38 @@ describe('host-bridge (8 frozen callbacks)', () => {
     await expect(bridge('deliverMessage', { sessionId: 's-live', text: 'hi', source: 'user' })).resolves.toEqual({ transport: 'live' })
     expect(liveMessages[0]).toMatchObject({ role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })
 
+    const imageRef = {
+      attachmentId: `sha256:${'a'.repeat(64)}`,
+      mediaType: 'image/png',
+      bytes: 12_345,
+      width: 800,
+      height: 600,
+      name: 'shot.png',
+    }
+    const fileRef = { attachmentId: `sha256:${'b'.repeat(64)}`, name: 'demo.mp4', bytes: 52_428_800 }
+    await expect(
+      bridge('deliverMessage', {
+        sessionId: 's-live',
+        text: '带附件',
+        source: 'task-manager',
+        attachments: [
+          { kind: 'image', attachment: imageRef, addedAt: 100 },
+          { kind: 'file', attachment: fileRef, addedAt: 200 },
+          { kind: 'unknown', attachment: fileRef },
+        ],
+      }),
+    ).resolves.toEqual({ transport: 'live' })
+    expect(liveMessages[1]).toMatchObject({
+      role: 'user',
+      content: [
+        { type: 'text', text: '带附件' },
+        { type: 'image', attachment: imageRef },
+        { type: 'file', attachment: fileRef },
+      ],
+      source: { kind: 'task-manager' },
+    })
+    expect((liveMessages[1] as { content: unknown[] }).content).toHaveLength(3)
+
     await expect(bridge('deliverMessage', { sessionId: 's-cold', text: 'go', source: 'task-manager' })).resolves.toEqual({ transport: 'resumed' })
     expect(resumedMessages[0]).toMatchObject({ role: 'user', content: [{ type: 'text', text: 'go' }], source: { kind: 'task-manager' } })
 

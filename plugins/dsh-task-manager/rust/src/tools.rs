@@ -58,7 +58,8 @@ fn all_specs() -> Vec<ToolSpec> {
                     "title": { "type": "string", "description": "可选简洁标题" },
                     "source": { "type": "string", "description": "可选来源标识" },
                     "runMode": { "type": "string", "enum": ["cwd", "worktree"] },
-                    "needsReview": { "type": "boolean" }
+                    "needsReview": { "type": "boolean" },
+                    "dispatchId": { "type": "string", "description": "派发批次 ID（来自派发简报的 dispatchId）；原样传入以把该批次附件挂到任务卡片" }
                 },
                 "required": ["project", "text"],
                 "additionalProperties": false
@@ -68,7 +69,8 @@ fn all_specs() -> Vec<ToolSpec> {
                 "project": { "type": "string" },
                 "managerSessionId": { "type": "string" },
                 "delivered": { "type": "string" },
-                "reused": { "type": "boolean" }
+                "reused": { "type": "boolean" },
+                "attachmentWarning": { "type": "string" }
             })),
             roles: vec![ToolRole::Global, ToolRole::General],
         },
@@ -462,6 +464,8 @@ struct DispatchArgs {
     run_mode: Option<RunMode>,
     #[serde(default)]
     needs_review: Option<bool>,
+    #[serde(default)]
+    dispatch_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -581,6 +585,8 @@ pub async fn call(
                         source: a.source,
                         run_mode: a.run_mode,
                         needs_review: a.needs_review,
+                        dispatch_id: a.dispatch_id,
+                        attachments: Vec::new(),
                     },
                     caller_session_id,
                 )
@@ -590,7 +596,7 @@ pub async fn call(
             } else {
                 "已派发"
             };
-            let text = format!(
+            let base_text = format!(
                 "{action}任务 {}（{}）到项目 {}（项目管理器 {}，{}）。",
                 res.task.id,
                 res.task.title,
@@ -598,17 +604,23 @@ pub async fn call(
                 res.manager_session_id,
                 res.delivered.as_str()
             );
-            Ok(ToolOutput {
-                data: json!({
-                    "text": text,
-                    "taskId": res.task.id,
-                    "project": res.task.project,
-                    "managerSessionId": res.manager_session_id,
-                    "delivered": res.delivered,
-                    "reused": res.reused,
-                    "task": res.task,
-                }),
-            })
+            let text = match res.attachment_warning.as_deref() {
+                Some(warning) => format!("{base_text} {warning}"),
+                None => base_text,
+            };
+            let mut data = json!({
+                "text": text,
+                "taskId": res.task.id,
+                "project": res.task.project,
+                "managerSessionId": res.manager_session_id,
+                "delivered": res.delivered,
+                "reused": res.reused,
+                "task": res.task,
+            });
+            if let Some(warning) = res.attachment_warning {
+                data["attachmentWarning"] = json!(warning);
+            }
+            Ok(ToolOutput { data })
         }
         "task_create" => {
             let a: CreateArgs = parse_args(tool_name, args)?;

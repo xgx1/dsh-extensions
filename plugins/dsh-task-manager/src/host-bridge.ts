@@ -133,11 +133,26 @@ function nonEmpty(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value : undefined
 }
 
-function outboundMessage(text: string, source: 'task-manager' | 'user'): unknown {
+interface OutboundAttachmentLike {
+  readonly kind?: unknown
+  readonly attachment?: unknown
+}
+
+function outboundMessage(
+  text: string,
+  source: 'task-manager' | 'user',
+  attachments: readonly OutboundAttachmentLike[] = [],
+): unknown {
+  const content: unknown[] = [{ type: 'text' as const, text }]
+  for (const item of attachments) {
+    if (item === null || typeof item !== 'object') continue
+    if (item.kind === 'image') content.push({ type: 'image' as const, attachment: item.attachment })
+    else if (item.kind === 'file') content.push({ type: 'file' as const, attachment: item.attachment })
+  }
   return Object.freeze({
     id: randomUUID(),
     role: 'user' as const,
-    content: [{ type: 'text' as const, text }],
+    content,
     source: { kind: source },
   })
 }
@@ -148,6 +163,7 @@ export function createHostBridge(services: HostServices): (method: string, param
     sessionId: string,
     text: string,
     source: 'task-manager' | 'user',
+    attachments: readonly OutboundAttachmentLike[] = [],
   ): Promise<{ transport: 'live' | 'resumed' }> => {
     // Unarchive before followup so ArchivedSessionGate does not silently block resumed task sessions.
     const ws = services.workspaces?.()
@@ -156,7 +172,7 @@ export function createHostBridge(services: HostServices): (method: string, param
     }
     const live = services.agents?.()?.get(sessionId)
     if (live !== undefined) {
-      live.followup(outboundMessage(text, source))
+      live.followup(outboundMessage(text, source, attachments))
       return { transport: 'live' }
     }
     const controller = services.sessionController?.()
@@ -167,7 +183,7 @@ export function createHostBridge(services: HostServices): (method: string, param
     if (resolved.agent === undefined) {
       throw new HostError('DELIVERY_UNAVAILABLE', `session ${sessionId} could not be resumed`)
     }
-    resolved.agent.followup(outboundMessage(text, source))
+    resolved.agent.followup(outboundMessage(text, source, attachments))
     return { transport: 'resumed' }
   }
 
@@ -194,7 +210,10 @@ export function createHostBridge(services: HostServices): (method: string, param
       }
       case 'deliverMessage': {
         const source = p['source'] === 'user' ? 'user' : 'task-manager'
-        return await deliver(String(p['sessionId'] ?? ''), String(p['text'] ?? ''), source)
+        const attachments = Array.isArray(p['attachments'])
+          ? (p['attachments'] as OutboundAttachmentLike[])
+          : []
+        return await deliver(String(p['sessionId'] ?? ''), String(p['text'] ?? ''), source, attachments)
       }
       case 'probeSession': {
         const id = String(p['sessionId'] ?? '')
