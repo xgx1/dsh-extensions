@@ -11057,13 +11057,13 @@ mod tests {
 
     #[tokio::test]
     async fn retry_rotates_session_when_directory_missing_or_thought_signature_400() {
-        assert!(Orchestrator::is_unrecoverable_session_error(
+        assert!(TaskManagerEngine::is_unrecoverable_session_error(
             "UNKNOWN: working-directory: directory does not exist: \"/tmp/gone\""
         ));
-        assert!(Orchestrator::is_unrecoverable_session_error(
+        assert!(TaskManagerEngine::is_unrecoverable_session_error(
             "INVALID_REQUEST: 400 Function call is missing a thought_signature in functionCall parts"
         ));
-        assert!(!Orchestrator::is_unrecoverable_session_error(
+        assert!(!TaskManagerEngine::is_unrecoverable_session_error(
             "RATE_LIMIT: 429"
         ));
 
