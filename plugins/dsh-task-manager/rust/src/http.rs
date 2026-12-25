@@ -840,7 +840,11 @@ mod tests {
             ]
         })
         .to_string();
-        let created = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/tasks", &valid)).await;
+        let created = handle_http(
+            &engine,
+            req("POST", "/plugins/dsh-task-manager/tasks", &valid),
+        )
+        .await;
         assert_eq!(created.status, 201);
         let body: Value = serde_json::from_str(&created.body).unwrap();
         assert_eq!(body["attachments"].as_array().unwrap().len(), 2);
@@ -853,7 +857,11 @@ mod tests {
             "attachments": [{ "kind": "file", "attachment": { "attachmentId": "bad", "name": "x.bin", "bytes": 1 } }]
         })
         .to_string();
-        let rejected = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/tasks", &bad)).await;
+        let rejected = handle_http(
+            &engine,
+            req("POST", "/plugins/dsh-task-manager/tasks", &bad),
+        )
+        .await;
         assert_eq!(rejected.status, 400);
         let err_body: Value = serde_json::from_str(&rejected.body).unwrap();
         assert_eq!(err_body["code"], "INVALID_INPUT");

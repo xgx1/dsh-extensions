@@ -18,7 +18,8 @@ pub const MAX_TASK_ATTACHMENTS: usize = 20;
 /// 附件展示名最大字符数（与 attachment-local 的 255 字节叶名清洗保守对齐）。
 pub const MAX_TASK_ATTACHMENT_NAME_CHARS: usize = 255;
 /// 图片通道接受的 4 种栅格图媒体类型（与 DSH attachment 服务一致）。
-pub const TASK_IMAGE_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+pub const TASK_IMAGE_MEDIA_TYPES: [&str; 4] =
+    ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -169,7 +170,11 @@ pub struct FileAttachmentRef {
 
 /// 任务卡片附件：归一化图片（image）或原样文件/视频（file）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum TaskAttachment {
     Image {
         #[serde(rename = "attachment")]
@@ -274,7 +279,9 @@ pub fn validate_task_attachments(raw: Vec<TaskAttachment>) -> Result<Vec<TaskAtt
                 if attachment.width == 0 || attachment.height == 0 {
                     return Err(OrchestratorError::new(
                         ErrorCode::InvalidInput,
-                        format!("{field}: image attachment width and height must be greater than 0"),
+                        format!(
+                            "{field}: image attachment width and height must be greater than 0"
+                        ),
                     ));
                 }
                 if let Some(name) = attachment.name.as_deref() {
@@ -309,7 +316,10 @@ pub fn validate_task_attachments(raw: Vec<TaskAttachment>) -> Result<Vec<TaskAtt
 }
 
 /// 合并两组任务附件：保留先出现顺序按 attachmentId 去重，并重新执行校验与上限检查。
-pub fn merge_task_attachments(base: &[TaskAttachment], extra: &[TaskAttachment]) -> Result<Vec<TaskAttachment>> {
+pub fn merge_task_attachments(
+    base: &[TaskAttachment],
+    extra: &[TaskAttachment],
+) -> Result<Vec<TaskAttachment>> {
     let mut combined = Vec::with_capacity(base.len() + extra.len());
     combined.extend(base.iter().cloned());
     combined.extend(extra.iter().cloned());
@@ -1178,7 +1188,10 @@ mod tests {
         let image = image_attachment(&"a".repeat(64), "image/png");
         let value = serde_json::to_value(&image).unwrap();
         assert_eq!(value["kind"], "image");
-        assert_eq!(value["attachment"]["attachmentId"], format!("sha256:{}", "a".repeat(64)));
+        assert_eq!(
+            value["attachment"]["attachmentId"],
+            format!("sha256:{}", "a".repeat(64))
+        );
         assert_eq!(value["attachment"]["mediaType"], "image/png");
         assert_eq!(value["attachment"]["width"], 800);
         assert_eq!(value["addedAt"], 100);
@@ -1207,7 +1220,8 @@ mod tests {
         let err = validate_task_attachments(many).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
 
-        let merged = merge_task_attachments(std::slice::from_ref(&a), &[a.clone(), b.clone()]).unwrap();
+        let merged =
+            merge_task_attachments(std::slice::from_ref(&a), &[a.clone(), b.clone()]).unwrap();
         assert_eq!(merged.len(), 2);
     }
 
@@ -1288,7 +1302,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_task_attachments_accepts_the_exact_limit_and_rejects_control_chars_and_blank_names() {
+    fn validate_task_attachments_accepts_the_exact_limit_and_rejects_control_chars_and_blank_names()
+    {
         let exact: Vec<TaskAttachment> = (0..MAX_TASK_ATTACHMENTS)
             .map(|i| file_attachment(&format!("{i:064x}")))
             .collect();
