@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
 import { McpClientHost, type McpServerInstance } from '@deepseek-ai/dsh-mcp-client'
@@ -186,7 +187,10 @@ function discoverRestrictableToolNames(toolsService: ToolsService, scope: ScopeK
 }
 
 export function apply(ctx: Context, pluginConfig: PluginConfig = {}): void {
-  const globalConfig = loadContextGroupsConfig(pluginConfig.configPath ?? '~/.dsh/context-groups.toml')
+  const defaultConfigPath = process.env.DSH_HOME
+    ? join(process.env.DSH_HOME, 'context-groups.toml')
+    : '~/.dsh/context-groups.toml'
+  const globalConfig = loadContextGroupsConfig(pluginConfig.configPath ?? defaultConfigPath)
   const globalEffective = mergeConfigs(globalConfig)
   const globalSkillsRoot = pluginConfig.skillsRoot ?? '~/.dsh/skills'
   const realpathCache = new Map<string, string>()
