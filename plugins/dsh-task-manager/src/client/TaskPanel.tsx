@@ -1029,6 +1029,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                         <span className="dsh-taskm-pill" data-task-attachments-count={task.attachments!.length}>{`${t('attachCountLabel')} ${task.attachments!.length}`}</span>
                       ) : null}
                       {openQ.length > 0 ? <span className="dsh-taskm-pill is-warn" data-open-questions={openQ.length}>{`${t('questionsTitle')} ${openQ.length}`}</span> : null}
+                      {task.structureReview?.pending ? <span className="dsh-taskm-pill is-warn" data-structure-review-pending="true">{t('structureReviewPending')}</span> : null}
                       {awaitingAcceptance ? (
                         <span className={task.needsReview && readyGateCount === 0 ? 'dsh-taskm-pill is-warn' : 'dsh-taskm-pill is-await-accept'} data-awaiting-acceptance="true">
                           {readyGateCount > 0 ? `${t('gateReadyCountLabel')} ${readyGateCount}` : task.needsReview ? t('needsReview') : t('filterAwaitingAcceptance')}

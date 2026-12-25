@@ -23,8 +23,13 @@ use crate::models::{
     now_ms, split_model_route, strip_done_title_suffix, summarize_projects, validate_session_ids,
     validate_task_attachments,
 };
+use crate::models::{
+    AutoDecision, LastStructureReview, Priority, SafetyGateLevel, StructureDiagnostics,
+    StructureReviewHold,
+};
 use crate::resume::{self, EventDecision, LiveAgent, ResumeSelection, StoredHeader};
 use crate::store::Store;
+use crate::structure;
 use crate::workspaces;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +46,8 @@ const ERROR_RETRY_COOLDOWN_MS: i64 = 15_000;
 const DEFAULT_RECONCILE_LIMIT: usize = 50;
 const EMPTY_GOAL_NUDGE_COOLDOWN_MS: i64 = 600_000;
 const MAX_EMPTY_GOAL_NUDGES_PER_SNAPSHOT: u32 = 2;
+const STRUCTURE_NUDGE_COOLDOWN_MS: i64 = 300_000;
+const MAX_STRUCTURE_NUDGES_PER_SNAPSHOT: u32 = 2;
 const GUIDE_LAUNCH_TIMEOUT_SECS: u64 = 120;
 const GUIDE_LAUNCH_OUTPUT_MAX: usize = 4000;
 /// 启动命令的前缀：把显示环境切到用户生产桌面（PROD_* 由 agent 桌面钩子在 AGENT_DESKTOP=0 时导出）。
@@ -101,6 +108,8 @@ pub struct CreateTaskInput {
     pub skip_test: Option<bool>,
     pub start_now: bool,
     pub source: Option<String>,
+    /// 跳过「先审视、后启动」hold（manager 已审视过、直接创建并马上要跑的任务用）。
+    pub skip_review: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -141,7 +150,7 @@ pub struct GateUpsertInput {
     pub review_brief: Option<ReviewBriefInput>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskUpsertInput {
     #[serde(default)]
@@ -170,6 +179,10 @@ pub struct TaskUpsertInput {
     pub model: Option<String>,
     #[serde(default)]
     pub skip_test: Option<bool>,
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    #[serde(default)]
+    pub order: Option<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -202,7 +215,22 @@ pub struct RefactorPlanInput {
     #[serde(default)]
     pub remove_task_ids: Vec<String>,
     #[serde(default)]
+    pub split_tasks: Vec<TaskSplitInput>,
+    #[serde(default)]
+    pub review_summary: Option<String>,
+    #[serde(default)]
     pub auto_start: Option<bool>,
+}
+
+/// 拆分原语：把一张未开始任务拆成多张子任务并重连下游依赖。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSplitInput {
+    pub task_id: String,
+    pub into: Vec<TaskUpsertInput>,
+    /// 下游重连方式：`all`（默认，依赖全部子任务）或 `any`（只依赖首个子任务）。
+    #[serde(default)]
+    pub link_downstream: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,6 +245,12 @@ pub struct RefactorPlanResult {
     pub pruned_empty_goal_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub empty_goal_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<StructureDiagnostics>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -336,9 +370,8 @@ fn routing_warnings(routing: &ModelRoutingConfig, catalog: &[ModelCatalogEntry])
         }
     }
     if routing.escalation_ladder.is_empty() {
-        warnings.push(
-            "escalationLadder 为空：任务执行会话无法派发，请至少配置 1 档模型".to_string(),
-        );
+        warnings
+            .push("escalationLadder 为空：任务执行会话无法派发，请至少配置 1 档模型".to_string());
     }
     warnings
 }
@@ -578,6 +611,8 @@ pub struct ReconcileResult {
     pub inbox_failed: usize,
     #[serde(default)]
     pub empty_goal_nudged: usize,
+    #[serde(default)]
+    pub structure_nudged: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -608,6 +643,7 @@ pub struct TaskManagerEngine {
     pub(crate) worktree_lock: tokio::sync::Mutex<()>,
     reconcile_lock: tokio::sync::Mutex<()>,
     empty_goal_nudges: std::sync::Mutex<HashMap<String, EmptyGoalNudgeState>>,
+    structure_nudges: std::sync::Mutex<HashMap<String, EmptyGoalNudgeState>>,
     errored_sessions: std::sync::Mutex<HashMap<String, (i64, String)>>,
     errored_models: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
@@ -624,6 +660,7 @@ impl TaskManagerEngine {
             worktree_lock: tokio::sync::Mutex::new(()),
             reconcile_lock: tokio::sync::Mutex::new(()),
             empty_goal_nudges: std::sync::Mutex::new(HashMap::new()),
+            structure_nudges: std::sync::Mutex::new(HashMap::new()),
             errored_sessions: std::sync::Mutex::new(HashMap::new()),
             errored_models: std::sync::Mutex::new(HashMap::new()),
         }
@@ -1576,6 +1613,12 @@ impl TaskManagerEngine {
                     .map(ToString::to_string),
                 goal_id: None,
                 batch: None,
+                priority: None,
+                order: 0,
+                structure_review: Some(StructureReviewHold {
+                    pending: true,
+                    since: stamp,
+                }),
                 depends_on: Vec::new(),
                 pause_reason: None,
                 model: None,
@@ -1731,6 +1774,16 @@ impl TaskManagerEngine {
                 .map(ToString::to_string),
             goal_id: input.goal_id.and_then(trim_opt),
             batch: input.batch.and_then(trim_opt),
+            priority: None,
+            order: 0,
+            structure_review: if input.skip_review.unwrap_or(false) {
+                None
+            } else {
+                Some(StructureReviewHold {
+                    pending: true,
+                    since: stamp,
+                })
+            },
             depends_on: input.depends_on.into_iter().filter_map(trim_opt).collect(),
             pause_reason: None,
             model,
@@ -3310,10 +3363,23 @@ impl TaskManagerEngine {
                 Ok(t) => t,
                 Err(_) => return Vec::new(),
             };
-            let proj_tasks: Vec<TaskRecord> = all_tasks
+            let mut proj_tasks: Vec<TaskRecord> = all_tasks
                 .into_iter()
                 .filter(|t| t.project == project_root)
                 .collect();
+            // 新任务「先审视、后启动」hold：到期自动放行（不等人，也不会永久卡住调度）。
+            let now = now_ms();
+            for task in proj_tasks.iter_mut() {
+                let Some(hold) = task.structure_review.as_mut() else {
+                    continue;
+                };
+                if hold.pending
+                    && now.saturating_sub(hold.since) >= structure::STRUCTURE_REVIEW_HOLD_MS
+                {
+                    hold.pending = false;
+                    let _ = self.store.upsert_task(task);
+                }
+            }
             let ready = graph::select_ready_tasks(graph.as_ref(), &proj_tasks, effective_max);
             (ready, proj_tasks)
         };
@@ -3377,6 +3443,8 @@ impl TaskManagerEngine {
             removed_task_ids,
             pruned_empty_goal_ids,
             empty_goal_ids,
+            review_summary_out,
+            warnings,
         ) = {
             let _graph_guard = self.graph_locks.lock(&project_root).await;
             let mut graph = self
@@ -3388,6 +3456,8 @@ impl TaskManagerEngine {
                     goals: Vec::new(),
                     gates: Vec::new(),
                     updated_at: stamp,
+
+                    ..Default::default()
                 });
             let all_tasks = self.store.list_tasks()?;
             let other_ids: HashSet<String> = all_tasks
@@ -3422,6 +3492,71 @@ impl TaskManagerEngine {
                         .map(ToString::to_string)
                 });
             let default_global_sid = console.global.map(|g| g.session_id);
+
+            let mut warnings: Vec<String> = Vec::new();
+            let mut changed_task_ids: HashSet<String> = HashSet::new();
+            // 删除/拆分的 queued 任务审计快照：(action, detail)
+            let mut audit_snapshots: Vec<(String, String)> = Vec::new();
+
+            let rm_goals_pre: HashSet<String> = input
+                .remove_goal_ids
+                .iter()
+                .filter_map(|s| trim_opt(s.clone()))
+                .collect();
+            let remove_ids_input: HashSet<String> = input
+                .remove_task_ids
+                .iter()
+                .filter_map(|s| trim_opt(s.clone()))
+                .collect();
+            let merge_source_ids: HashSet<String> = input
+                .merge_tasks
+                .iter()
+                .flat_map(|m| m.merge_from_task_ids.iter().cloned())
+                .filter_map(trim_opt)
+                .collect();
+            let split_source_ids: HashSet<String> = input
+                .split_tasks
+                .iter()
+                .map(|s| s.task_id.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let reassigned_goal_ids: HashSet<String> = input
+                .upsert_tasks
+                .iter()
+                .filter_map(|t| {
+                    let id = t.id.as_deref()?.trim().to_string();
+                    let new_goal = t.goal_id.as_deref().map(str::trim).unwrap_or("");
+                    if new_goal.is_empty() || rm_goals_pre.contains(new_goal) {
+                        None
+                    } else {
+                        Some(id)
+                    }
+                })
+                .collect();
+            // 非空目标保护：目标下仍有任务，且这些任务既没被迁出/合并/拆分/删除 → 拒绝 removeGoalIds。
+            if !rm_goals_pre.is_empty() {
+                for task in proj_tasks.values() {
+                    let Some(gid) = task.goal_id.as_deref() else {
+                        continue;
+                    };
+                    if !rm_goals_pre.contains(gid) {
+                        continue;
+                    }
+                    let moved = reassigned_goal_ids.contains(&task.id)
+                        || remove_ids_input.contains(&task.id)
+                        || merge_source_ids.contains(&task.id)
+                        || split_source_ids.contains(&task.id);
+                    if !moved {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidInput,
+                            format!(
+                                "目标 {gid} 非空：仍关联任务 {}；请先在同一批 task_refactor 里用 upsertTasks 迁出任务（或 merge/split/removeTaskIds），否则不允许 removeGoalIds",
+                                task.id
+                            ),
+                        ));
+                    }
+                }
+            }
 
             // 1. Remove gates
             let rm_gates: HashSet<String> = input
@@ -3647,14 +3782,28 @@ impl TaskManagerEngine {
             let mut merged_count = 0usize;
             for merge in input.merge_tasks {
                 let target_id = merge.target_task_id.trim().to_string();
-                if !proj_tasks.contains_key(&target_id) {
+                let Some(target_snapshot) = proj_tasks.get(&target_id) else {
                     return Err(OrchestratorError::new(
                         ErrorCode::TaskNotFound,
                         format!("merge target task {target_id} not found in project"),
                     ));
+                };
+                if structure::is_started(target_snapshot) {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::TaskRunning,
+                        format!(
+                            "merge target task {target_id} is already started ({}); only unstarted queued/paused tasks can absorb merges",
+                            target_snapshot.status
+                        ),
+                    ));
                 }
                 let mut appended = Vec::new();
                 let mut merged_attachments: Vec<TaskAttachment> = Vec::new();
+                let mut source_deps: Vec<String> = Vec::new();
+                let mut inherit_goal: Option<String> = None;
+                let mut inherit_batch: Option<String> = None;
+                let mut inherit_model: Option<String> = None;
+                let mut inherit_skip_test = false;
                 for raw_from in merge.merge_from_task_ids {
                     let from_id = raw_from.trim().to_string();
                     if from_id.is_empty() || from_id == target_id {
@@ -3666,19 +3815,42 @@ impl TaskManagerEngine {
                             format!("merge source task {from_id} not found in project"),
                         ));
                     };
-                    if from_task.status == Status::Running {
+                    if structure::is_started(from_task) {
                         return Err(OrchestratorError::new(
                             ErrorCode::TaskRunning,
-                            format!("cannot merge running task {from_id}; pause it first"),
+                            format!(
+                                "cannot merge started task {from_id} ({}); only unstarted queued/paused tasks can be merged",
+                                from_task.status
+                            ),
                         ));
                     }
+                    audit_snapshots.push((
+                        "structure-merge".into(),
+                        serde_json::to_string(from_task).unwrap_or_default(),
+                    ));
                     appended.push(format!(
-                        "[合并自 {}] {}",
+                        "[合并自 {from_id} · {}] {}",
                         from_task.title, from_task.content
                     ));
                     merged_attachments.extend(from_task.attachments.iter().cloned());
+                    for dep in &from_task.depends_on {
+                        if !source_deps.contains(dep) && dep != &from_id && dep != &target_id {
+                            source_deps.push(dep.clone());
+                        }
+                    }
+                    if inherit_goal.is_none() {
+                        inherit_goal = from_task.goal_id.clone();
+                    }
+                    if inherit_batch.is_none() {
+                        inherit_batch = from_task.batch.clone();
+                    }
+                    if inherit_model.is_none() {
+                        inherit_model = from_task.model.clone();
+                    }
+                    inherit_skip_test |= from_task.skip_test;
                     proj_tasks.remove(&from_id);
                     deleted_ids.push(from_id.clone());
+                    changed_task_ids.insert(from_id.clone());
                     merged_count += 1;
                     // Rewrite any depends_on pointing to from_id -> target_id
                     for t in proj_tasks.values_mut() {
@@ -3704,34 +3876,81 @@ impl TaskManagerEngine {
                         target.attachments =
                             merge_task_attachments(&target.attachments, &merged_attachments)?;
                     }
+                    // 依赖并集：dependsOn = union(target, sources) - self
+                    for dep in source_deps {
+                        if !target.depends_on.contains(&dep) {
+                            target.depends_on.push(dep);
+                        }
+                    }
+                    target.depends_on.retain(|d| d != &target_id);
+                    // 元数据继承：目标为空时继承第一个有值的源任务
+                    if target.goal_id.is_none() {
+                        target.goal_id = inherit_goal;
+                    }
+                    if target.batch.is_none() {
+                        target.batch = inherit_batch;
+                    }
+                    if target.model.is_none() {
+                        target.model = inherit_model;
+                    }
+                    if !target.skip_test && inherit_skip_test {
+                        target.skip_test = true;
+                    }
                     target.updated_at = stamp;
+                    changed_task_ids.insert(target_id.clone());
                 }
             }
 
-            // 6. Remove obsolete tasks
-            for raw_id in input.remove_task_ids {
-                let rm_id = raw_id.trim().to_string();
-                if rm_id.is_empty() {
+            // 6. Remove obsolete tasks（仅未开始任务；仍有下游依赖时拒绝，避免静默丢依赖）
+            let rm_ids: HashSet<String> = input
+                .remove_task_ids
+                .iter()
+                .filter_map(|s| trim_opt(s.clone()))
+                .collect();
+            for rm_id in &rm_ids {
+                let Some(existing) = proj_tasks.get(rm_id) else {
                     continue;
+                };
+                if structure::is_started(existing) {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::TaskRunning,
+                        format!(
+                            "cannot remove task {rm_id}（状态 {}）：只允许删除未开始（queued/paused）任务",
+                            existing.status
+                        ),
+                    ));
                 }
-                if let Some(existing) = proj_tasks.get(&rm_id) {
-                    if existing.status == Status::Running {
-                        return Err(OrchestratorError::new(
-                            ErrorCode::TaskRunning,
-                            format!("cannot remove running task {rm_id}; pause it first"),
-                        ));
-                    }
-                    proj_tasks.remove(&rm_id);
-                    deleted_ids.push(rm_id.clone());
-                    for t in proj_tasks.values_mut() {
-                        t.depends_on.retain(|d| d != &rm_id);
-                    }
+                let remaining: Vec<TaskRecord> = proj_tasks
+                    .values()
+                    .filter(|t| t.id != *rm_id && !rm_ids.contains(&t.id))
+                    .cloned()
+                    .collect();
+                let dependents = structure::dependents_of(&remaining, rm_id);
+                if !dependents.is_empty() {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "task {rm_id} 仍被 {} 依赖；请先用 mergeTasks/splitTasks/upsertTasks 重连下游依赖再删除",
+                            dependents.join(", ")
+                        ),
+                    ));
                 }
+                audit_snapshots.push((
+                    "structure-remove".into(),
+                    serde_json::to_string(existing).unwrap_or_default(),
+                ));
+                proj_tasks.remove(rm_id);
+                deleted_ids.push(rm_id.clone());
+                changed_task_ids.insert(rm_id.clone());
             }
 
-            // 6.5 Reject per-task model routes outside the ladder or not offered by the host before any mutation.
+            // 6.5 显式 model 总生效：传了就校验并落库，不再因 aiAutoSelect 关闭被静默忽略。
             let routing_for_models = self.store.load_routing().unwrap_or_default();
-            for t_in in &input.upsert_tasks {
+            for t_in in input
+                .upsert_tasks
+                .iter()
+                .chain(input.split_tasks.iter().flat_map(|s| s.into.iter()))
+            {
                 if let Some(raw) = t_in
                     .model
                     .as_deref()
@@ -3741,20 +3960,62 @@ impl TaskManagerEngine {
                     if routing_for_models.ai_auto_select {
                         self.check_task_model_route(raw, &routing_for_models)
                             .await?;
+                    } else if let Some(canonical) = Self::canonical_model_route(raw) {
+                        self.check_model_route(&canonical).await?;
+                        warnings.push(format!(
+                            "aiAutoSelect 关闭：显式模型 {raw} 不在 escalationLadder 中，仍按任务设置生效"
+                        ));
                     } else {
-                        eprintln!(
-                            "[routing] ignoring per-task model {raw:?} on task_refactor because aiAutoSelect is off"
-                        );
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidInput,
+                            format!("invalid model route {raw:?}; expected provider/model"),
+                        ));
                     }
                 }
             }
 
-            // 7. Upsert tasks
+            // 7. Upsert tasks（只允许对未开始任务改依赖/目标/暂停/模型；已开始任务整批拒绝）
             for t_in in input.upsert_tasks {
                 let req_id = t_in.id.and_then(trim_opt);
                 if let Some(ref existing_id) = req_id
                     && let Some(existing) = proj_tasks.get_mut(existing_id)
                 {
+                    if structure::is_started(existing) {
+                        let mut rejected: Vec<&str> = Vec::new();
+                        if let Some(deps) = t_in.depends_on.as_ref() {
+                            let next: Vec<String> =
+                                deps.iter().filter_map(|d| trim_opt(d.clone())).collect();
+                            if next != existing.depends_on {
+                                rejected.push("dependsOn");
+                            }
+                        }
+                        // done/failed 的 goalId 只是编排图分组（不重启会话），允许归档归类；
+                        // running/waiting 的任务改目标会立刻影响就绪判定，整批拒绝。
+                        if matches!(existing.status, Status::Running | Status::Waiting)
+                            && let Some(gid) = t_in.goal_id.as_deref()
+                            && trim_opt(gid.to_string()) != existing.goal_id
+                        {
+                            rejected.push("goalId");
+                        }
+                        if t_in.paused.is_some() && existing.status != Status::Paused {
+                            rejected.push("paused");
+                        }
+                        if let Some(raw) = t_in.model.as_deref()
+                            && Self::canonical_model_route(raw) != existing.model
+                        {
+                            rejected.push("model");
+                        }
+                        if !rejected.is_empty() {
+                            return Err(OrchestratorError::new(
+                                ErrorCode::InvalidInput,
+                                format!(
+                                    "task {existing_id} 已开始（{}），只允许调整未开始任务；被拒绝的字段：{}",
+                                    existing.status,
+                                    rejected.join(", ")
+                                ),
+                            ));
+                        }
+                    }
                     if let Some(title) = t_in.title.and_then(trim_opt) {
                         existing.title = strip_done_title_suffix(&title);
                     }
@@ -3782,36 +4043,49 @@ impl TaskManagerEngine {
                     if let Some(st) = t_in.skip_test {
                         existing.skip_test = st;
                     }
+                    if let Some(pr) = t_in.priority {
+                        existing.priority = Some(pr);
+                    }
+                    if let Some(ord) = t_in.order {
+                        existing.order = ord;
+                    }
                     if let Some(ref raw_model) = t_in.model {
-                        let routing = self.store.load_routing().unwrap_or_default();
-                        if routing.ai_auto_select
-                            && let Some(canonical) = Self::canonical_model_route(raw_model)
-                        {
-                            existing.model = Some(canonical);
-                        }
+                        existing.model = Self::canonical_model_route(raw_model);
                     }
                     if let Some(paused) = t_in.paused {
-                        if paused
-                            && matches!(
-                                existing.status,
-                                Status::Queued | Status::Running | Status::Waiting
-                            )
-                        {
+                        if paused {
+                            if !matches!(existing.status, Status::Queued | Status::Paused)
+                                || existing.exec_session_id.is_some()
+                            {
+                                return Err(OrchestratorError::new(
+                                    ErrorCode::InvalidInput,
+                                    format!(
+                                        "paused 仅接受未开始（queued/paused）任务；任务 {existing_id} 当前 {} 不允许暂停",
+                                        existing.status
+                                    ),
+                                ));
+                            }
                             existing.status = Status::Paused;
                             existing.pause_reason = t_in
                                 .pause_reason
+                                .clone()
                                 .and_then(trim_opt)
                                 .or_else(|| Some("项目管理器重构暂缓".into()));
-                        } else if !paused && existing.status == Status::Paused {
+                        } else if existing.status == Status::Paused {
+                            if existing.exec_session_id.is_some() {
+                                return Err(OrchestratorError::new(
+                                    ErrorCode::InvalidInput,
+                                    format!(
+                                        "任务 {existing_id} 已有执行会话，恢复请用 task_start 保证会话真唤醒"
+                                    ),
+                                ));
+                            }
                             existing.pause_reason = None;
-                            existing.status = if existing.exec_session_id.is_some() {
-                                Status::Running
-                            } else {
-                                Status::Queued
-                            };
+                            existing.status = Status::Queued;
                         }
                     }
                     existing.updated_at = stamp;
+                    changed_task_ids.insert(existing_id.clone());
                 } else {
                     let content = t_in.content.and_then(trim_opt).ok_or_else(|| {
                         OrchestratorError::new(
@@ -3836,10 +4110,11 @@ impl TaskManagerEngine {
                         None => uuid::Uuid::new_v4().to_string(),
                     };
                     let is_paused = t_in.paused.unwrap_or(false);
+                    let model = t_in.model.as_deref().and_then(Self::canonical_model_route);
                     proj_tasks.insert(
                         tid.clone(),
                         TaskRecord {
-                            id: tid,
+                            id: tid.clone(),
                             title,
                             content,
                             attachments,
@@ -3866,6 +4141,9 @@ impl TaskManagerEngine {
                             source: None,
                             goal_id: t_in.goal_id.and_then(trim_opt),
                             batch: t_in.batch.and_then(trim_opt),
+                            priority: t_in.priority,
+                            order: t_in.order.unwrap_or(0),
+                            structure_review: None,
                             depends_on: t_in
                                 .depends_on
                                 .unwrap_or_default()
@@ -3874,19 +4152,13 @@ impl TaskManagerEngine {
                                 .collect(),
                             pause_reason: if is_paused {
                                 t_in.pause_reason
+                                    .clone()
                                     .and_then(trim_opt)
                                     .or_else(|| Some("项目管理器暂缓".into()))
                             } else {
                                 None
                             },
-                            model: {
-                                let routing = self.store.load_routing().unwrap_or_default();
-                                if routing.ai_auto_select {
-                                    t_in.model.as_deref().and_then(Self::canonical_model_route)
-                                } else {
-                                    None
-                                }
-                            },
+                            model,
                             escalation_index: 0,
                             model_history: Vec::new(),
                             needs_review: t_in.needs_review.unwrap_or(false),
@@ -3900,6 +4172,203 @@ impl TaskManagerEngine {
                             ..Default::default()
                         },
                     );
+                    changed_task_ids.insert(tid);
+                }
+            }
+
+            // 7a. Split unstarted tasks into independently verifiable parts and rewire downstream deps.
+            for split in input.split_tasks {
+                let src_id = split.task_id.trim().to_string();
+                let Some(src) = proj_tasks.get(&src_id).cloned() else {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::TaskNotFound,
+                        format!("split source task {src_id} not found in project"),
+                    ));
+                };
+                if !structure::is_unstarted(&src) {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::TaskRunning,
+                        format!(
+                            "splitTasks 只接受未开始 queued 任务；{src_id} 当前 {}",
+                            src.status
+                        ),
+                    ));
+                }
+                if split.into.is_empty() {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        "splitTasks.into 至少需要 1 张子任务",
+                    ));
+                }
+                let link_mode = split
+                    .link_downstream
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("all")
+                    .to_string();
+                if !matches!(link_mode.as_str(), "all" | "any") {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "splitTasks.linkDownstream 只支持 all 或 any（收到 {link_mode:?}）"
+                        ),
+                    ));
+                }
+                let downstream: Vec<TaskRecord> = proj_tasks
+                    .values()
+                    .filter(|t| t.id != src_id && t.depends_on.iter().any(|d| d == &src_id))
+                    .cloned()
+                    .collect();
+                for dep in &downstream {
+                    if !structure::is_unstarted(dep) {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::TaskRunning,
+                            format!(
+                                "无法拆分 {src_id}：下游任务 {} 已开始（{}），请先重连或等它完成",
+                                dep.id, dep.status
+                            ),
+                        ));
+                    }
+                }
+                audit_snapshots.push((
+                    "structure-split".into(),
+                    serde_json::to_string(&src).unwrap_or_default(),
+                ));
+                let mut new_ids: Vec<String> = Vec::new();
+                for child in split.into {
+                    let content = child.content.and_then(trim_opt).ok_or_else(|| {
+                        OrchestratorError::new(
+                            ErrorCode::InvalidInput,
+                            "splitTasks 的每张子任务都需要 content",
+                        )
+                    })?;
+                    let tid = match child.id.and_then(trim_opt) {
+                        Some(custom)
+                            if !other_ids.contains(&custom)
+                                && !proj_tasks.contains_key(&custom) =>
+                        {
+                            custom
+                        }
+                        Some(colliding) => {
+                            return Err(OrchestratorError::new(
+                                ErrorCode::InvalidInput,
+                                format!("split 子任务 id {colliding} 已被占用"),
+                            ));
+                        }
+                        None => uuid::Uuid::new_v4().to_string(),
+                    };
+                    let title = child
+                        .title
+                        .and_then(trim_opt)
+                        .unwrap_or_else(|| auto_title(&content));
+                    let mut depends_on: Vec<String> = child
+                        .depends_on
+                        .unwrap_or_else(|| src.depends_on.clone())
+                        .into_iter()
+                        .filter_map(trim_opt)
+                        .filter(|d| d != &tid && d != &src_id)
+                        .collect();
+                    depends_on.dedup();
+                    let is_paused = child.paused.unwrap_or(false);
+                    proj_tasks.insert(
+                        tid.clone(),
+                        TaskRecord {
+                            id: tid.clone(),
+                            title,
+                            content,
+                            attachments: validate_task_attachments(
+                                child.attachments.unwrap_or_default(),
+                            )?,
+                            status: if is_paused {
+                                Status::Paused
+                            } else {
+                                Status::Queued
+                            },
+                            project: src.project.clone(),
+                            directory: src.directory.clone(),
+                            run_mode: child.run_mode.unwrap_or(src.run_mode),
+                            worktree_branch: None,
+                            worktree_path: None,
+                            global_session_id: src.global_session_id.clone(),
+                            project_session_id: src.project_session_id.clone(),
+                            exec_session_id: None,
+                            phase: TaskPhase::Dev,
+                            test_session_id: None,
+                            test_model: None,
+                            test_round: 0,
+                            test_nudge_count: 0,
+                            skip_test: child.skip_test.unwrap_or(src.skip_test),
+                            pending_acceptance_feedback: None,
+                            source: src.source.clone(),
+                            goal_id: child
+                                .goal_id
+                                .and_then(trim_opt)
+                                .or_else(|| src.goal_id.clone()),
+                            batch: child.batch.and_then(trim_opt).or_else(|| src.batch.clone()),
+                            priority: child.priority.or(src.priority),
+                            order: child.order.unwrap_or(src.order),
+                            structure_review: None,
+                            depends_on,
+                            pause_reason: if is_paused {
+                                child
+                                    .pause_reason
+                                    .and_then(trim_opt)
+                                    .or_else(|| Some("拆分后暂缓".into()))
+                            } else {
+                                None
+                            },
+                            model: child
+                                .model
+                                .as_deref()
+                                .and_then(Self::canonical_model_route)
+                                .or_else(|| src.model.clone()),
+                            escalation_index: 0,
+                            model_history: Vec::new(),
+                            needs_review: child.needs_review.unwrap_or(src.needs_review),
+                            acknowledged: false,
+                            auto_retries: 0,
+                            questions: Vec::new(),
+                            report: None,
+                            reports: Vec::new(),
+                            created_at: stamp,
+                            updated_at: stamp,
+                            ..Default::default()
+                        },
+                    );
+                    new_ids.push(tid);
+                }
+                // 下游重连：all → 依赖全部子任务；any → 只依赖首个子任务
+                let replacement: Vec<String> = if link_mode == "any" {
+                    vec![new_ids[0].clone()]
+                } else {
+                    new_ids.clone()
+                };
+                for task in proj_tasks.values_mut() {
+                    if task.id == src_id || !task.depends_on.iter().any(|d| d == &src_id) {
+                        continue;
+                    }
+                    let mut next: Vec<String> = Vec::new();
+                    for dep in task.depends_on.drain(..) {
+                        if dep == src_id {
+                            for r in &replacement {
+                                if !next.contains(r) {
+                                    next.push(r.clone());
+                                }
+                            }
+                        } else if !next.contains(&dep) {
+                            next.push(dep);
+                        }
+                    }
+                    task.depends_on = next;
+                    task.updated_at = stamp;
+                    changed_task_ids.insert(task.id.clone());
+                }
+                proj_tasks.remove(&src_id);
+                deleted_ids.push(src_id.clone());
+                changed_task_ids.insert(src_id);
+                for id in &new_ids {
+                    changed_task_ids.insert(id.clone());
                 }
             }
 
@@ -3954,7 +4423,37 @@ impl TaskManagerEngine {
                 }
             }
 
-            // 8. Validate combined DAG & task-to-goal references BEFORE any disk write.
+            // 8. 结构审视留痕：reviewSummary 写 lastStructureReview 并清掉本项目的待审视 hold。
+            let review_summary_out: Option<String> =
+                match input.review_summary.as_deref().map(str::trim) {
+                    Some(summary) if !summary.is_empty() => {
+                        if summary.chars().count() > structure::MAX_REVIEW_SUMMARY_CHARS {
+                            return Err(OrchestratorError::new(
+                                ErrorCode::InvalidInput,
+                                format!(
+                                    "reviewSummary 超过 {} 字符上限",
+                                    structure::MAX_REVIEW_SUMMARY_CHARS
+                                ),
+                            ));
+                        }
+                        Some(summary.to_string())
+                    }
+                    _ => None,
+                };
+            let mut cleared_review_count = 0usize;
+            if review_summary_out.is_some() {
+                for task in proj_tasks.values_mut() {
+                    if let Some(hold) = task.structure_review.as_mut()
+                        && hold.pending
+                    {
+                        hold.pending = false;
+                        cleared_review_count += 1;
+                        changed_task_ids.insert(task.id.clone());
+                    }
+                }
+            }
+
+            // 9. Validate combined DAG & task-to-goal references BEFORE any disk write.
             graph::validate_graph(&graph)?;
             let valid_goals: HashSet<&str> = graph.goals.iter().map(|g| g.id.as_str()).collect();
             let tasks_vec: Vec<TaskRecord> = proj_tasks.values().cloned().collect();
@@ -3970,7 +4469,17 @@ impl TaskManagerEngine {
             }
             graph::validate_task_dependencies(&tasks_vec)?;
 
-            // 9. Persist validated graph & task mutations.
+            // 10. Persist validated graph & task mutations.
+            if let Some(summary) = &review_summary_out {
+                let mut ids: Vec<String> = changed_task_ids.iter().cloned().collect();
+                ids.sort();
+                graph.last_structure_review = Some(LastStructureReview {
+                    at: stamp,
+                    summary: summary.clone(),
+                    changed_task_ids: ids,
+                    cleared_review_count,
+                });
+            }
             graph.updated_at = stamp;
             self.store.upsert_graph(&graph)?;
             for t in &tasks_vec {
@@ -3979,6 +4488,35 @@ impl TaskManagerEngine {
             for rm in &deleted_ids {
                 let _ = self.store.delete_task(rm);
             }
+            // 审计：结构审视摘要与合并/拆分/删除前的任务快照（复用 decisions_audit 表）。
+            if let Some(summary) = &review_summary_out {
+                let detail = serde_json::json!({
+                    "summary": summary,
+                    "changedTaskIds": changed_task_ids.iter().cloned().collect::<Vec<_>>(),
+                    "clearedReviewCount": cleared_review_count,
+                    "warnings": warnings.clone(),
+                });
+                let decision = AutoDecision::new(
+                    "structure-review",
+                    "manager-structure-review",
+                    SafetyGateLevel::L0Safe,
+                    detail.to_string(),
+                    stamp,
+                )
+                .for_project(&project_root);
+                let _ = self.store.append_decision_audit(&decision);
+            }
+            for (action, detail) in &audit_snapshots {
+                let decision = AutoDecision::new(
+                    action.clone(),
+                    "manager-structure-review",
+                    SafetyGateLevel::L0Safe,
+                    detail.clone(),
+                    stamp,
+                )
+                .for_project(&project_root);
+                let _ = self.store.append_decision_audit(&decision);
+            }
             (
                 graph,
                 tasks_vec,
@@ -3986,6 +4524,8 @@ impl TaskManagerEngine {
                 deleted_ids,
                 pruned_empty_goal_ids,
                 empty_goal_ids,
+                review_summary_out,
+                warnings,
             )
         };
 
@@ -4002,6 +4542,19 @@ impl TaskManagerEngine {
             self.list_tasks(Some(&project_root), None, None)?
         };
 
+        let is_git = git::is_git_repo(Path::new(&project_root)).await;
+        let max_concurrent = if is_git {
+            MAX_CONCURRENT_PER_PROJECT
+        } else {
+            1
+        };
+        let post_tasks: Vec<TaskRecord> = final_tasks
+            .iter()
+            .filter(|t| t.project == project_root)
+            .cloned()
+            .collect();
+        let diagnostics = structure::diagnose(Some(&saved_graph), &post_tasks, max_concurrent);
+
         Ok(RefactorPlanResult {
             graph: saved_graph,
             tasks: final_tasks,
@@ -4010,6 +4563,9 @@ impl TaskManagerEngine {
             auto_started,
             pruned_empty_goal_ids,
             empty_goal_ids,
+            review_summary: review_summary_out,
+            warnings,
+            diagnostics: Some(diagnostics),
         })
     }
 
@@ -4807,6 +5363,34 @@ impl TaskManagerEngine {
                     )
                     .await?;
                 let brief = briefs::refactor_request_brief(&project_root, req_text);
+                self.bridge
+                    .deliver_message(DeliverMessageRequest {
+                        session_id: manager.session_id.clone(),
+                        text: brief,
+                        source: MessageSourceKind::User,
+                    })
+                    .await?;
+                Ok(GraphActionResult {
+                    ok: true,
+                    graph: self.store.get_graph(&project_root)?,
+                    auto_started: Vec::new(),
+                    manager_session_id: Some(manager.session_id),
+                    reworked_task_id: None,
+                    escalated_model: None,
+                })
+            }
+            "structure-review" => {
+                // 看板「结构审视」按钮：发送同一份固定清单给项目管理器（即使无需改动也要 reviewSummary 留痕）。
+                let manager = self
+                    .ensure_manager_session(
+                        &project_root,
+                        Path::new(&project_root),
+                        PROJECT_MANAGER_PRESET,
+                        basename_of(&project_root),
+                    )
+                    .await?;
+                let brief =
+                    briefs::structure_review_request_brief(&project_root, input.text.as_deref());
                 self.bridge
                     .deliver_message(DeliverMessageRequest {
                         session_id: manager.session_id.clone(),
@@ -6000,12 +6584,15 @@ impl TaskManagerEngine {
         }
 
         let mut empty_goal_nudged = 0;
+        let mut structure_nudged = 0;
         if let Ok(graphs) = self.store.list_graphs() {
             for g in graphs {
                 let started = self.schedule_ready_tasks(&g.project).await;
                 let _ = self.maybe_start_gate_acceptance(&g.project).await;
                 if started.is_empty() && self.nudge_stalled_empty_goals(&g.project).await {
                     empty_goal_nudged += 1;
+                } else if self.nudge_structure_opportunity(&g.project).await {
+                    structure_nudged += 1;
                 }
             }
         }
@@ -6017,6 +6604,7 @@ impl TaskManagerEngine {
             inbox_processed,
             inbox_failed,
             empty_goal_nudged,
+            structure_nudged,
         })
     }
 
@@ -6110,6 +6698,97 @@ impl TaskManagerEngine {
                 EmptyGoalNudgeState {
                     graph_updated_at: graph.updated_at,
                     goal_sig,
+                    last_notified_ms: now,
+                    count: next_count,
+                },
+            );
+        }
+        true
+    }
+
+    /// 结构机会看门狗：有空槽空转/错误串行/孤儿 queued/待审视/空目标时提醒项目管理器（带防抖，不改任务）。
+    async fn nudge_structure_opportunity(&self, project: &str) -> bool {
+        let project_root = project.trim();
+        if project_root.is_empty() {
+            return false;
+        }
+        let console = match self.store.load_console() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let Some(manager) = console.projects.get(project_root) else {
+            return false;
+        };
+        let Some(graph) = self.store.get_graph(project_root).ok().flatten() else {
+            return false;
+        };
+        let proj_tasks: Vec<TaskRecord> = match self.store.list_tasks() {
+            Ok(all) => all
+                .into_iter()
+                .filter(|t| t.project == project_root)
+                .collect(),
+            Err(_) => return false,
+        };
+        let is_git = git::is_git_repo(Path::new(project_root)).await;
+        let max_concurrent = if is_git {
+            MAX_CONCURRENT_PER_PROJECT
+        } else {
+            1
+        };
+        let diag = structure::diagnose(Some(&graph), &proj_tasks, max_concurrent);
+        if !diag.has_opportunity() {
+            if let Ok(mut map) = self.structure_nudges.lock() {
+                map.remove(project_root);
+            }
+            return false;
+        }
+        let sig = diag.signature();
+        let now = now_ms();
+        if let Ok(map) = self.structure_nudges.lock()
+            && let Some(prev) = map.get(project_root)
+            && prev.graph_updated_at == graph.updated_at
+            && prev.goal_sig == sig
+            && (prev.count >= MAX_STRUCTURE_NUDGES_PER_SNAPSHOT
+                || now.saturating_sub(prev.last_notified_ms) < STRUCTURE_NUDGE_COOLDOWN_MS)
+        {
+            return false;
+        }
+        if let Ok(probe) = self.bridge.probe_session(manager.session_id.clone()).await
+            && probe.live
+            && probe.status.as_deref() != Some("idle")
+        {
+            return false;
+        }
+        if let Ok(phase) = self.bridge.get_goal_phase(manager.session_id.clone()).await
+            && resume::goal_blocks_resume(phase.as_deref())
+        {
+            return false;
+        }
+        let brief = briefs::structure_review_nudge_brief(project_root, &diag);
+        if self
+            .bridge
+            .deliver_message(DeliverMessageRequest {
+                session_id: manager.session_id.clone(),
+                text: brief,
+                source: MessageSourceKind::TaskManager,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        if let Ok(mut map) = self.structure_nudges.lock() {
+            let next_count = match map.get(project_root) {
+                Some(prev) if prev.graph_updated_at == graph.updated_at && prev.goal_sig == sig => {
+                    prev.count + 1
+                }
+                _ => 1,
+            };
+            map.insert(
+                project_root.to_string(),
+                EmptyGoalNudgeState {
+                    graph_updated_at: graph.updated_at,
+                    goal_sig: sig,
                     last_notified_ms: now,
                     count: next_count,
                 },
@@ -6929,6 +7608,7 @@ mod tests {
         let task = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: None,
                     content: "实现接口".into(),
                     project: proj.to_string_lossy().to_string(),
@@ -6984,6 +7664,7 @@ mod tests {
 
     fn per_task_input(project: &str, model: Option<&str>) -> CreateTaskInput {
         CreateTaskInput {
+            skip_review: None,
             title: None,
             content: "实现接口".into(),
             project: project.to_string(),
@@ -7104,8 +7785,12 @@ mod tests {
         let refactored = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: path.clone(),
                     upsert_tasks: vec![TaskUpsertInput {
+                        priority: None,
+                        order: None,
                         id: Some(created.id.clone()),
                         title: None,
                         content: None,
@@ -7133,8 +7818,17 @@ mod tests {
             .find(|t| t.id == created.id)
             .unwrap();
         assert_eq!(
-            updated.model, None,
-            "aiAutoSelect=false must ignore task_refactor model"
+            updated.model.as_deref(),
+            Some(tier2),
+            "explicit task_refactor model must take effect even when aiAutoSelect is off"
+        );
+        assert!(
+            refactored
+                .warnings
+                .iter()
+                .any(|w| w.contains("aiAutoSelect")),
+            "explicit model outside ladder should surface a warning, got {:?}",
+            refactored.warnings
         );
 
         // Legacy cards carrying an explicit model are ignored too while auto-select is off.
@@ -7606,8 +8300,12 @@ mod tests {
         let err = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: path.clone(),
                     upsert_tasks: vec![TaskUpsertInput {
+                        priority: None,
+                        order: None,
                         id: Some(task.id.clone()),
                         title: Some("标题不应被改写".into()),
                         content: Some("内容不应被改写".into()),
@@ -7700,6 +8398,7 @@ mod tests {
         let non_git = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: None,
                     content: "尝试 worktree".into(),
                     project: plain_dir.to_string_lossy().to_string(),
@@ -7726,6 +8425,7 @@ mod tests {
         let task = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: None,
                     content: "隔离修复".into(),
                     project: repo.to_string_lossy().to_string(),
@@ -7933,6 +8633,7 @@ mod tests {
         let started = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: None,
                     content: "长任务".into(),
                     project: proj.to_string_lossy().to_string(),
@@ -8059,6 +8760,7 @@ mod tests {
         let err = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: None,
                     content: "应回滚".into(),
                     project: plain.to_string_lossy().to_string(),
@@ -8084,6 +8786,7 @@ mod tests {
         let task = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: None,
                     content: "待确认项".into(),
                     project: plain.to_string_lossy().to_string(),
@@ -8130,6 +8833,7 @@ mod tests {
         let task = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("联动测试".into()),
                     content: "确认后清侧栏绿点".into(),
                     project: dir.to_string_lossy().to_string(),
@@ -8180,6 +8884,8 @@ mod tests {
         let r1 = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj.clone(),
                     upsert_goals: vec![
                         GoalUpsertInput {
@@ -8256,6 +8962,8 @@ mod tests {
                     ],
                     upsert_tasks: vec![
                         TaskUpsertInput {
+                            priority: None,
+                            order: None,
                             id: Some("t-cutin".into()),
                             title: Some("实现插队基座".into()),
                             content: Some("先做基座".into()),
@@ -8271,6 +8979,8 @@ mod tests {
                             attachments: None,
                         },
                         TaskUpsertInput {
+                            priority: None,
+                            order: None,
                             id: Some("t-a".into()),
                             title: Some("实现功能A".into()),
                             content: Some("做功能A".into()),
@@ -8286,6 +8996,8 @@ mod tests {
                             attachments: None,
                         },
                         TaskUpsertInput {
+                            priority: None,
+                            order: None,
                             id: Some("t-a-dup".into()),
                             title: Some("重复的功能A".into()),
                             content: Some("补充边界".into()),
@@ -8301,6 +9013,8 @@ mod tests {
                             attachments: None,
                         },
                         TaskUpsertInput {
+                            priority: None,
+                            order: None,
                             id: Some("t-b".into()),
                             title: Some("实现功能B".into()),
                             content: Some("做功能B".into()),
@@ -8316,6 +9030,8 @@ mod tests {
                             attachments: None,
                         },
                         TaskUpsertInput {
+                            priority: None,
+                            order: None,
                             id: Some("t-rel".into()),
                             title: Some("打包发布".into()),
                             content: Some("验收通过后发布".into()),
@@ -8364,6 +9080,8 @@ mod tests {
         let bad_brief = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj.clone(),
                     upsert_gates: vec![GateUpsertInput {
                         id: "gate-mid".into(),
@@ -8391,6 +9109,8 @@ mod tests {
         let r2 = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj.clone(),
                     merge_tasks: vec![TaskMergeInput {
                         target_task_id: "t-a".into(),
@@ -8421,6 +9141,8 @@ mod tests {
         let cyc_err = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj.clone(),
                     upsert_goals: vec![GoalUpsertInput {
                         id: "g-cutin".into(),
@@ -8542,6 +9264,7 @@ mod tests {
         let t1 = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("模块 A".into()),
                     content: "实现模块 A".into(),
                     project: proj_str.clone(),
@@ -8633,6 +9356,8 @@ mod tests {
         let ref_res = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj_str.clone(),
                     upsert_goals: vec![GoalUpsertInput {
                         id: "g-real".into(),
@@ -8657,6 +9382,8 @@ mod tests {
                     }],
                     remove_gate_ids: vec![],
                     upsert_tasks: vec![TaskUpsertInput {
+                        priority: None,
+                        order: None,
                         id: Some(t1.id.clone()),
                         title: None,
                         content: None,
@@ -8691,6 +9418,7 @@ mod tests {
         let t2 = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("临时任务".into()),
                     content: "待删除".into(),
                     project: proj2_str.clone(),
@@ -8724,6 +9452,7 @@ mod tests {
         let t = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("战争素材搜集 + 火山语音清单（已完成）".into()),
                     content: "搜集素材".into(),
                     project: proj_str.clone(),
@@ -8893,6 +9622,8 @@ mod tests {
         engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj_str.clone(),
                     upsert_goals: vec![
                         GoalUpsertInput {
@@ -8929,6 +9660,8 @@ mod tests {
                     }],
                     upsert_tasks: vec![
                         TaskUpsertInput {
+                            priority: None,
+                            order: None,
                             id: Some(base_tid.clone()),
                             title: None,
                             content: None,
@@ -8944,6 +9677,8 @@ mod tests {
                             attachments: None,
                         },
                         TaskUpsertInput {
+                            priority: None,
+                            order: None,
                             id: Some("t-menus".into()),
                             title: Some("Splash与主菜单".into()),
                             content: Some("补做画面".into()),
@@ -8971,6 +9706,8 @@ mod tests {
         let after_rm = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj_str.clone(),
                     remove_task_ids: vec!["t-menus".into()],
                     auto_start: Some(false),
@@ -8997,6 +9734,8 @@ mod tests {
         engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj_str.clone(),
                     upsert_goals: vec![GoalUpsertInput {
                         id: "g-polish".into(),
@@ -9074,6 +9813,7 @@ mod tests {
         let t_single = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("单档也能起".into()),
                     content: "实现功能".into(),
                     project: proj.clone(),
@@ -9131,6 +9871,7 @@ mod tests {
         let t_top = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("顶配封顶校验".into()),
                     content: "写核心算法".into(),
                     project: proj.clone(),
@@ -9189,6 +9930,7 @@ mod tests {
         let t1 = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("上游开发".into()),
                     content: "实现登录".into(),
                     project: proj.clone(),
@@ -9210,6 +9952,7 @@ mod tests {
         let t2 = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: Some(true),
                     title: Some("下游依赖".into()),
                     content: "基于登录做个人中心".into(),
                     project: proj.clone(),
@@ -9832,6 +10575,8 @@ mod tests {
         engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj.clone(),
                     upsert_goals: vec![
                         GoalUpsertInput {
@@ -9868,6 +10613,8 @@ mod tests {
                     }],
                     upsert_tasks: vec![
                         TaskUpsertInput {
+                            priority: None,
+                            order: None,
                             id: Some("tw1".into()),
                             title: Some("W1".into()),
                             content: Some("开发1".into()),
@@ -9883,6 +10630,8 @@ mod tests {
                             attachments: None,
                         },
                         TaskUpsertInput {
+                            priority: None,
+                            order: None,
                             id: Some("tw2".into()),
                             title: Some("W2".into()),
                             content: Some("开发2".into()),
@@ -9949,6 +10698,7 @@ mod tests {
         let t = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("防静默放行".into()),
                     content: "写模块".into(),
                     project: proj.clone(),
@@ -10106,6 +10856,7 @@ mod tests {
         let t = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("报错重试升级".into()),
                     content: "实现模块".into(),
                     project: proj.clone(),
@@ -10298,6 +11049,7 @@ mod tests {
         let t = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("配额切换防死循环".into()),
                     content: "验证顶档模型配额耗尽后自动切备用模型".into(),
                     project: proj.clone(),
@@ -10444,6 +11196,7 @@ mod tests {
             let t = engine
                 .create_task(
                     CreateTaskInput {
+                        skip_review: None,
                         title: Some(format!("恢复测试-{mode}")),
                         content: "内容".into(),
                         project: proj.clone(),
@@ -10549,6 +11302,7 @@ mod tests {
                 engine
                     .create_task(
                         CreateTaskInput {
+                            skip_review: None,
                             title: Some(format!("批量恢复-{idx}")),
                             content: "内容".into(),
                             project: proj.clone(),
@@ -10655,6 +11409,7 @@ mod tests {
                 engine
                     .create_task(
                         CreateTaskInput {
+                            skip_review: None,
                             title: Some(format!("批量重试-{idx}")),
                             content: "内容".into(),
                             project: proj.clone(),
@@ -10678,6 +11433,7 @@ mod tests {
         let other_task = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("其他项目失败任务".into()),
                     content: "内容".into(),
                     project: other.clone(),
@@ -10788,6 +11544,7 @@ mod tests {
             skip_test: Some(true),
             start_now: false,
             source: None,
+            skip_review: None,
         }
     }
 
@@ -10882,6 +11639,8 @@ mod tests {
             pause_reason: None,
             model: None,
             skip_test: None,
+            priority: None,
+            order: None,
         }
     }
 
@@ -10917,6 +11676,8 @@ mod tests {
         let res = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj_str.clone(),
                     upsert_tasks: vec![
                         attach_upsert(Some(&t1.id), Some(vec![a.clone(), c.clone(), c.clone()])),
@@ -10940,6 +11701,8 @@ mod tests {
         let res2 = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj_str.clone(),
                     upsert_tasks: vec![keep],
                     auto_start: Some(false),
@@ -10972,6 +11735,8 @@ mod tests {
         let err = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj_str.clone(),
                     upsert_tasks: vec![bad_upsert],
                     auto_start: Some(false),
@@ -10990,6 +11755,8 @@ mod tests {
         let res3 = engine
             .refactor_project_plan(
                 RefactorPlanInput {
+                    review_summary: None,
+                    split_tasks: Vec::new(),
                     project: proj_str.clone(),
                     merge_tasks: vec![TaskMergeInput {
                         target_task_id: t1.id.clone(),
@@ -11074,6 +11841,7 @@ mod tests {
         let created = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("缺失目录与坏会话恢复".into()),
                     content: "执行并回报".into(),
                     project: proj_str.clone(),
@@ -11103,12 +11871,18 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let retried1 = engine.update_status(&created.id, "retry", None).await.unwrap();
+        let retried1 = engine
+            .update_status(&created.id, "retry", None)
+            .await
+            .unwrap();
         let t1 = retried1.task.unwrap();
         assert_eq!(t1.status, Status::Running);
         assert_eq!(t1.directory, proj_str);
         let sid2 = t1.exec_session_id.clone().unwrap();
-        assert_ne!(sid2, sid1, "must rotate away from session bound to deleted directory");
+        assert_ne!(
+            sid2, sid1,
+            "must rotate away from session bound to deleted directory"
+        );
 
         // 2. Simulate Gemini thought_signature 400 -> retry must rotate to fresh session
         engine
@@ -11116,7 +11890,8 @@ mod tests {
             .mutate_task(&created.id, |t| {
                 t.status = Status::Failed;
                 t.push_report(TaskReport {
-                    text: "INVALID_REQUEST: 400 Function call is missing a thought_signature".into(),
+                    text: "INVALID_REQUEST: 400 Function call is missing a thought_signature"
+                        .into(),
                     at: now_ms(),
                     evidence: None,
                     status: Some("failed".into()),
@@ -11124,9 +11899,777 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let retried2 = engine.update_status(&created.id, "retry", None).await.unwrap();
+        let retried2 = engine
+            .update_status(&created.id, "retry", None)
+            .await
+            .unwrap();
         let t2 = retried2.task.unwrap();
         assert_eq!(t2.status, Status::Running);
         assert_ne!(t2.exec_session_id.as_deref(), Some(sid2.as_str()));
+    }
+
+    fn task_upsert(id: &str, title: &str, content: &str, goal_id: Option<&str>) -> TaskUpsertInput {
+        TaskUpsertInput {
+            id: Some(id.into()),
+            title: Some(title.into()),
+            content: Some(content.into()),
+            goal_id: goal_id.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn goal_upsert(id: &str, order: i32) -> GoalUpsertInput {
+        GoalUpsertInput {
+            id: id.into(),
+            title: id.into(),
+            description: None,
+            batch: None,
+            depends_on: None,
+            finalized: Some(true),
+            paused: None,
+            pause_reason: None,
+            order: Some(order),
+        }
+    }
+
+    #[tokio::test]
+    async fn refactor_split_tasks_rewires_downstream_and_inherits_metadata() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("split-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+
+        let mut src_task = task_upsert("src", "大任务", "跨模块改造", Some("g1"));
+        src_task.batch = Some("B1".into());
+        src_task.model = Some("sensenova/deepseek-flash".into());
+        src_task.skip_test = Some(true);
+        src_task.priority = Some(crate::models::Priority::P1);
+        let mut down_task = task_upsert("down", "下游", "验收", Some("g1"));
+        down_task.depends_on = Some(vec!["src".into()]);
+        engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![goal_upsert("g1", 1)],
+                    upsert_tasks: vec![src_task, down_task],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut s2_in = task_upsert("s2", "界面", "补 UI", None);
+        s2_in.depends_on = Some(vec!["s1".into()]);
+        let split = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    split_tasks: vec![TaskSplitInput {
+                        task_id: "src".into(),
+                        into: vec![task_upsert("s1", "接入", "实现接口", None), s2_in],
+                        link_downstream: None,
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!split.tasks.iter().any(|t| t.id == "src"), "source removed");
+        assert!(split.removed_task_ids.contains(&"src".to_string()));
+        let s1 = split.tasks.iter().find(|t| t.id == "s1").unwrap();
+        assert_eq!(s1.goal_id.as_deref(), Some("g1"));
+        assert_eq!(s1.batch.as_deref(), Some("B1"));
+        assert!(s1.skip_test);
+        assert_eq!(s1.model.as_deref(), Some("sensenova/deepseek-flash"));
+        assert_eq!(s1.priority, Some(crate::models::Priority::P1));
+        assert_eq!(s1.status, Status::Queued);
+        let s2 = split.tasks.iter().find(|t| t.id == "s2").unwrap();
+        assert_eq!(s2.depends_on, vec!["s1".to_string()]);
+        assert_eq!(s2.goal_id.as_deref(), Some("g1"));
+        let down = split.tasks.iter().find(|t| t.id == "down").unwrap();
+        let mut deps = down.depends_on.clone();
+        deps.sort();
+        assert_eq!(deps, vec!["s1".to_string(), "s2".to_string()]);
+        let audits = engine.store.list_decision_audits(50).unwrap();
+        assert!(audits.iter().any(|a| a.action == "structure-split"));
+    }
+
+    #[tokio::test]
+    async fn refactor_split_link_downstream_any_uses_first_child_and_rejects_started() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("split-any-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let mut down_task = task_upsert("down", "下游", "验收", Some("g1"));
+        down_task.depends_on = Some(vec!["src".into()]);
+        engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![goal_upsert("g1", 1)],
+                    upsert_tasks: vec![
+                        task_upsert("src", "大任务", "拆分我", Some("g1")),
+                        down_task,
+                    ],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let split = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    split_tasks: vec![TaskSplitInput {
+                        task_id: "src".into(),
+                        into: vec![
+                            task_upsert("a1", "A1", "部分一", None),
+                            task_upsert("a2", "A2", "部分二", None),
+                        ],
+                        link_downstream: Some("any".into()),
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let down = split.tasks.iter().find(|t| t.id == "down").unwrap();
+        assert_eq!(down.depends_on, vec!["a1".to_string()]);
+
+        // 拆分已开始任务 → 整批拒绝
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![task_upsert("run-src", "运行中", "不能拆", Some("g1"))],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let run_src = err.tasks.iter().find(|t| t.id == "run-src").unwrap();
+        engine.start_execution(&run_src.id, None).await.unwrap();
+        let split_err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    split_tasks: vec![TaskSplitInput {
+                        task_id: "run-src".into(),
+                        into: vec![task_upsert("x1", "X1", "子一", None)],
+                        link_downstream: None,
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(split_err.code, ErrorCode::TaskRunning);
+    }
+
+    #[tokio::test]
+    async fn refactor_merge_unions_deps_inherits_metadata_and_rejects_started() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("merge-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let mut src = task_upsert("t-src", "源任务", "重叠内容", Some("g1"));
+        src.batch = Some("B9".into());
+        src.model = Some("sensenova/deepseek-flash".into());
+        src.skip_test = Some(true);
+        src.depends_on = Some(vec!["up2".into()]);
+        let mut target = task_upsert("t-target", "目标任务", "主内容", None);
+        target.depends_on = Some(vec!["up1".into()]);
+        let mut down = task_upsert("t-down", "下游", "依赖源任务", Some("g1"));
+        down.depends_on = Some(vec!["t-src".into()]);
+        engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![goal_upsert("g1", 1)],
+                    upsert_tasks: vec![
+                        task_upsert("up1", "前置一", "up1", Some("g1")),
+                        task_upsert("up2", "前置二", "up2", Some("g1")),
+                        src,
+                        target,
+                        down,
+                    ],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let merged = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    merge_tasks: vec![TaskMergeInput {
+                        target_task_id: "t-target".into(),
+                        merge_from_task_ids: vec!["t-src".into()],
+                        title: None,
+                        content: None,
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged.merged_count, 1);
+        let tgt = merged.tasks.iter().find(|t| t.id == "t-target").unwrap();
+        let mut deps = tgt.depends_on.clone();
+        deps.sort();
+        assert_eq!(
+            deps,
+            vec!["up1".to_string(), "up2".to_string()],
+            "deps union target+sources"
+        );
+        assert_eq!(tgt.goal_id.as_deref(), Some("g1"), "goal inherited");
+        assert_eq!(tgt.batch.as_deref(), Some("B9"), "batch inherited");
+        assert_eq!(tgt.model.as_deref(), Some("sensenova/deepseek-flash"));
+        assert!(tgt.skip_test);
+        assert!(tgt.content.contains("合并自 t-src"));
+        let down_t = merged.tasks.iter().find(|t| t.id == "t-down").unwrap();
+        assert_eq!(down_t.depends_on, vec!["t-target".to_string()]);
+
+        // running 目标拒绝合并
+        engine.start_execution("t-target", None).await.unwrap();
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![task_upsert("t-late", "后来的", "合并给我", Some("g1"))],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(err.tasks.iter().any(|t| t.id == "t-late"));
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    merge_tasks: vec![TaskMergeInput {
+                        target_task_id: "t-target".into(),
+                        merge_from_task_ids: vec!["t-late".into()],
+                        title: None,
+                        content: None,
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TaskRunning);
+    }
+
+    #[tokio::test]
+    async fn refactor_remove_guards_dependencies_started_and_nonempty_goals() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("remove-guards");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let mut b = task_upsert("b", "依赖 a", "b", Some("g1"));
+        b.depends_on = Some(vec!["a".into()]);
+        let seed = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![goal_upsert("g1", 1), goal_upsert("g2", 2)],
+                    upsert_tasks: vec![
+                        task_upsert("a", "被依赖", "a", Some("g1")),
+                        b,
+                        task_upsert("done1", "已完成", "done", Some("g2")),
+                    ],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(seed.tasks.iter().any(|t| t.id == "done1"));
+        engine
+            .store
+            .mutate_task("done1", |t| {
+                t.status = Status::Done;
+                Ok(())
+            })
+            .unwrap();
+
+        // 有依赖者 → 拒绝并列出依赖者
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    remove_task_ids: vec!["a".into()],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("b"),
+            "error lists dependents: {}",
+            err.message
+        );
+
+        // 同批删除 a 与 b → 允许
+        engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    remove_task_ids: vec!["a".into(), "b".into()],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // done 任务拒绝删除
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    remove_task_ids: vec!["done1".into()],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TaskRunning);
+
+        // 非空目标拒绝 removeGoalIds
+        engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![goal_upsert("g1", 1)],
+                    upsert_tasks: vec![task_upsert("c", "仍在 g1", "c", Some("g1"))],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    remove_goal_ids: vec!["g1".into()],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("g1") && err.message.contains("非空"),
+            "{}",
+            err.message
+        );
+
+        // 同批迁出任务到 g2 后可删除 g1
+        let mut move_c = task_upsert("c", "迁到 g2", "c", Some("g2"));
+        move_c.goal_id = Some("g2".into());
+        let moved = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    remove_goal_ids: vec!["g1".into()],
+                    upsert_tasks: vec![move_c],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!moved.graph.goals.iter().any(|g| g.id == "g1"));
+        assert_eq!(
+            moved
+                .tasks
+                .iter()
+                .find(|t| t.id == "c")
+                .unwrap()
+                .goal_id
+                .as_deref(),
+            Some("g2")
+        );
+    }
+
+    #[tokio::test]
+    async fn refactor_started_field_guards_and_paused_semantics() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("guard-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![goal_upsert("g1", 1)],
+                    upsert_tasks: vec![
+                        task_upsert("run", "运行中", "run", Some("g1")),
+                        task_upsert("q", "排队", "q", Some("g1")),
+                    ],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        engine.start_execution("run", None).await.unwrap();
+
+        // running 任务 dependsOn 变化 → 拒绝
+        let mut dep_change = TaskUpsertInput {
+            id: Some("run".into()),
+            depends_on: Some(vec!["q".into()]),
+            ..Default::default()
+        };
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![dep_change.clone()],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("dependsOn"), "{}", err.message);
+
+        // running 任务 goalId 变化 → 拒绝
+        dep_change.depends_on = None;
+        dep_change.goal_id = Some("g1".into()); // same value -> allowed (no-op)
+        engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![dep_change.clone()],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // running 任务 pause → 拒绝
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![TaskUpsertInput {
+                        id: Some("run".into()),
+                        paused: Some(true),
+                        ..Default::default()
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("paused"), "{}", err.message);
+
+        // queued 任务 pause → paused，恢复 → queued, 且默认 pauseReason
+        let paused = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![TaskUpsertInput {
+                        id: Some("q".into()),
+                        paused: Some(true),
+                        ..Default::default()
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let q = paused.tasks.iter().find(|t| t.id == "q").unwrap();
+        assert_eq!(q.status, Status::Paused);
+        assert!(q.pause_reason.is_some());
+        let resumed = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![TaskUpsertInput {
+                        id: Some("q".into()),
+                        paused: Some(false),
+                        ..Default::default()
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let q = resumed.tasks.iter().find(|t| t.id == "q").unwrap();
+        assert_eq!(q.status, Status::Queued);
+        assert!(q.pause_reason.is_none());
+
+        // 有执行会话的 paused 任务恢复必须走 task_start
+        engine
+            .store
+            .mutate_task("q", |t| {
+                t.status = Status::Paused;
+                t.exec_session_id = Some("sid-old".into());
+                Ok(())
+            })
+            .unwrap();
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_tasks: vec![TaskUpsertInput {
+                        id: Some("q".into()),
+                        paused: Some(false),
+                        ..Default::default()
+                    }],
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("task_start"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn refactor_review_summary_records_last_review_clears_hold_and_releases_expired() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("review-proj");
+        init_git_repo(&proj).await;
+        let proj_str = proj.to_string_lossy().to_string();
+
+        // 派单建任务 → 进入「先审视、后启动」hold
+        let dispatched = engine
+            .dispatch_to_project(
+                DispatchProjectInput {
+                    project: proj_str.clone(),
+                    text: "实现新功能 X".into(),
+                    title: Some("新功能 X".into()),
+                    source: None,
+                    run_mode: None,
+                    needs_review: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let task_id = dispatched.task.id.clone();
+        let hold = dispatched.task.structure_review.clone().unwrap();
+        assert!(hold.pending, "new dispatched task starts under review hold");
+
+        // 管理器建目标并绑定任务，但还没传 reviewSummary → hold 挡住自动启动
+        let staged = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![goal_upsert("g-new", 1)],
+                    upsert_tasks: vec![TaskUpsertInput {
+                        id: Some(task_id.clone()),
+                        goal_id: Some("g-new".into()),
+                        ..Default::default()
+                    }],
+                    auto_start: Some(true),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            staged.auto_started.is_empty(),
+            "held task must not auto-start before structure review"
+        );
+        assert_eq!(
+            staged
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+        assert!(staged.diagnostics.as_ref().unwrap().pending_review_count >= 1);
+
+        // 传 reviewSummary → 清 pending、写 lastStructureReview、立刻自动启动
+        bridge.delivered.lock().unwrap().clear();
+        let reviewed = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    review_summary: Some("C1–C9 审视：无需拆分，绑定 g-new 后直接启动".into()),
+                    auto_start: Some(true),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let started = reviewed.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!(
+            started.status,
+            Status::Running,
+            "review releases the hold and starts the task"
+        );
+        assert!(reviewed.auto_started.contains(&task_id));
+        let last = reviewed.graph.last_structure_review.clone().unwrap();
+        assert!(last.summary.contains("C1–C9"));
+        assert_eq!(last.cleared_review_count, 1);
+        assert_eq!(
+            reviewed.review_summary.as_deref(),
+            Some(last.summary.as_str())
+        );
+        assert!(
+            !started
+                .structure_review
+                .as_ref()
+                .map(|h| h.pending)
+                .unwrap_or(false)
+        );
+        let audits = engine.store.list_decision_audits(50).unwrap();
+        assert!(audits.iter().any(|a| a.action == "structure-review"));
+
+        // 超长 reviewSummary 被拒绝
+        let too_long = "x".repeat(structure::MAX_REVIEW_SUMMARY_CHARS + 1);
+        let err = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    review_summary: Some(too_long),
+                    auto_start: Some(false),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+
+        // hold 到期自动放行（不等人）
+        let dispatched2 = engine
+            .dispatch_to_project(
+                DispatchProjectInput {
+                    project: proj_str.clone(),
+                    text: "第二个新任务".into(),
+                    title: Some("新功能 Y".into()),
+                    source: None,
+                    run_mode: None,
+                    needs_review: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let task2 = dispatched2.task.id.clone();
+        engine
+            .store
+            .mutate_task(&task2, |t| {
+                if let Some(hold) = t.structure_review.as_mut() {
+                    hold.since = now_ms() - structure::STRUCTURE_REVIEW_HOLD_MS - 1_000;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let expired = engine
+            .refactor_project_plan(
+                RefactorPlanInput {
+                    project: proj_str.clone(),
+                    upsert_goals: vec![goal_upsert("g-new", 1)],
+                    upsert_tasks: vec![TaskUpsertInput {
+                        id: Some(task2.clone()),
+                        goal_id: Some("g-new".into()),
+                        ..Default::default()
+                    }],
+                    auto_start: Some(true),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let t2 = expired.tasks.iter().find(|t| t.id == task2).unwrap();
+        assert_eq!(
+            t2.status,
+            Status::Running,
+            "expired hold releases automatically"
+        );
+        assert!(!t2.structure_review.as_ref().unwrap().pending);
+    }
+
+    #[tokio::test]
+    async fn reconcile_nudges_structure_opportunity_once_and_dedupes() {
+        let (tmp, bridge, engine) = make_engine();
+        let proj = tmp.path().join("nudge-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        engine
+            .dispatch_to_project(
+                DispatchProjectInput {
+                    project: proj_str.clone(),
+                    text: "等待审视的任务".into(),
+                    title: Some("待审视".into()),
+                    source: None,
+                    run_mode: None,
+                    needs_review: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        bridge.delivered.lock().unwrap().clear();
+        let r1 = engine.reconcile(Some(60_000), None).await.unwrap();
+        assert_eq!(r1.structure_nudged, 1);
+        let msgs = bridge.delivered.lock().unwrap().clone();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("结构审视提醒"));
+        assert!(msgs[0].text.contains("C1"));
+        assert!(msgs[0].text.contains("结构诊断"));
+        let r2 = engine.reconcile(Some(60_000), None).await.unwrap();
+        assert_eq!(r2.structure_nudged, 0);
+        assert_eq!(
+            bridge.delivered.lock().unwrap().len(),
+            1,
+            "deduped on repeat"
+        );
     }
 }

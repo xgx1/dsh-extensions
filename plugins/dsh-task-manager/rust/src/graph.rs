@@ -47,6 +47,8 @@ pub fn sync_graph_with_tasks(
         goals: Vec::new(),
         gates: Vec::new(),
         updated_at: now,
+
+        ..Default::default()
     });
 
     // 1. Prune orphaned auto-goals (e.g. after task deletion).
@@ -611,21 +613,37 @@ pub fn select_ready_tasks(
         return Vec::new();
     }
     let available = max_concurrent - running_count;
+    ready_task_ids(graph, project_tasks, now_ms())
+        .into_iter()
+        .take(available)
+        .collect()
+}
+
+/// 按优先级与目标顺序排序的就绪 queued 任务 ID（不设容量上限，可被结构诊断复用）。
+/// 尊重新任务「先审视、后启动」hold：pending 未到期的任务先不自动调度。
+pub fn ready_task_ids(
+    graph: Option<&ProjectGraph>,
+    project_tasks: &[TaskRecord],
+    now: i64,
+) -> Vec<String> {
     let goal_map: BTreeMap<&str, &GoalNode> = match graph {
         Some(g) => g.goals.iter().map(|n| (n.id.as_str(), n)).collect(),
         None => BTreeMap::new(),
     };
 
-    let mut candidates: Vec<(i32, i64, &str)> = Vec::new();
+    let mut candidates: Vec<(u8, i32, i32, i64, &str)> = Vec::new();
     for task in project_tasks {
         if task.status != Status::Queued {
+            continue;
+        }
+        if crate::structure::review_hold_active(task, now) {
             continue;
         }
         if !is_task_dependencies_met(task, project_tasks) {
             continue;
         }
         // Only auto-schedule tasks that participate in a graph goal OR have explicit task dependencies.
-        let order = if let Some(gid) = task.goal_id.as_deref() {
+        let (goal_order, task_order) = if let Some(gid) = task.goal_id.as_deref() {
             let Some(g) = graph else {
                 continue;
             };
@@ -635,24 +653,32 @@ pub fn select_ready_tasks(
             if !is_goal_ready_to_run(goal, g, project_tasks) {
                 continue;
             }
-            goal.order
+            (goal.order, task.order)
         } else if !task.depends_on.is_empty() {
-            i32::MAX / 2
+            (i32::MAX / 2, task.order)
         } else {
             continue;
         };
-        candidates.push((order, task.created_at, task.id.as_str()));
+        let priority = crate::models::priority_rank(task.priority);
+        candidates.push((
+            priority,
+            goal_order,
+            task_order,
+            task.created_at,
+            task.id.as_str(),
+        ));
     }
 
     candidates.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(b.2))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(b.4))
     });
     candidates
         .into_iter()
-        .take(available)
-        .map(|(_, _, id)| id.to_string())
+        .map(|(_, _, _, _, id)| id.to_string())
         .collect()
 }
 
@@ -828,7 +854,7 @@ pub fn analyze_structure_review(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{RunMode, TaskQuestion};
+    use crate::models::{Priority, RunMode, StructureReviewHold, TaskQuestion};
 
     fn mk_goal(id: &str, deps: &[&str], finalized: bool, order: i32) -> GoalNode {
         GoalNode {
@@ -877,6 +903,8 @@ mod tests {
             ],
             gates: vec![],
             updated_at: 1,
+
+            ..Default::default()
         };
         assert_eq!(
             validate_graph(&cyc).unwrap_err().code,
@@ -907,6 +935,8 @@ mod tests {
                 updated_at: 1,
             }],
             updated_at: 1,
+
+            ..Default::default()
         };
         assert_eq!(
             validate_graph(&gate_cyc).unwrap_err().code,
@@ -919,6 +949,8 @@ mod tests {
             goals: vec![mk_goal("g1", &["missing"], true, 1)],
             gates: vec![],
             updated_at: 1,
+
+            ..Default::default()
         };
         assert_eq!(
             validate_graph(&dangling).unwrap_err().code,
@@ -938,6 +970,8 @@ mod tests {
             goals: vec![g1, g2, g3],
             gates: vec![],
             updated_at: 1,
+
+            ..Default::default()
         };
         let mut t1 = mk_task("t1", Some("g1"), Status::Waiting, &[]);
         t1.questions.push(TaskQuestion {
@@ -992,6 +1026,8 @@ mod tests {
             goals: vec![g1.clone(), g2.clone()],
             gates: vec![gate.clone()],
             updated_at: 1,
+
+            ..Default::default()
         };
         assert!(select_ready_tasks(Some(&hard), &tasks, 3).is_empty());
 
@@ -1010,6 +1046,8 @@ mod tests {
             goals: vec![g1.clone(), g2.clone()],
             gates: vec![gate.clone()],
             updated_at: 2,
+
+            ..Default::default()
         };
         assert_eq!(select_ready_tasks(Some(&accepted), &tasks, 3), vec!["t2"]);
 
@@ -1022,6 +1060,8 @@ mod tests {
             goals: vec![g1, g2],
             gates: vec![gate],
             updated_at: 3,
+
+            ..Default::default()
         };
         assert_eq!(select_ready_tasks(Some(&soft), &tasks, 3), vec!["t2"]);
     }
@@ -1080,6 +1120,8 @@ mod tests {
             goals: vec![g_done, g_empty_ready, g_draft, g_paused, g_blocked],
             gates: vec![],
             updated_at: 1,
+
+            ..Default::default()
         };
         let tasks = vec![mk_task("t1", Some("g-done"), Status::Done, &[])];
         let ready: Vec<&str> = select_ready_empty_goals(&graph, &tasks)
@@ -1087,5 +1129,98 @@ mod tests {
             .map(|g| g.id.as_str())
             .collect();
         assert_eq!(ready, vec!["g-ready"]);
+    }
+
+    fn mk_priority_task(
+        id: &str,
+        goal: Option<&str>,
+        priority: Option<Priority>,
+        order: i32,
+        hold: Option<StructureReviewHold>,
+    ) -> TaskRecord {
+        let mut task = mk_task(id, goal, Status::Queued, &[]);
+        task.priority = priority;
+        task.order = order;
+        task.structure_review = hold;
+        task
+    }
+
+    #[test]
+    fn select_ready_tasks_orders_by_priority_then_task_order() {
+        let graph = ProjectGraph {
+            project: "/p".into(),
+            requirements: Vec::new(),
+            goals: vec![mk_goal("g1", &[], true, 1)],
+            gates: vec![],
+            updated_at: 1,
+            ..Default::default()
+        };
+        let mut plain = mk_priority_task("t-plain", Some("g1"), None, 0, None);
+        plain.created_at = 1;
+        let mut p2 = mk_priority_task("t-p2", Some("g1"), Some(Priority::P2), 0, None);
+        p2.created_at = 2;
+        let mut p0_late = mk_priority_task("t-p0-late", Some("g1"), Some(Priority::P0), 9, None);
+        p0_late.created_at = 3;
+        let mut p0_early = mk_priority_task("t-p0-early", Some("g1"), Some(Priority::P0), 1, None);
+        p0_early.created_at = 4;
+        let tasks = vec![plain, p2, p0_late, p0_early];
+        assert_eq!(
+            select_ready_tasks(Some(&graph), &tasks, 3),
+            vec!["t-p0-early", "t-p0-late", "t-p2"]
+        );
+        // 未设 priority 的任务排在显式优先级之后。
+        assert_eq!(
+            ready_task_ids(Some(&graph), &tasks, 1)
+                .last()
+                .map(String::as_str),
+            Some("t-plain")
+        );
+    }
+
+    #[test]
+    fn ready_tasks_skip_active_review_hold_until_expiry() {
+        let graph = ProjectGraph {
+            project: "/p".into(),
+            requirements: Vec::new(),
+            goals: vec![mk_goal("g1", &[], true, 1)],
+            gates: vec![],
+            updated_at: 1,
+            ..Default::default()
+        };
+        let now = 1_000_000;
+        let held = mk_priority_task(
+            "t-held",
+            Some("g1"),
+            None,
+            0,
+            Some(StructureReviewHold {
+                pending: true,
+                since: now,
+            }),
+        );
+        let fresh = mk_priority_task("t-ready", Some("g1"), None, 0, None);
+        let tasks = vec![held.clone(), fresh];
+        assert_eq!(
+            ready_task_ids(Some(&graph), &tasks, now + 1_000),
+            vec!["t-ready"],
+            "unexpired hold must not be auto-scheduled"
+        );
+        assert_eq!(
+            ready_task_ids(
+                Some(&graph),
+                &tasks,
+                now + crate::structure::STRUCTURE_REVIEW_HOLD_MS
+            ),
+            vec!["t-held", "t-ready"],
+            "hold expires after the timeout so scheduling never deadlocks"
+        );
+        // 已清 pending 的 hold 立即放行。
+        let mut released = held;
+        released.structure_review.as_mut().unwrap().pending = false;
+        let tasks = vec![released];
+        assert_eq!(
+            ready_task_ids(Some(&graph), &tasks, now + 1),
+            vec!["t-held"]
+        );
     }
 }

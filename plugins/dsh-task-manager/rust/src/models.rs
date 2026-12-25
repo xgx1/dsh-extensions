@@ -13,6 +13,7 @@ pub const MAX_AUTO_RETRIES: u32 = 3;
 pub const MAX_CONCURRENT_PER_PROJECT: usize = 3;
 pub const MAX_SIDEBAR_IDS: usize = 500;
 pub const MAX_SESSION_ID_CHARS: usize = 256;
+/// 结构审视 hold 时长：新任务先审视、后启动，到期自动放行（毫秒）。
 /// 单任务卡片允许挂载的附件数量上限（与 DSH 单消息图片上限对齐）。
 pub const MAX_TASK_ATTACHMENTS: usize = 20;
 /// 附件展示名最大字符数（与 attachment-local 的 255 字节叶名清洗保守对齐）。
@@ -66,6 +67,50 @@ impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// 排队优先级：P0 最高，P3 最低；None 表示未显式设置（排在显式优先级之后）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    P0,
+    P1,
+    P2,
+    P3,
+}
+
+impl Priority {
+    /// 排序键：P0=0 … P3=3；未设置排在最后。
+    pub fn rank(self) -> u8 {
+        match self {
+            Priority::P0 => 0,
+            Priority::P1 => 1,
+            Priority::P2 => 2,
+            Priority::P3 => 3,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::P0 => "P0",
+            Priority::P1 => "P1",
+            Priority::P2 => "P2",
+            Priority::P3 => "P3",
+        }
+    }
+}
+
+/// 未显式设置优先级的任务排在最后（P0–P3 之后）。
+pub fn priority_rank(priority: Option<Priority>) -> u8 {
+    priority.map(Priority::rank).unwrap_or(4)
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -478,6 +523,15 @@ pub struct TaskRecord {
     pub goal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<String>,
+    /// 调度优先级（结构审视可给排队任务设 P0–P3）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    /// 同优先级内的排序号（越小越先）。
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub order: i32,
+    /// 新任务「先审视、后启动」hold：pending=true 时自动调度跳过，到期自动放行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_review: Option<StructureReviewHold>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -848,7 +902,65 @@ pub struct ProjectGraph {
     pub goals: Vec<GoalNode>,
     #[serde(default)]
     pub gates: Vec<AcceptanceGate>,
+    /// 最近一次结构审视留痕（`task_refactor.reviewSummary` 写入）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_structure_review: Option<LastStructureReview>,
     pub updated_at: i64,
+}
+
+/// 新任务「先审视、后启动」hold 标记。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureReviewHold {
+    #[serde(default)]
+    pub pending: bool,
+    #[serde(default)]
+    pub since: i64,
+}
+
+/// 最近一次结构审视留痕（写在 ProjectGraph JSON，向后兼容）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastStructureReview {
+    pub at: i64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_task_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub cleared_review_count: usize,
+}
+
+/// 引擎计算的项目结构诊断（`task_list` 文本/数据、看板徽标与结构提醒共用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureDiagnostics {
+    pub capacity: usize,
+    pub running: usize,
+    pub free_slots: usize,
+    pub queued_unstarted: usize,
+    pub ready_not_started: usize,
+    pub blocked_by_task: usize,
+    pub blocked_by_goal: usize,
+    pub orphan_queued: usize,
+    pub waiting_on_running: usize,
+    pub serial_chain_max: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serial_chain_task_ids: Vec<String>,
+    pub pending_review_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_review_task_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_review_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_review_summary: Option<String>,
+    #[serde(default)]
+    pub model_spread: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub empty_goals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paused_goals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_goals: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

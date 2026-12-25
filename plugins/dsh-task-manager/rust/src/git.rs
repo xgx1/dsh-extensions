@@ -131,9 +131,13 @@ pub async fn create_worktree(repo_root: &Path, worktree_dir: &Path, branch: &str
     let target = worktree_dir.to_string_lossy().to_string();
     let _ = git_output(repo_root, &["worktree", "prune"], 10).await;
     let branch_ref = format!("refs/heads/{branch}");
-    let branch_exists = git_output(repo_root, &["show-ref", "--verify", "--quiet", &branch_ref], 10)
-        .await
-        .is_ok();
+    let branch_exists = git_output(
+        repo_root,
+        &["show-ref", "--verify", "--quiet", &branch_ref],
+        10,
+    )
+    .await
+    .is_ok();
     let add_res = if branch_exists {
         git_output(repo_root, &["worktree", "add", &target, branch], 30).await
     } else {

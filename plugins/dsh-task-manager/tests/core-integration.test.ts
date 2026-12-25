@@ -282,7 +282,8 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
       archivedIds: [],
       liveAgents: [],
     })
-    expect(selected.resume).toEqual(['sess-r1', 'sess-sub'])
+    // 顺序契约由 resume.rs 单测覆盖；这里只断言选择集合，避免跨毫秒插入导致的 DB 排序抖动
+    expect([...selected.resume].sort()).toEqual(['sess-r1', 'sess-sub'])
 
     expect(await client.call<{ needsResume: boolean }>('resume.check_live', { status: 'running' })).toEqual({ needsResume: false })
     expect(await client.call<{ needsResume: boolean }>('resume.check_live', { status: 'idle' })).toEqual({ needsResume: true })

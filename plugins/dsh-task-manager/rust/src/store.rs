@@ -1589,6 +1589,8 @@ fn migrate_v2_to_v3_tx(tx: &Transaction<'_>) -> Result<()> {
                 goals: Vec::new(),
                 gates: Vec::new(),
                 updated_at: stamp,
+
+                ..Default::default()
             });
         if !graph
             .requirements

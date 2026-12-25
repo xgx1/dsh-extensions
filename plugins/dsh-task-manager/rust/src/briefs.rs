@@ -1,9 +1,10 @@
 //! Plain-text / Markdown prompt builders for two-layer managers and execution sessions.
 
 use crate::models::{
-    AcceptanceGate, GoalNode, ManualAcceptanceGuide, TaskQuestion, TaskRecord, TaskReport,
-    WorkspaceBrief,
+    AcceptanceGate, GoalNode, ManualAcceptanceGuide, StructureDiagnostics, TaskQuestion,
+    TaskRecord, TaskReport, WorkspaceBrief,
 };
+use crate::structure::STRUCTURE_REVIEW_DIRECTIVE;
 use std::fmt::Write;
 
 /// Shared negative instruction for task-dispatched sessions: all structured reporting goes through
@@ -72,6 +73,10 @@ pub fn project_manager_brief(task: &TaskRecord, reused: bool) -> String {
         4. 任务与目标标题只写事项本身，不要在标题里追加「（已完成）」「（进行中）」等状态文字（界面会自动展示实时状态徽章）。\n\
         5. 仅当需求本身存在歧义或冲突时，调用 `task_question`（阻塞问题传 `blocking: true`）挂在卡片上向用户确认。\n",
     );
+    // 新任务默认进入「先审视、后启动」hold（默认 120s 到期自动放行）；审视后传 reviewSummary 立即放行。
+    out.push_str("\n> 本任务已进入结构审视 hold：先审视并调用 `task_refactor(reviewSummary: ...)` 留痕，再自动启动；超时自动放行。\n\n");
+    out.push_str(STRUCTURE_REVIEW_DIRECTIVE);
+    out.push('\n');
     out
 }
 
@@ -161,6 +166,9 @@ pub fn report_notification_brief(task: &TaskRecord, report: &TaskReport) -> Stri
             let _ = writeln!(out, "- {item}");
         }
     }
+    out.push_str("\n> 结论出来后会空出并发槽/解锁下游：请复核未开始（queued）任务结构，能并行/拆单/提前的立即调整（无需用户批准）。\n\n");
+    out.push_str(STRUCTURE_REVIEW_DIRECTIVE);
+    out.push('\n');
     out
 }
 
@@ -224,21 +232,56 @@ pub fn empty_goal_attention_brief(
         2. 若上述目标的交付内容实际已由其他已完成任务覆盖，请调用 `task_refactor` 传 `removeGoalIds` 移除多余空目标（验收圈引用会同步清理）。\n\
         3. 若该目标确实尚未实施，请调用 `task_refactor` 传 `upsertTasks`（绑定对应 `goalId`）并设 `autoStart: true` 拆单拉起执行。\n"
     );
+    out.push('\n');
+    out.push_str(STRUCTURE_REVIEW_DIRECTIVE);
+    out.push('\n');
     out
 }
 
 /// Refactor request brief delivered to the project manager from the Project Graph UI.
 pub fn refactor_request_brief(project: &str, request_text: &str) -> String {
-    format!(
+    let mut out = format!(
         "# 用户发起项目任务重构请求\n\n\
         - 项目目录：`{}`\n\n\
         ## 重构诉求\n{}\n\n\
         ## 执行要求\n\
         1. 先调用 `task_list`（`project: \"{}\"`）查看现有任务清单与编排图。\n\
         2. 调用 `task_refactor` 合并重复项、调整依赖与插队顺序、更新目标圆圈（`goals`）和验收圈（`gates`）。\n\
-        3. 重构完成后简短汇报调整摘要；仅在存在真实歧义时提问。",
+        3. 重构完成后把调整摘要写进 `reviewSummary` 留痕（无需用户批准）；仅当需求本身存在真实歧义时才走既有提问机制。",
         project, request_text, project
-    )
+    );
+    out.push('\n');
+    out.push_str(STRUCTURE_REVIEW_DIRECTIVE);
+    out.push('\n');
+    out
+}
+
+/// 「结构审视」按钮（T5）：发送固定清单请求，即使无需改动也必须用 reviewSummary 留痕。
+pub fn structure_review_request_brief(project: &str, extra_text: Option<&str>) -> String {
+    let mut out = format!("# 用户发起结构审视请求\n\n- 项目目录：`{project}`\n");
+    if let Some(extra) = extra_text.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = writeln!(out, "\n## 补充说明\n{extra}");
+    }
+    out.push('\n');
+    out.push_str(STRUCTURE_REVIEW_DIRECTIVE);
+    out.push_str(
+        "\n6. 本次是「结构审视」动作：即使判断无需改动，也要调用一次 `task_refactor(project, reviewSummary: ...)` 说明为何无需调整，用于关闭待审视 hold 并写入 lastStructureReview。\n",
+    );
+    out
+}
+
+/// 结构机会看门狗提醒（防抖）；只是提示，不改任务、不阻塞。
+pub fn structure_review_nudge_brief(project: &str, diag: &StructureDiagnostics) -> String {
+    let mut out = format!(
+        "# 结构审视提醒（调度核心诊断到可优化机会）\n\n- 项目目录：`{project}`\n\n## 结构诊断\n{}",
+        diag.render()
+    );
+    out.push('\n');
+    out.push_str(STRUCTURE_REVIEW_DIRECTIVE);
+    out.push_str(
+        "\n6. 以上只是提醒，可能你最近已处理过；如诊断已过期可忽略。若确有可调整项，同样一次 `task_refactor(reviewSummary: ...)` 落地。\n",
+    );
+    out
 }
 
 /// Brief delivered to the per-task independent Test Session (strictly higher model tier).
@@ -553,7 +596,7 @@ pub fn owner_rollover_brief(
         format!("# Owner 主会话静默换代交接单（第 {rollover_count} 次）"),
         format!("- 项目：{project}"),
         format!("- 上一代只读归档主会话：{prev_session_id}"),
-        format!("- 当前在途子代理：0（安全静默换代边界）"),
+        "- 当前在途子代理：0（安全静默换代边界）".into(),
         format!("- 未确认待审决策数：{pending_decisions}"),
         String::new(),
         "## 未完成任务快照".into(),
@@ -734,5 +777,53 @@ mod tests {
         assert!(test_nudge.contains(NO_SUMMARY_NUDGE));
         let acc_nudge = verdict_nudge_brief(true, "验收圈 `gate-1`");
         assert!(acc_nudge.contains(NO_SUMMARY_NUDGE));
+    }
+
+    #[test]
+    fn structure_review_directive_is_injected_into_all_manager_briefs() {
+        let task = sample_task();
+        let rep = TaskReport {
+            text: "完成实现".into(),
+            at: 1,
+            evidence: None,
+            status: Some("done".into()),
+        };
+        let pm = project_manager_brief(&task, false);
+        assert!(pm.contains(STRUCTURE_REVIEW_DIRECTIVE));
+        assert!(pm.contains("C1") && pm.contains("C9"));
+        assert!(pm.contains("reviewSummary"));
+        assert!(pm.contains("先审视、后启动") || pm.contains("审视 hold"));
+
+        let notif = report_notification_brief(&task, &rep);
+        assert!(notif.contains(STRUCTURE_REVIEW_DIRECTIVE));
+        assert!(notif.contains("未开始"));
+
+        let goal = crate::models::GoalNode {
+            id: "g1".into(),
+            title: "目标".into(),
+            finalized: true,
+            order: 1,
+            created_at: 1,
+            updated_at: 1,
+            ..Default::default()
+        };
+        let empty_goal = empty_goal_attention_brief("/p", &[&goal], false);
+        assert!(empty_goal.contains(STRUCTURE_REVIEW_DIRECTIVE));
+
+        let refactor = refactor_request_brief("/p", "整理一下");
+        assert!(refactor.contains(STRUCTURE_REVIEW_DIRECTIVE));
+        assert!(refactor.contains("reviewSummary"));
+
+        let review_req = structure_review_request_brief("/p", Some("补充"));
+        assert!(review_req.contains("结构审视"));
+        assert!(review_req.contains(STRUCTURE_REVIEW_DIRECTIVE));
+        assert!(review_req.contains("即使判断无需改动"));
+        assert!(review_req.contains("补充"));
+
+        let diag = crate::structure::diagnose(None, &[], 3);
+        let nudge = structure_review_nudge_brief("/p", &diag);
+        assert!(nudge.contains("结构审视提醒"));
+        assert!(nudge.contains("结构诊断"));
+        assert!(nudge.contains(STRUCTURE_REVIEW_DIRECTIVE));
     }
 }

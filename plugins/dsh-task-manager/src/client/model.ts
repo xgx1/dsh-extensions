@@ -111,6 +111,9 @@ export interface StructureReviewReport {
   maxChainDepth: number; stalePausedTasks: number; verifiedUnmergedTasks: number
   recommendations: string[]; generatedAt: number
 }
+export interface StructureReviewHold { pending: boolean; since: number }
+export interface LastStructureReview { at: number; summary: string; changedTaskIds?: string[]; clearedReviewCount?: number }
+export type TaskPriority = 'p0' | 'p1' | 'p2' | 'p3'
 
 export interface TaskRecord {
   id: string; displayCode?: string; legacyId?: string; requirementId?: string
@@ -122,7 +125,8 @@ export interface TaskRecord {
   globalSessionId?: string; projectSessionId?: string; execSessionId?: string; devSubagentId?: string
   phase?: TaskPhase; testSessionId?: string; testModel?: string
   testRound?: number; skipTest?: boolean; pendingAcceptanceFeedback?: string
-  source?: string; goalId?: string; batch?: string; dependsOn?: string[]; strictDependency?: boolean
+  source?: string; goalId?: string; batch?: string; priority?: TaskPriority; order?: number
+  structureReview?: StructureReviewHold; dependsOn?: string[]; strictDependency?: boolean
   docFingerprint?: string; lockedDone?: boolean; reworkOf?: string
   pauseReason?: string; pauseSource?: PauseSource; pausedAt?: number
   retryAfter?: number; riskNotes?: string[]; selfCheckGate?: SelfCheckResult; stuckAlert?: StuckAlert
@@ -150,6 +154,7 @@ export interface AcceptanceGate {
 }
 export interface ProjectGraph {
   project: string; requirements?: RequirementGroup[]; goals: GoalNode[]; gates: AcceptanceGate[]; updatedAt: number
+  lastStructureReview?: LastStructureReview
 }
 export type GateGoalState = 'ready' | 'accepted' | 'rejected' | 'pending'
 export interface AcceptanceGateGoalItem {
@@ -282,6 +287,9 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     rejectPlaceholder: '写明打回原因与修改要求，将直接发回原执行会话…', submitReject: '确认打回',
     finalizeGoal: '确认定型', unfinalizeGoal: '退回草案', startGoal: '立即执行', wakeManagerForGoal: '唤醒管理器', wakeManagerGoalSent: '已唤醒项目管理器处理空目标',
     requestRefactor: '请求重构任务', refactorModalTitle: '请求项目管理器重构任务图',
+    structureReviewBtn: '结构审视', structureReviewSent: '已发送结构审视请求给项目管理器',
+    structureReviewPending: '待结构审视', structureReviewPendingCount: '待审视 {count}',
+    structureReviewLast: '最近审视', structureReviewCleared: '已放行 {count}',
     refactorPlaceholder: '例如：将第2批的语音模块提前到首屏前做、合并重复的登录任务、拆分中途验收圈…',
     refactorSent: '已发送重构请求给项目管理器',
     graphEmptyTitle: '当前项目暂无任务',
@@ -399,6 +407,9 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     rejectPlaceholder: 'Describe required fixes; sent directly to the original execution session…', submitReject: 'Send Rework',
     finalizeGoal: 'Finalize', unfinalizeGoal: 'Back to Draft', startGoal: 'Start Now', wakeManagerForGoal: 'Wake Manager', wakeManagerGoalSent: 'Project manager notified to handle empty goal',
     requestRefactor: 'Refactor Plan', refactorModalTitle: 'Ask Project Manager to Refactor Graph',
+    structureReviewBtn: 'Structure Review', structureReviewSent: 'Structure review request sent to Project Manager',
+    structureReviewPending: 'Pending structure review', structureReviewPendingCount: 'Pending {count}',
+    structureReviewLast: 'Last review', structureReviewCleared: 'Released {count}',
     refactorPlaceholder: 'e.g. Move batch-2 voice feature ahead of splash screen, merge duplicate tasks…',
     refactorSent: 'Refactor request sent to Project Manager',
     graphEmptyTitle: 'No tasks in this project yet',
