@@ -553,7 +553,7 @@ pub fn owner_rollover_brief(
         format!("# Owner 主会话静默换代交接单（第 {rollover_count} 次）"),
         format!("- 项目：{project}"),
         format!("- 上一代只读归档主会话：{prev_session_id}"),
-        format!("- 当前在途子代理：0（安全静默换代边界）"),
+        "- 当前在途子代理：0（安全静默换代边界）".to_string(),
         format!("- 未确认待审决策数：{pending_decisions}"),
         String::new(),
         "## 未完成任务快照".into(),

@@ -636,21 +636,19 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 .action
                 .as_deref()
                 .map(|s| s.trim().to_ascii_lowercase());
-            if act.as_deref() == Some("create") || (!body.items.is_empty() && act.is_none()) {
-                if act.as_deref() == Some("create") {
-                    let input = CreatePendingDecisionInput {
-                        project: body.project.unwrap_or_default(),
-                        task_id: body.task_id.unwrap_or_default(),
-                        question: body.question.unwrap_or_default(),
-                        purpose: body.purpose.unwrap_or_default(),
-                        recommended_default: body.recommended_default.unwrap_or_default(),
-                        risk_level: body.risk_level,
-                    };
-                    return match engine.record_pending_decision(input).await {
-                        Ok(created) => json_response(201, &created),
-                        Err(e) => orch_error_response(e),
-                    };
-                }
+            if act.as_deref() == Some("create") {
+                let input = CreatePendingDecisionInput {
+                    project: body.project.unwrap_or_default(),
+                    task_id: body.task_id.unwrap_or_default(),
+                    question: body.question.unwrap_or_default(),
+                    purpose: body.purpose.unwrap_or_default(),
+                    recommended_default: body.recommended_default.unwrap_or_default(),
+                    risk_level: body.risk_level,
+                };
+                return match engine.record_pending_decision(input).await {
+                    Ok(created) => json_response(201, &created),
+                    Err(e) => orch_error_response(e),
+                };
             }
             if !body.items.is_empty() {
                 match engine.resolve_pending_decisions(body.items).await {

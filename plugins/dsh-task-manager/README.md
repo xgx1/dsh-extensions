@@ -38,8 +38,27 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
 - `GET /state`、`GET /context`
 - `POST /dispatch`、`POST /tasks`、`POST /start`、`POST /answer`、`POST /status`
 - `POST /graph/action`（定稿/取消定稿、暂停/恢复、启动目标、验收/打回升级返工、请求重构）
-- `GET|PUT /routing`（管理器推荐模型、AI 自动选模开关、返工升级阶梯与实时模型目录）
+- `GET|PUT /routing`（管理器推荐模型、AI 自动选模开关、返工升级阶梯与实时模型目录；`PUT` 保存前拒绝宿主未提供的路由）
 - `GET|PUT /sidebar-done`、`POST /trigger`、`POST /reconcile`
+
+## 模型路由白名单（管理者 / 员工 / 验收）
+
+配置字段（任务台 SQLite `meta.model_routing`，经 `GET|PUT /routing` 读写）：`escalationLadder`（返工/异常升级阶梯）、`managerModel`（管理者推荐模型）、`acceptanceModel`（验收推荐模型）、`aiAutoSelect`（是否允许任务卡自带 `model`）。**允许集合以配置为准，宿主 `availableModels` 只是可选来源，不是许可来源。**
+
+| 会话族 | preset | 允许路由 | 选模规则 |
+| --- | --- | --- | --- |
+| 管理者（全局 / 项目 console） | `task-console-global`、`task-console-project` | `escalationLadder ∪ {managerModel}` | 先试 `managerModel`，不可用（未配置/未注册/已下线）则按阶梯顺序取第一档，并写 `[routing]` 日志 |
+| 员工执行会话（含测试会话） | `task-exec` | 仅 `escalationLadder` | 开发初始档位封顶阶梯倒数第二档（已升级/越界索引时 clamp 到顶）；测试会话取高开发一档（单档阶梯与开发同模）；打回/配额/异常换代沿阶梯升档；阶梯为空直接拒绝派发 |
+| 验收会话 | `task-exec`（验收 brief） | `escalationLadder ∪ {acceptanceModel}` | 显式 `acceptanceModel` 优先，否则取该验收圈任务最高测试档（clamp 到阶梯顶）；阶梯为空且无 `acceptanceModel` 直接报错 |
+
+强制点（全部在 Rust 侧，TS/UI 只是展示，不能绕过）：
+
+- 下发层 `apply_session_model`（`rust/src/orchestrator.rs`）：所有会话模型下发（新会话创建、测试会话、打回返工、配额/异常换代、验收会话、管理者会话）都先校验「在配置集合内 + 宿主 catalog 提供」，不合法即返回 `INVALID_INPUT` 并写 `[routing] refused to dispatch ...` 日志，调用方随之中止（worktree 回滚）或在 reason 里记「模型未生效」。
+- 任务卡选模：`task_create` / `task_refactor` 的 per-task `model` 只有在 `aiAutoSelect` 开启且**在阶梯内**、且宿主提供时才写入；旧任务卡的阶梯外 `model` / `test_model` / 越界 `escalationIndex` 在启动时忽略并记日志，回落到阶梯内。
+- 保存层 `save_routing_checked`（`PUT /routing`）：含宿主未注册 provider / 已下线模型的路由整单拒绝且不落库。
+- 漂移告警：`/state` 与 `GET /routing` 的 `routingWarnings` 把「配置里出现宿主未提供的路由」「阶梯为空」显示在任务台顶部横幅；保存后不回写，用于事后配置漂移。
+
+生效时间：路由配置存在任务台 SQLite 里，**每次派发/升级/换代时现读**，所以改完 `PUT /routing` 立即对下一次派发生效，无需重启进程；已经在跑的会话保持当前模型，直到它下一次被派发、升级或换代时才重新下发；GUI 每次刷新 `/state` 就拿到最新配置与告警。
 
 ### 任务附件（图片 / 视频 / 文件）
 

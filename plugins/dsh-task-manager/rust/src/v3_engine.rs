@@ -271,22 +271,22 @@ impl TaskManagerEngine {
         self.store.upsert_pending_decision(&decision)?;
 
         if risk.is_high_risk() || !safety.allows_auto_proceed() {
-            if let Ok(Some(t)) = self.store.find_task_any_id(&decision.task_id) {
-                if !t.locked_done {
-                    let _ = self.store.mutate_task(&t.id, |rec| {
-                        rec.status = Status::Paused;
-                        rec.workflow_stage = Some(TaskWorkflowStage::Paused);
-                        rec.pause_source = Some(PauseSource::Engine);
-                        rec.paused_at = Some(stamp);
-                        rec.pause_reason = Some(format!(
-                            "安全门拦截（{} / {}）：需人类拍板「{}」",
-                            safety.as_str(),
-                            risk.as_str(),
-                            decision.question
-                        ));
-                        Ok(())
-                    });
-                }
+            if let Ok(Some(t)) = self.store.find_task_any_id(&decision.task_id)
+                && !t.locked_done
+            {
+                let _ = self.store.mutate_task(&t.id, |rec| {
+                    rec.status = Status::Paused;
+                    rec.workflow_stage = Some(TaskWorkflowStage::Paused);
+                    rec.pause_source = Some(PauseSource::Engine);
+                    rec.paused_at = Some(stamp);
+                    rec.pause_reason = Some(format!(
+                        "安全门拦截（{} / {}）：需人类拍板「{}」",
+                        safety.as_str(),
+                        risk.as_str(),
+                        decision.question
+                    ));
+                    Ok(())
+                });
             }
             let audit = AutoDecision::new(
                 "safety-gate-pause",
@@ -1544,7 +1544,7 @@ mod tests {
         let bid = trig.batches[0].id.clone();
 
         let fail_v = engine
-            .submit_batch_task_verdict(Some(&bid), &t1.id, false, "missing edge case".into())
+            .submit_batch_task_verdict(Some(&bid), &t1.id, false, "missing edge case")
             .await
             .unwrap();
         assert_eq!(fail_v.woken_dev_session.as_deref(), Some("dev-tk-1"));
@@ -1560,7 +1560,7 @@ mod tests {
             .await
             .unwrap();
         let pass_v = engine
-            .submit_batch_task_verdict(Some(&bid), &t1.id, true, "LGTM".into())
+            .submit_batch_task_verdict(Some(&bid), &t1.id, true, "LGTM")
             .await
             .unwrap();
         assert_eq!(
