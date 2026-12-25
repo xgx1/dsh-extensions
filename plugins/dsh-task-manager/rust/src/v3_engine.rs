@@ -271,22 +271,23 @@ impl TaskManagerEngine {
         self.store.upsert_pending_decision(&decision)?;
 
         if risk.is_high_risk() || !safety.allows_auto_proceed() {
-            if let Ok(Some(t)) = self.store.find_task_any_id(&decision.task_id) {
-                if !t.locked_done {
-                    let _ = self.store.mutate_task(&t.id, |rec| {
-                        rec.status = Status::Paused;
-                        rec.workflow_stage = Some(TaskWorkflowStage::Paused);
-                        rec.pause_source = Some(PauseSource::Engine);
-                        rec.paused_at = Some(stamp);
-                        rec.pause_reason = Some(format!(
-                            "安全门拦截（{} / {}）：需人类拍板「{}」",
-                            safety.as_str(),
-                            risk.as_str(),
-                            decision.question
-                        ));
-                        Ok(())
-                    });
-                }
+            if let Ok(Some(t)) = self.store.find_task_any_id(&decision.task_id)
+                && !t.locked_done
+                && let Ok(updated) = self.store.mutate_task(&t.id, |rec| {
+                    rec.status = Status::Paused;
+                    rec.workflow_stage = Some(TaskWorkflowStage::Paused);
+                    rec.pause_source = Some(PauseSource::Engine);
+                    rec.paused_at = Some(stamp);
+                    rec.pause_reason = Some(format!(
+                        "安全门拦截（{} / {}）：需人类拍板「{}」",
+                        safety.as_str(),
+                        risk.as_str(),
+                        decision.question
+                    ));
+                    Ok(())
+                })
+            {
+                crate::orchestrator::notify_user_auto_paused(&updated);
             }
             let audit = AutoDecision::new(
                 "safety-gate-pause",
@@ -469,7 +470,7 @@ impl TaskManagerEngine {
             t.self_check_gate = Some(check);
             if passed {
                 t.workflow_stage = Some(TaskWorkflowStage::WaitingAiAcceptance);
-                t.pause_reason = None;
+                t.clear_pause();
                 t.acknowledged = false;
             } else {
                 t.workflow_stage = Some(TaskWorkflowStage::Running);
@@ -631,7 +632,7 @@ impl TaskManagerEngine {
                 t.status = Status::Done;
                 t.phase = crate::models::TaskPhase::Done;
                 t.acknowledged = false;
-                t.pause_reason = None;
+                t.clear_pause();
                 t.verified_unmerged = has_wt;
                 t.workflow_stage = Some(if has_wt {
                     TaskWorkflowStage::VerifiedUnmerged
@@ -681,23 +682,20 @@ impl TaskManagerEngine {
                 .collect();
             let downstream = graph::find_downstream_task_ids(&proj_tasks, &rec.id);
             for down_id in downstream {
-                if self
-                    .store
-                    .mutate_task(&down_id, |d| {
-                        if !d.locked_done && d.status != Status::Done {
-                            d.status = Status::Paused;
-                            d.workflow_stage = Some(TaskWorkflowStage::Paused);
-                            d.pause_source = Some(PauseSource::Engine);
-                            d.paused_at = Some(stamp);
-                            d.pause_reason = Some(format!(
-                                "上游任务 {} 批量AI验收未通过，级联暂停下游以防无效工作",
-                                rec.display_code.as_deref().unwrap_or(&rec.id)
-                            ));
-                        }
-                        Ok(())
-                    })
-                    .is_ok()
-                {
+                if let Ok(updated) = self.store.mutate_task(&down_id, |d| {
+                    if !d.locked_done && d.status != Status::Done {
+                        d.status = Status::Paused;
+                        d.workflow_stage = Some(TaskWorkflowStage::Paused);
+                        d.pause_source = Some(PauseSource::Engine);
+                        d.paused_at = Some(stamp);
+                        d.pause_reason = Some(format!(
+                            "上游任务 {} 批量AI验收未通过，级联暂停下游以防无效工作",
+                            rec.display_code.as_deref().unwrap_or(&rec.id)
+                        ));
+                    }
+                    Ok(())
+                }) {
+                    crate::orchestrator::notify_user_auto_paused(&updated);
                     paused_downstream.push(down_id);
                 }
             }
@@ -755,7 +753,7 @@ impl TaskManagerEngine {
             t.acknowledged = true;
             t.locked_done = true;
             t.workflow_stage = Some(TaskWorkflowStage::LockedDone);
-            t.pause_reason = None;
+            t.clear_pause();
             Ok(())
         })?;
 
@@ -1123,6 +1121,7 @@ impl TaskManagerEngine {
             t.stuck_alert = Some(alert);
             Ok(())
         })?;
+        crate::orchestrator::notify_user_auto_paused(&updated);
         Ok(updated)
     }
 
@@ -1544,7 +1543,7 @@ mod tests {
         let bid = trig.batches[0].id.clone();
 
         let fail_v = engine
-            .submit_batch_task_verdict(Some(&bid), &t1.id, false, "missing edge case".into())
+            .submit_batch_task_verdict(Some(&bid), &t1.id, false, "missing edge case")
             .await
             .unwrap();
         assert_eq!(fail_v.woken_dev_session.as_deref(), Some("dev-tk-1"));
@@ -1560,7 +1559,7 @@ mod tests {
             .await
             .unwrap();
         let pass_v = engine
-            .submit_batch_task_verdict(Some(&bid), &t1.id, true, "LGTM".into())
+            .submit_batch_task_verdict(Some(&bid), &t1.id, true, "LGTM")
             .await
             .unwrap();
         assert_eq!(

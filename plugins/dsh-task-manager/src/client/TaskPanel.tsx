@@ -14,6 +14,7 @@ import {
   filterTasks,
   formatRelativeTime,
   isAwaitingAcceptance,
+  isAutoPausedTask,
   isUnreadDone,
   linkedGatesForTask,
   lookupTranslation,
@@ -645,6 +646,13 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
       ? (pendingGates.find((g) => g.key === selectedGateKey) ?? pendingGates[0] ?? null)
       : null
   const selectedTask = filtered.find((x) => x.id === selectedId) ?? tasks.find((x) => x.id === selectedId) ?? null
+  const autoPausedTasks = tasks.filter(isAutoPausedTask)
+  const pauseSourceText = (task: TaskRecord): string => {
+    if (task.pauseSource === 'manager') return t('pauseSourceManager')
+    if (task.pauseSource === 'engine') return t('pauseSourceEngine')
+    if (task.pauseSource === 'user') return t('pauseSourceUser')
+    return isAutoPausedTask(task) ? t('pauseSourceUnknown') : t('pauseSourceUser')
+  }
   const selectedTaskGates = selectedTask ? linkedGatesForTask(selectedTask, tasks, graphs) : []
   const linkMenuProp = openUrlMenu === undefined || selectedTask === null ? {} : {
     onLinkContextMenu: (href: string, point: { x: number; y: number }): boolean => (
@@ -875,6 +883,15 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
         </div>
       ) : null}
 
+      {autoPausedTasks.length > 0 ? (
+        <div className="dsh-taskm-banner is-warn" role="status" aria-live="polite" data-auto-paused-banner="true">
+          <span className="dsh-taskm-banner-text">
+            {`${t('autoPausedBanner').replace('{n}', String(autoPausedTasks.length))} — ${autoPausedTasks.slice(0, 2).map((x) => x.title).join('、')}${autoPausedTasks.length > 2 ? '…' : ''}`}
+          </span>
+          <button type="button" className="dsh-taskm-btn" data-view-auto-paused="true" onClick={() => { const first = autoPausedTasks[0]; setViewMode('list'); setStatusTab('paused'); setProjectFilter(''); setSelectedGateKey(null); if (first) setSelectedId(first.id); setMobileDetailOpen(true) }}>{t('autoPausedView')}</button>
+        </div>
+      ) : null}
+
       <div className="dsh-taskm-filters">
         <div className="dsh-taskm-view-switch" role="group" aria-label={t('viewGraph')}>
           <button type="button" data-view-switch="list" aria-pressed={viewMode === 'list'} className={viewMode === 'list' ? 'dsh-taskm-tab is-on' : 'dsh-taskm-tab'} onClick={() => setViewMode('list')}>{t('viewList')}</button>
@@ -1035,6 +1052,11 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                         </span>
                       ) : null}
                     </div>
+                    {task.status === 'paused' ? (
+                      <div className="dsh-taskm-card-sub" data-pause-reason={task.pauseReason ?? ''} title={task.pauseReason ?? ''}>
+                        {`${pauseSourceText(task)}${task.pauseReason ? `：${task.pauseReason}` : ''}`}
+                      </div>
+                    ) : null}
                   </button>
                 )
               })}
@@ -1071,6 +1093,13 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
               <button type="button" className="dsh-taskm-btn dsh-taskm-back" onClick={() => setMobileDetailOpen(false)}>{t('backToList')}</button>
               <div className="dsh-taskm-detail-head">
                 <StuckAndPauseBanners task={selectedTask} localeId={localeId} />
+                {selectedTask.status === 'paused' ? (
+                  <div className="dsh-taskm-section" data-pause-reason-section="true">
+                    <h3 className="dsh-taskm-section-title">{t('pauseReasonLabel')}</h3>
+                    <p className="dsh-taskm-content" data-pause-reason="">{selectedTask.pauseReason ?? '—'}</p>
+                    <div className="dsh-taskm-q-rec">{`${t('pauseSourceLabel')}: ${pauseSourceText(selectedTask)}`}</div>
+                  </div>
+                ) : null}
                 <div className="dsh-taskm-meta-row">
                   {selectedTask.displayCode ? <span className="dsh-taskm-pill" data-display-code={selectedTask.displayCode}>{selectedTask.displayCode}</span> : null}
                   {selectedTask.requirementId ? <span className="dsh-taskm-pill">{selectedTask.requirementId.toUpperCase()}</span> : null}

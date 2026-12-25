@@ -113,7 +113,7 @@ fn all_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_refactor".into(),
-            description: "自主重构项目编排图与任务清单：新增/更新/删除功能目标圆圈(goals)与中途/最终验收圈(gates)，合并重复任务、调整先后依赖与插队顺序、拆成多执行对话并自动拉起就绪任务。".into(),
+            description: "自主重构项目编排图与任务清单：新增/更新/删除功能目标圆圈(goals)与中途/最终验收圈(gates)，合并重复任务、调整先后依赖与插队顺序、拆成多执行对话并自动拉起就绪任务。自动暂停任务必须填写 pauseReason，系统会通知用户确认；能用依赖表达阻塞请用 dependsOn，需要用户决策请用 task_question。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -159,7 +159,7 @@ fn all_specs() -> Vec<ToolSpec> {
                     "removeGateIds": { "type": "array", "items": { "type": "string" } },
                     "upsertTasks": {
                         "type": "array",
-                        "description": "新增或更新的任务卡片列表（绑定 goalId、batch、dependsOn 或暂缓/恢复）",
+                        "description": "新增或更新的任务卡片列表（绑定 goalId、batch、dependsOn 或暂缓/恢复）；paused=true 时必须同时提供 pauseReason",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -172,7 +172,7 @@ fn all_specs() -> Vec<ToolSpec> {
                                 "runMode": { "type": "string", "enum": ["cwd", "worktree"] },
                                 "needsReview": { "type": "boolean" },
                                 "paused": { "type": "boolean" },
-                                "pauseReason": { "type": "string" },
+                                "pauseReason": { "type": "string", "description": "自动暂停的明确原因与恢复条件（paused=true 时必填，会展示并通知用户）" },
                                 "model": { "type": "string", "description": "可选执行模型路由（provider/model）" },
                                 "skipTest": { "type": "boolean", "description": "仅纯文档/配置任务传 true 跳过独立测试会话" },
                                 "attachments": {
@@ -795,6 +795,11 @@ fn format_task_list_text(
             "\n- [{}] {} ({}){} — {}",
             t.status, t.title, t.id, goal_tag, t.project
         );
+        if t.status == Status::Paused
+            && let Some(reason) = t.pause_reason.as_deref()
+        {
+            let _ = write!(out, "（暂停原因：{reason}）");
+        }
         let attach_tag = if t.attachments.is_empty() {
             String::new()
         } else {
