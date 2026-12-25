@@ -1408,4 +1408,92 @@ mod tests {
         .unwrap_err();
         assert_eq!(bad.code, ErrorCode::InvalidInput);
     }
+
+    /// task_dispatch 要把 dispatchId 透传到编排器，并把附件告警同时写进 text 与 data.attachmentWarning。
+    #[tokio::test]
+    async fn task_dispatch_forwards_dispatch_id_and_surfaces_attachment_warning() {
+        use crate::models::ImageAttachmentRef;
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let engine = TaskManagerEngine::new(
+            store,
+            Arc::new(DummyBridge(AtomicUsize::new(0))),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: None,
+            },
+        );
+        let proj = tmp
+            .path()
+            .join("dispatch-att")
+            .to_string_lossy()
+            .to_string();
+        let image = TaskAttachment::Image {
+            attachment: ImageAttachmentRef {
+                attachment_id: format!("sha256:{}", "a".repeat(64)),
+                media_type: "image/png".into(),
+                bytes: 12_345,
+                width: 800,
+                height: 600,
+                name: Some("shot.png".into()),
+            },
+            added_at: 100,
+        };
+        let console = engine
+            .assign_to_console(
+                "带附件任务",
+                Some(&proj),
+                Some("panel"),
+                std::slice::from_ref(&image),
+            )
+            .await
+            .unwrap();
+        let dispatch_id = console.dispatch_id.clone().expect("dispatchId");
+
+        let dispatched = call(
+            &engine,
+            "task_dispatch",
+            json!({ "project": proj, "text": "带附件任务", "dispatchId": dispatch_id }),
+            Some(&console.manager_session_id),
+            ToolRole::Global,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dispatched.data["task"]["attachments"][0]["attachment"]["name"],
+            "shot.png"
+        );
+        assert!(dispatched.data.get("attachmentWarning").is_none());
+        assert!(!dispatched.data["text"].as_str().unwrap().contains("attachmentWarning"));
+
+        let warned = call(
+            &engine,
+            "task_dispatch",
+            json!({ "project": proj, "text": "另一个任务", "dispatchId": "dsp-unknown" }),
+            Some(&console.manager_session_id),
+            ToolRole::Global,
+        )
+        .await
+        .unwrap();
+        let warning = warned.data["attachmentWarning"]
+            .as_str()
+            .expect("attachmentWarning")
+            .to_string();
+        assert!(warning.contains("dsp-unknown"), "{warning}");
+        assert!(warned.data["text"].as_str().unwrap().contains(&warning));
+        assert!(
+            warned.data["task"]["attachments"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
+
+        let spec = specs(ToolRole::General)
+            .into_iter()
+            .find(|s| s.name == "task_dispatch")
+            .expect("task_dispatch spec");
+        assert!(spec.parameters["properties"]["dispatchId"].is_object());
+        assert!(spec.output_schema["properties"]["attachmentWarning"].is_object());
+        let req = spec.output_schema["required"].as_array().unwrap();
+        assert!(!req.iter().any(|v| v == "attachmentWarning"));
+    }
 }

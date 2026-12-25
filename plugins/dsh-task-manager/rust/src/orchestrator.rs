@@ -7250,6 +7250,107 @@ mod tests {
         assert_eq!(d6.task.attachments, vec![file.clone()]);
     }
 
+    /// 超窗未消费的派发批次只告警不消费；显式 dispatchId 只能用一次，重放要告警。
+    #[tokio::test]
+    async fn stale_dispatch_bundle_and_reused_dispatch_id_warn_without_attaching() {
+        let (tmp, bridge, engine) = make_engine();
+        let project_path = tmp.path().join("stale-bundle-proj");
+        init_git_repo(&project_path).await;
+        let project = project_path.to_string_lossy().to_string();
+        let file = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{}", "e".repeat(64)),
+                name: "clip.mp4".into(),
+                bytes: 4_096,
+            },
+            added_at: 10,
+        };
+        let make_input = {
+            let project = project.clone();
+            move |text: &str, dispatch_id: Option<String>| DispatchProjectInput {
+                project: project.clone(),
+                text: text.to_string(),
+                title: None,
+                source: Some("panel".into()),
+                run_mode: None,
+                needs_review: None,
+                dispatch_id,
+                attachments: Vec::new(),
+            }
+        };
+
+        // 1. bundle older than the 5-minute fallback window, dispatchId omitted: warn, keep bundle, no attachments.
+        let stale_text = "超窗任务";
+        let stale_id = "dsp-stale-window";
+        let stale_hash = sha256_hex(stale_text.as_bytes());
+        engine
+            .store
+            .insert_dispatch_bundle(&DispatchBundle {
+                id: stale_id.into(),
+                session_id: Some("sess-bundle".into()),
+                text_hash: stale_hash.clone(),
+                attachments: vec![file.clone()],
+                created_at: crate::models::now_ms() - DISPATCH_BUNDLE_FALLBACK_WINDOW_MS - 600_000,
+            })
+            .unwrap();
+        bridge.delivered.lock().unwrap().clear();
+        let stale = engine
+            .dispatch_to_project(make_input(stale_text, None), Some("sess-bundle"))
+            .await
+            .unwrap();
+        assert!(stale.task.attachments.is_empty());
+        let warning = stale.attachment_warning.clone().expect("stale warning");
+        assert!(warning.contains(stale_id), "{warning}");
+        assert!(warning.contains("未传 dispatchId"), "{warning}");
+        assert!(warning.contains("1 个附件"), "{warning}");
+        assert!(
+            engine
+                .store
+                .find_matching_dispatch_bundle("sess-bundle", &stale_hash)
+                .unwrap()
+                .is_some(),
+            "stale bundle must stay unconsumed"
+        );
+        {
+            let delivered = bridge.delivered.lock().unwrap();
+            let last = delivered.last().unwrap();
+            assert!(last.attachments.is_empty());
+            assert!(!last.text.contains("任务附件"));
+        }
+
+        // 2. explicit dispatchId is consumed once; a replay of the same id warns without attachments.
+        let fresh = engine
+            .assign_to_console(
+                "一次性任务",
+                Some(&project),
+                Some("panel"),
+                std::slice::from_ref(&file),
+            )
+            .await
+            .unwrap();
+        let fresh_id = fresh.dispatch_id.clone().expect("dispatchId");
+        let used = engine
+            .dispatch_to_project(
+                make_input("一次性任务", Some(fresh_id.clone())),
+                Some(&fresh.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(used.task.attachments, vec![file.clone()]);
+        assert!(used.attachment_warning.is_none());
+        let replay = engine
+            .dispatch_to_project(
+                make_input("重放任务", Some(fresh_id.clone())),
+                Some(&fresh.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert!(replay.task.attachments.is_empty());
+        let replay_warning = replay.attachment_warning.clone().expect("replay warning");
+        assert!(replay_warning.contains(&fresh_id), "{replay_warning}");
+        assert!(replay_warning.contains("不存在或已被使用"), "{replay_warning}");
+    }
+
     #[tokio::test]
     async fn task_attachments_follow_execution_test_and_acceptance_deliveries() {
         let (tmp, bridge, engine) = make_engine();
