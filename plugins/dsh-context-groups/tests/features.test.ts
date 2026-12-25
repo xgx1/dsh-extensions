@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
-import { SessionSeq } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, SessionLogOffset, SessionSeq, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import {
   apply,
   diffCatalogEntries,
@@ -102,7 +103,7 @@ function makeHarness(configText: string, options: { skillsRoot?: string; cwd?: s
 
   apply(ctx, { configPath, skillsRoot: options.skillsRoot })
 
-  const makeAgent = (session = makeFakeSession(), cwd?: string) => {
+  const makeAgent = (session: any = makeFakeSession(), cwd?: string) => {
     if (cwd !== undefined) cwds.set(session, cwd)
     const activeRestrictions = new Set<ReadonlySet<string>>()
     const agent: any = {
@@ -230,7 +231,16 @@ describe('tools = [...] gating and session persistence', () => {
     const h = makeHarness(configText, {
       registeredTools: ['bash', 'ego_click', 'ego_navigate', 'blender_py', 'desktop_list', 'window_shot', 'seat_input'],
     })
-    const session = makeFakeSession('persist-1')
+    const events: SessionEvent[] = []
+    const session = Session.fromData({
+      header: buildSessionHeader('persist-1' as SessionId),
+      inheritedEventCount: SessionLogOffset(0),
+      get seq() { return SessionLogOffset(events.length) },
+      get isEmpty() { return events.length === 0 },
+      snapshotEvents() { return events },
+      eventAt(seq: ReturnType<typeof SessionSeq>) { return events[seq as unknown as number] },
+      append(batch: readonly SessionEvent[]) { events.push(...batch) },
+    } as any, { mode: 'create' })
     const agent = h.makeAgent(session)
     await h.emitCreated(agent)
 
@@ -255,8 +265,10 @@ describe('tools = [...] gating and session persistence', () => {
     expect(agent.isDenied('ego_snapshot')).toBe(false)
     expect(agent.isDenied('blender_py')).toBe(true)
 
-    // Persisted in session log
-    expect(session.events.some(e => e.type === LOADED_GROUPS_EVENT)).toBe(true)
+    // Persisted in session log as an ignorable plugin record so harness persistence reads never refuse it
+    const persisted = events.find(e => (e.type as string) === LOADED_GROUPS_EVENT)
+    expect(persisted).toBeDefined()
+    expect(persisted?.ignorable).toBe(true)
     expect([...readPersistedLoadedGroups(session as any)]).toEqual(['browser'])
 
     // Simulate restart/resume: fresh plugin instance with same session log
@@ -271,13 +283,23 @@ describe('tools = [...] gating and session persistence', () => {
   })
 
   it('also recovers loaded groups from legacy non-errored tool/call(load_group) records', () => {
-    const session = makeFakeSession('legacy-1')
-    session.append('tool/call', { turn: 1, step: 1, callId: 'c1', name: 'load_group', arguments: JSON.stringify({ groups: ['rust', 'gis'] }) })
-    session.append('tool/result', { turn: 1, step: 1, message: { toolCallId: 'c1', isError: false } })
-    session.append('tool/call', { turn: 1, step: 2, callId: 'c2', name: 'load_group', arguments: JSON.stringify({ groups: ['bad'] }) })
-    session.append('tool/result', { turn: 1, step: 2, message: { toolCallId: 'c2', isError: true } })
+    const events: SessionEvent[] = []
+    const session = Session.fromData({
+      header: buildSessionHeader('legacy-1' as SessionId),
+      inheritedEventCount: SessionLogOffset(0),
+      get seq() { return SessionLogOffset(events.length) },
+      get isEmpty() { return events.length === 0 },
+      snapshotEvents() { return events },
+      eventAt(seq: ReturnType<typeof SessionSeq>) { return events[seq as unknown as number] },
+      append(batch: readonly SessionEvent[]) { events.push(...batch) },
+    } as any, { mode: 'create' })
+    session.append('tool/call', { turn: 1, step: 1, callId: 'c1' as any, name: 'load_group', arguments: JSON.stringify({ groups: ['rust', 'gis'] }) })
+    session.append('tool/result', { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'c1' as any, content: [{ type: 'text', text: 'ok' }], isError: false } } as any, { surfaceOp: 'append' })
+    session.append('tool/call', { turn: 1, step: 2, callId: 'c2' as any, name: 'load_group', arguments: JSON.stringify({ groups: ['bad'] }) })
+    session.append('tool/result', { turn: 1, step: 2, message: { role: 'tool', toolCallId: 'c2' as any, content: [{ type: 'text', text: 'err' }], isError: true } } as any, { surfaceOp: 'append' })
     expect([...readPersistedLoadedGroups(session as any)].sort()).toEqual(['gis', 'rust'])
     expect(persistLoadedGroups(session as any, ['3d'])).toBe(true)
+    expect(events.some(e => (e.type as string) === LOADED_GROUPS_EVENT && e.ignorable === true)).toBe(true)
     expect([...readPersistedLoadedGroups(session as any)].sort()).toEqual(['3d', 'gis', 'rust'])
   })
 })
