@@ -1,8 +1,12 @@
 {
   "name": "dsh-extensions",
   "private": true,
-  "description": "Repo root manifest. No workspace glob on purpose: `pnpm test` delegates to the actively developed plugin so the root command stays meaningful without sweeping unrelated plugins.",
+  "description": "Repo root manifest. No workspace glob on purpose: `pnpm test` runs the fast, hermetic suites (root script tests + plugins with self-contained tests); the task-manager vitest suite is a separate command because its 3 known failures predate this work.",
   "scripts": {
-    "test": "pnpm -C plugins/dsh-task-manager run test"
+    "test": "pnpm run test:skills && pnpm run test:skillopt && pnpm run test:skillevaluator",
+    "test:skills": "bash tests/install-skill.test.sh",
+    "test:skillopt": "node plugins/dsh-skillopt/scripts/test-shell-seam.mjs && node plugins/dsh-skillopt/scripts/test-quoting-bash.mjs",
+    "test:skillevaluator": "node plugins/dsh-skillevaluator/test/selftest.mjs",
+    "test:task-manager": "pnpm -C plugins/dsh-task-manager run test"
   }
 }

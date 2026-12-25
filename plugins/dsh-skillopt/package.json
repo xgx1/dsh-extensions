@@ -4,6 +4,9 @@
   "description": "Microsoft SkillOpt-Sleep integration for DeepSeek Harness: give your dsh agent a nightly sleep cycle that harvests past sessions, replays recurring tasks, and consolidates validated skills behind a held-out gate.",
   "type": "module",
   "main": "src/index.js",
+  "scripts": {
+    "test": "node scripts/test-shell-seam.mjs && node scripts/test-quoting-bash.mjs"
+  },
   "files": [
     "src",
     "skills",
