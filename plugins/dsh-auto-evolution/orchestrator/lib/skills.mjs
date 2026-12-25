@@ -52,6 +52,124 @@ export function resolveProject({ name, projectPath, sourcePeer, home = os.homedi
 
 const STAGE_META = '.dsh-auto-evolution.json'
 
+// 一等公民权威技能仓库（彻底废弃 ~/projects/my-skills/_auto/）
+export const AUTHORITATIVE_REPOS = ['self-dsh', 'self-ops', 'self-ue', 'self-desktop', 'project']
+// 16 个细粒度全局上下文分组（外加按需工具组 browser/reverse-eng/skill-evolution）
+export const CONTEXT_GROUPS_16 = [
+  'base', 'code-search', 'software-dev', 'dotnet', 'git-release', 'rust',
+  'unreal', 'unity', '3d', 'gis', 'ui-design', 'docs-notes',
+  'dsh-dev', 'desktop-ops', 'media', 'browser', 'reverse-eng', 'skill-evolution',
+]
+
+export function recommendSkillTarget({ name = '', description = '', body = '', scope = 'generic', projectPath = null, targetRepo = null, targetGroup = null } = {}) {
+  if (scope === 'project' && projectPath) {
+    const projName = path.basename(String(projectPath))
+    return {
+      targetRepo: 'project',
+      targetGroup: targetGroup && CONTEXT_GROUPS_16.includes(targetGroup) ? targetGroup : ('project:' + projName),
+      targetPathHint: path.join(String(projectPath), '.dsh', 'skills', String(name || '<skill>')),
+      reason: '项目范围技能，直接归位项目 .dsh/skills/',
+    }
+  }
+  const blob = (String(name) + ' ' + String(description) + ' ' + String(body).slice(0, 1200)).toLowerCase()
+  let repo = 'self-dsh'
+  let group = 'dsh-dev'
+  let reason = '默认归位 self-dsh / dsh-dev'
+  const rules = [
+    { re: /unreal|ue5|ue6|umg|commonui|blueprint|uasset|vr|openxr|game-mod|modding|游戏修改/, repo: 'self-ue', group: 'unreal', reason: '匹配 UE/VR/游戏领域关键词' },
+    { re: /unity|il2cpp/, repo: 'self-ue', group: 'unity', reason: '匹配 Unity 领域关键词' },
+    { re: /blender|sculta|3d|mesh|fbx|glb/, repo: 'self-ops', group: '3d', reason: '匹配 3D/Blender 领域关键词' },
+    { re: /rustgis|qgis|geojson|shapefile|gis/, repo: 'self-ops', group: 'gis', reason: '匹配 GIS 领域关键词' },
+    { re: /niri|wayland|openrgb|rgb|printer|打印|喷墨|桌面|fcitx|waybar|seat-probe|scoped-input/, repo: 'self-desktop', group: 'desktop-ops', reason: '匹配 Linux 桌面/硬件运维关键词' },
+    { re: /clash|mihomo|proxy|代理|dns|网盘|传输|ssh|nushell|systemd/, repo: 'self-ops', group: 'desktop-ops', reason: '匹配代理/网络/系统运维关键词' },
+    { re: /ego|browser|浏览器|登录|spa|cookie|captcha|playwright/, repo: 'self-ops', group: 'browser', reason: '匹配浏览器自动化关键词' },
+    { re: /av1|jxl|ffmpeg|transcode|转码|音频|视频|图片|绘图|drawing|image|watermark|ocr|anime|番剧|pstool/, repo: 'self-ops', group: 'media', reason: '匹配媒体/绘图/转码关键词' },
+    { re: /reverse|apk|dex|jar|ghidra|ida|逆向|反编译/, repo: 'self-ops', group: 'reverse-eng', reason: '匹配逆向工程关键词' },
+    { re: /rust|cargo|tokio|clippy/, repo: 'self-ops', group: 'rust', reason: '匹配 Rust 开发关键词' },
+    { re: /dotnet|csharp|c#|msbuild|rider|mstest/, repo: 'self-dsh', group: 'dotnet', reason: '匹配 .NET/C# 关键词' },
+    { re: /git-|branch|merge|release|changelog|发布|子模块/, repo: 'self-ops', group: 'git-release', reason: '匹配 Git/发布流程关键词' },
+    { re: /material|md3|dracula|css|ui|设计系统|换肤|视觉|frontend/, repo: 'self-dsh', group: 'ui-design', reason: '匹配 UI/设计系统关键词' },
+    { re: /obsidian|pdf|markdown|docx|pptx|visual-explainer|文档|排版/, repo: 'self-dsh', group: 'docs-notes', reason: '匹配文档与笔记关键词' },
+    { re: /darwin|skillopt|skilllens|evalopt|skillevaluator|hermes-evolve|技能进化/, repo: 'self-dsh', group: 'skill-evolution', reason: '匹配技能进化工具链关键词' },
+    { re: /turso|toml|sqlite|database|tdd|refactor|重构|测试|debug|存储选型/, repo: 'self-dsh', group: 'software-dev', reason: '匹配通用软件开发关键词' },
+    { re: /dsh|openviking|cordis|plugin|插件|记忆|profile|identity|model|路由|凭据|授权/, repo: 'self-dsh', group: 'dsh-dev', reason: '匹配 DSH/记忆/凭据治理关键词' },
+  ]
+  for (const r of rules) {
+    if (r.re.test(blob)) { repo = r.repo; group = r.group; reason = r.reason; break }
+  }
+  if (targetRepo && AUTHORITATIVE_REPOS.includes(targetRepo) && targetRepo !== 'project') repo = targetRepo
+  if (targetGroup && CONTEXT_GROUPS_16.includes(targetGroup)) group = targetGroup
+  return {
+    targetRepo: repo,
+    targetGroup: group,
+    targetPathHint: 'dsh-extensions/skills/' + repo + '/' + String(name || '<skill>'),
+    reason,
+  }
+}
+
+export function resolveSkillsReposRoot({ home = os.homedir(), config = {} } = {}) {
+  if (config.skillsReposRoot) return String(config.skillsReposRoot)
+  if (process.env.DSH_SKILLS_REPOS_ROOT) return String(process.env.DSH_SKILLS_REPOS_ROOT)
+  if (home === '/home/sx') {
+    for (const cand of ['/mnt/Storage/projects/MyAI/dsh-extensions/skills', '/mnt/Storage/projects/MyAI-refactor/dsh-extensions/skills']) {
+      try { if (fs.statSync(cand).isDirectory()) return cand } catch { /* next */ }
+    }
+  }
+  return path.join(home, 'projects', 'dsh-extensions', 'skills')
+}
+
+export function recordApprovalFeedback({ stateDir, action, item, targetRepo = null, targetGroup = null, reason = '' } = {}) {
+  if (!stateDir || !item) return null
+  const eoDir = path.join(stateDir, 'evalopt')
+  ensureDir(eoDir)
+  const fbFile = path.join(eoDir, 'approval-feedback.jsonl')
+  const entry = {
+    at: nowIso(),
+    action: action === 'approve' ? 'approve' : 'reject',
+    name: item.name || item.id || 'unknown',
+    description: item.description || '',
+    quality: item.quality ?? null,
+    line: item.line || item.engine || null,
+    targetRepo: targetRepo || item.targetRepo || null,
+    targetGroup: targetGroup || item.targetGroup || null,
+    reason: String(reason || '').slice(0, 300),
+    preview: String(item.preview || item.body || '').slice(0, 1200),
+  }
+  fs.appendFileSync(fbFile, JSON.stringify(entry) + '\n')
+  // 若已有 approve 与 reject 样本，自动合成成对偏好供 EvalOpt 攒满 >=60 对后解锁 evolve
+  try {
+    const lines = fs.readFileSync(fbFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    const approvals = lines.filter((x) => x.action === 'approve')
+    const rejections = lines.filter((x) => x.action === 'reject')
+    const pairsFile = path.join(eoDir, 'pairs.jsonl')
+    const existingIds = new Set()
+    if (fs.existsSync(pairsFile)) {
+      for (const l of fs.readFileSync(pairsFile, 'utf8').split('\n').filter(Boolean)) {
+        try { existingIds.add(JSON.parse(l).id) } catch { /* ignore */ }
+      }
+    }
+    const counterpart = entry.action === 'approve' ? rejections[rejections.length - 1] : approvals[approvals.length - 1]
+    if (counterpart) {
+      const winner = entry.action === 'approve' ? entry : counterpart
+      const loser = entry.action === 'approve' ? counterpart : entry
+      const pairId = 'human-' + winner.name + '-vs-' + loser.name
+      if (!existingIds.has(pairId)) {
+        const pair = {
+          id: pairId,
+          task: 'Evaluate candidate skill quality, non-duplication, and actionability for DSH',
+          output_a: '# ' + winner.name + '\n' + winner.description + '\n\n' + winner.preview,
+          output_b: '# ' + loser.name + '\n' + loser.description + '\n\n' + loser.preview,
+          preference: 'A',
+          source: 'human-approval-10030',
+          at: nowIso(),
+        }
+        fs.appendFileSync(pairsFile, JSON.stringify(pair) + '\n')
+      }
+    }
+  } catch { /* non-fatal */ }
+  return entry
+}
+
 const STOP_WORDS = new Set(['skill', 'skills', 'auto', 'rule', 'rules', 'workflow', 'guide', 'topic', 'topics', 'tool', 'tools', 'check', 'checklist', 'review', 'drawing', 'image', 'screenshot', 'artifact', 'ingest', 'normalize', 'policy', 'logging', 'archive', 'naming', 'quality', 'pipeline', 'step', 'steps', 'test', 'demo'])
 
 function tokenSet(text) {
@@ -123,10 +241,11 @@ export function createSkillWriter({ stateDir, home = os.homedir(), runDir = null
   if (!staged.items) staged.items = {}
   if (!staged.hashes) staged.hashes = {}
   const runtimeSkillsDir = path.join(home, '.dsh', 'skills')
-  const personalDir = path.join(home, 'projects', 'my-skills', '_auto')
+  const skillsReposRoot = resolveSkillsReposRoot({ home, config })
   const stagingDir = path.join(stateDir, 'staging', 'skills')
   const retiredDir = path.join(stateDir, 'retired-skills')
-  const maxPublishPerRun = Math.max(0, Number(config.maxPublishPerRun ?? config.publishMaxPerNight ?? 10))
+  // 默认 0 自动发布铁律：除非显式配置 >0，否则全部留在 staging 等待 10030 人工审批
+  const maxPublishPerRun = Math.max(0, Number(config.maxPublishPerRun ?? config.publishMaxPerNight ?? 0))
   const minQuality = Number(config.minSkillQuality ?? 60)
   const simThreshold = Number(config.dedupeSimilarity ?? 0.35)
   let corpus = null
@@ -212,7 +331,29 @@ export function createSkillWriter({ stateDir, home = os.homedir(), runDir = null
     const content = '---\nname: ' + name + '\ndescription: ' + JSON.stringify(description) + '\n---\n\n' + body + '\n'
     const skillFile = path.join(destDir, 'SKILL.md')
     const q = scoreSkill({ name, description, body })
-    const meta = { generatedBy: 'dsh-auto-evolution', name, requestedName: srcName, description, scope, projectPath, fallback, line: input.line || null, source: input.source || null, hash, quality: q.score, qualityNotes: q.notes, createdAt: nowIso(), runId: input.runId || runId || null }
+    const recTarget = recommendSkillTarget({ name, description, body, scope, projectPath, targetRepo: input.targetRepo, targetGroup: input.targetGroup })
+    const meta = {
+      generatedBy: 'dsh-auto-evolution',
+      name,
+      requestedName: srcName,
+      description,
+      scope,
+      projectPath,
+      targetRepo: recTarget.targetRepo,
+      targetGroup: recTarget.targetGroup,
+      targetPathHint: recTarget.targetPathHint,
+      targetReason: recTarget.reason,
+      fallback,
+      line: input.line || null,
+      engine: input.engine || input.line || 'dsh-auto-evolution',
+      source: input.source || null,
+      hash,
+      quality: q.score,
+      qualityNotes: q.notes,
+      preview: body.slice(0, 600),
+      createdAt: nowIso(),
+      runId: input.runId || runId || null,
+    }
     fs.writeFileSync(skillFile, content)
     fs.writeFileSync(path.join(destDir, STAGE_META), JSON.stringify(meta, null, 2))
     if (runDir) {
@@ -226,18 +367,27 @@ export function createSkillWriter({ stateDir, home = os.homedir(), runDir = null
     staged.hashes[hash] = name
     saveStaged()
     rememberCorpus(name, description)
-    return { status: 'staged', name, scope, projectPath, path: skillFile, stageFile: skillFile, description, hash, quality: q.score, qualityNotes: q.notes, fallback }
+    return { status: 'staged', name, scope, projectPath, targetRepo: recTarget.targetRepo, targetGroup: recTarget.targetGroup, path: skillFile, stageFile: skillFile, description, hash, quality: q.score, qualityNotes: q.notes, fallback }
   }
 
-  function publishStaged(name, { force = false } = {}) {
+  function publishStaged(name, { force = false, targetRepo = null, targetGroup = null, projectPath: overrideProject = null, recordFeedback = false } = {}) {
     const rec = staged.items[name]
     if (!rec) return { ok: false, error: 'not staged: ' + name }
     if (!force && rec.quality < minQuality) return { ok: false, error: 'quality ' + rec.quality + ' below min ' + minQuality + ' (use --force to publish)' }
+    const effProject = overrideProject ? resolveProject({ projectPath: overrideProject, home }) : rec.projectPath
+    const fallbackTarget = recommendSkillTarget({ name: rec.name, description: rec.description, body: rec.preview || '', scope: effProject ? 'project' : rec.scope, projectPath: effProject })
+    let effRepo = targetRepo || rec.targetRepo || fallbackTarget.targetRepo
+    if (!AUTHORITATIVE_REPOS.includes(effRepo)) effRepo = fallbackTarget.targetRepo
+    if (effRepo === 'project' && !effProject) return { ok: false, error: 'project target requested without valid projectPath' }
+    const effGroup = targetGroup || rec.targetGroup || fallbackTarget.targetGroup
+    const effScope = effRepo === 'project' ? 'project' : 'generic'
     let finalName = rec.name
     let targetDir = ''
     for (let i = 1; i < 40; i++) {
-      const candName = i === 1 ? rec.name : rec.requestedName.slice(0, 40) + '-' + i
-      const candDir = rec.scope === 'project' && rec.projectPath ? path.join(rec.projectPath, '.dsh', 'skills', candName) : path.join(personalDir, candName)
+      const candName = i === 1 ? rec.name : (rec.requestedName || rec.name).slice(0, 40) + '-' + i
+      const candDir = effRepo === 'project' && effProject
+        ? path.join(effProject, '.dsh', 'skills', candName)
+        : path.join(skillsReposRoot, effRepo, candName)
       let linkExists = false; try { fs.lstatSync(path.join(runtimeSkillsDir, candName)); linkExists = true } catch { /* none */ }
       if (!registry.skills[candName] && !linkExists && !fs.existsSync(candDir)) { finalName = candName; targetDir = candDir; break }
     }
@@ -247,21 +397,50 @@ export function createSkillWriter({ stateDir, home = os.homedir(), runDir = null
     if (finalName !== rec.name) content = content.replace(/^name:\s*.*$/m, 'name: ' + finalName)
     const skillFile = path.join(targetDir, 'SKILL.md')
     fs.writeFileSync(skillFile, content)
-    const meta = { generatedBy: 'dsh-auto-evolution', name: finalName, requestedName: rec.requestedName, description: rec.description, scope: rec.scope, projectPath: rec.projectPath, fallback: rec.fallback || null, line: rec.line, source: rec.source, hash: rec.hash, quality: rec.quality, qualityNotes: rec.qualityNotes, createdAt: rec.createdAt, publishedAt: nowIso() }
+    const meta = {
+      generatedBy: 'dsh-auto-evolution',
+      name: finalName,
+      requestedName: rec.requestedName || rec.name,
+      description: rec.description,
+      scope: effScope,
+      projectPath: effRepo === 'project' ? effProject : null,
+      targetRepo: effRepo,
+      targetGroup: effGroup,
+      fallback: rec.fallback || null,
+      line: rec.line,
+      engine: rec.engine || rec.line || 'dsh-auto-evolution',
+      source: rec.source,
+      hash: rec.hash,
+      quality: rec.quality,
+      qualityNotes: rec.qualityNotes,
+      createdAt: rec.createdAt,
+      publishedAt: nowIso(),
+    }
     fs.writeFileSync(path.join(targetDir, STAGE_META), JSON.stringify(meta, null, 2))
     ensureDir(runtimeSkillsDir)
     const linkPath = path.join(runtimeSkillsDir, finalName)
-    try { fs.symlinkSync(targetDir, linkPath, 'dir') } catch (e) { if (e?.code !== 'EEXIST') throw e }
+    try {
+      try { if (fs.lstatSync(linkPath).isSymbolicLink()) fs.unlinkSync(linkPath) } catch { /* none */ }
+      fs.symlinkSync(targetDir, linkPath, 'dir')
+    } catch (e) { if (e?.code !== 'EEXIST') throw e }
     let copyPath = null
     if (runDir) { copyPath = path.join(runDir, 'skills', finalName, 'SKILL.md'); ensureDir(path.dirname(copyPath)); fs.writeFileSync(copyPath, content) }
-    registry.skills[finalName] = { name: finalName, scope: rec.scope, projectPath: rec.projectPath, path: skillFile, link: linkPath, line: rec.line, source: rec.source, description: rec.description, hash: rec.hash, quality: rec.quality, qualityNotes: rec.qualityNotes, generatedBy: 'dsh-auto-evolution', status: 'published', createdAt: rec.createdAt, publishedAt: meta.publishedAt, copyPath, fallback: rec.fallback || null }
+    registry.skills[finalName] = {
+      name: finalName, scope: effScope, projectPath: effRepo === 'project' ? effProject : null,
+      targetRepo: effRepo, targetGroup: effGroup,
+      path: skillFile, link: linkPath, line: rec.line, engine: meta.engine, source: rec.source,
+      description: rec.description, hash: rec.hash, quality: rec.quality, qualityNotes: rec.qualityNotes,
+      generatedBy: 'dsh-auto-evolution', status: 'published', createdAt: rec.createdAt, publishedAt: meta.publishedAt,
+      copyPath, fallback: rec.fallback || null,
+    }
     registry.hashes[rec.hash] = finalName
     saveRegistry()
     delete staged.items[name]
     if (staged.hashes[rec.hash] === name) delete staged.hashes[rec.hash]
     saveStaged()
+    if (recordFeedback) recordApprovalFeedback({ stateDir, action: 'approve', item: { ...rec, body: content }, targetRepo: effRepo, targetGroup: effGroup })
     try { fs.rmSync(rec.stagePath, { recursive: true, force: true }) } catch { /* ignore */ }
-    return { status: 'published', ok: true, name: finalName, requestedName: rec.name, scope: rec.scope, projectPath: rec.projectPath, path: skillFile, link: linkPath, description: rec.description, quality: rec.quality, line: rec.line, source: rec.source, fallback: rec.fallback || null, copyPath }
+    return { status: 'published', ok: true, name: finalName, requestedName: rec.name, scope: effScope, projectPath: meta.projectPath, targetRepo: effRepo, targetGroup: effGroup, path: skillFile, link: linkPath, description: rec.description, quality: rec.quality, line: rec.line, source: rec.source, fallback: rec.fallback || null, copyPath }
   }
 
   function promotePending({ limit = maxPublishPerRun, runId = null } = {}) {
@@ -278,12 +457,15 @@ export function createSkillWriter({ stateDir, home = os.homedir(), runDir = null
     return { published, staged: remaining, errors, limit }
   }
 
-  function rejectStaged(name) {
+  function rejectStaged(name, { reason = '', recordFeedback = false } = {}) {
     const rec = staged.items[name]
     if (!rec) return { ok: false, error: 'not staged: ' + name }
+    let body = ''
+    try { body = fs.readFileSync(rec.stageFile, 'utf8') } catch { /* ignore */ }
     delete staged.items[name]
     for (const [h, n] of Object.entries(staged.hashes)) if (n === name) delete staged.hashes[h]
     saveStaged()
+    if (recordFeedback) recordApprovalFeedback({ stateDir, action: 'reject', item: { ...rec, body }, reason })
     try { fs.rmSync(rec.stagePath, { recursive: true, force: true }) } catch { /* ignore */ }
     return { ok: true, name }
   }
@@ -294,10 +476,12 @@ export function createSkillWriter({ stateDir, home = os.homedir(), runDir = null
     const skillFile = String(rec.path || '')
     const dir = path.dirname(skillFile)
     if (path.basename(dir) !== name || path.basename(skillFile) !== 'SKILL.md') return { ok: false, error: 'unexpected skill path' }
-    const allowed = [path.join(home, 'projects') + path.sep, '/mnt/Storage/projects/', '/mnt/Storage/projects-legacy/']
+    const allowed = [skillsReposRoot + path.sep, path.join(home, 'projects') + path.sep, '/mnt/Storage/projects/', '/mnt/Storage/projects-legacy/']
     if (!allowed.some((root) => dir.startsWith(root))) return { ok: false, error: 'skill path outside allowed roots: ' + dir }
-    const isAutoPath = dir.startsWith(personalDir + path.sep) || dir.includes(path.sep + '.dsh' + path.sep + 'skills' + path.sep)
-    if (!isAutoPath) return { ok: false, error: 'not an auto-skill path: ' + dir }
+    const isFirstClassRepoPath = AUTHORITATIVE_REPOS.some((r) => r !== 'project' && dir.startsWith(path.join(skillsReposRoot, r) + path.sep))
+    const isProjectSkillPath = dir.includes(path.sep + '.dsh' + path.sep + 'skills' + path.sep)
+    const hasMetaMarker = fs.existsSync(path.join(dir, STAGE_META))
+    if (!isFirstClassRepoPath && !isProjectSkillPath && !hasMetaMarker) return { ok: false, error: 'not a managed skill path: ' + dir }
     ensureDir(retiredDir)
     const retiredTo = path.join(retiredDir, name + '-' + new Date().toISOString().replace(/[:.]/g, '-'))
     let moved = false
@@ -315,5 +499,5 @@ export function createSkillWriter({ stateDir, home = os.homedir(), runDir = null
     return { published: Object.values(registry.skills), staged: Object.values(staged.items) }
   }
 
-  return { writeSkill: stageSkill, stageSkill, publishStaged, promotePending, rejectStaged, retireSkill, listSkills, registry, staged, personalDir, runtimeSkillsDir, stagingDir, retiredDir, saveRegistry, saveStaged }
+  return { writeSkill: stageSkill, stageSkill, publishStaged, promotePending, rejectStaged, retireSkill, listSkills, registry, staged, skillsReposRoot, runtimeSkillsDir, stagingDir, retiredDir, saveRegistry, saveStaged }
 }

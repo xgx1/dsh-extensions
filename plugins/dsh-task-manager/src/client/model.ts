@@ -43,14 +43,89 @@ export interface ManualAcceptanceGuide {
   startup?: string; runningServices?: string; restartGuide?: string; userSteps?: string
 }
 export interface GuideLaunchResult { gateId: string; ok: boolean; output: string }
+export type PauseSource = 'user' | 'manager' | 'engine'
+export type TaskWorkflowStage =
+  | 'queued' | 'running' | 'waiting_ai_acceptance' | 'waiting_human_acceptance'
+  | 'verified_unmerged' | 'locked_done' | 'paused' | 'failed'
+export interface SelfCheckResult {
+  passed: boolean; exitCode: number; commands?: string[]; summary: string; checkedAt: number
+}
+export interface StuckAlert {
+  id: string; whyStuck: string; problemPurpose: string
+  decisionOptions: string[]; recommendedChoice: string
+  createdAt: number; resolved?: boolean; resolution?: string
+}
+export interface RequirementGroup {
+  id: string; displayCode: string; project: string; title: string
+  description?: string; docPath?: string; docFingerprint?: string
+  collapsed: boolean; archived: boolean; order: number
+  createdAt: number; updatedAt: number
+}
+export type SystemModeKind = 'auto_by_time' | 'locked_manual' | 'locked_auto'
+export type EffectiveMode = 'manual' | 'auto'
+export interface SystemModeView {
+  mode: SystemModeKind; effectiveMode: EffectiveMode; label: string
+  workStartHour: number; workEndHour: number; acceptanceSlots: number[]
+  autoTsEnabled: boolean
+  nextScheduleChangeHour?: number; nextAcceptanceSlot?: number
+  updatedAt: number; updatedBy: string
+}
+export type DecisionRiskLevel = 'low' | 'medium' | 'high' | 'destructive'
+export type PendingDecisionStatus = 'pending' | 'auto_applied' | 'confirmed' | 'overridden' | 'dismissed'
+export interface PendingDecision {
+  id: string; project: string; taskId: string
+  question: string; purpose: string; recommendedDefault: string
+  riskLevel: DecisionRiskLevel; status: PendingDecisionStatus
+  userAnswer?: string; autoApplied: boolean
+  createdAt: number; resolvedAt?: number
+}
+export interface AutoDecision {
+  id: string; at: number; project?: string; taskId?: string; gateId?: string
+  action: string; source: string; safetyLevel: string; detail: string; actor?: string
+}
+export interface AcceptanceBatchRecord {
+  id: string; slotHour: number; project: string; trigger: string; status: string
+  taskIds: string[]; passedIds: string[]; failedIds: string[]
+  acceptanceSessionId?: string; startedAt: number; completedAt?: number
+}
+export interface OwnerSessionRecord {
+  project: string; sessionId: string; cwd: string; rolloverCount: number
+  contextTokens: number; inFlightSubagents: number
+  lastFingerprint?: string; rolloverBriefPath?: string; updatedAt: number
+}
+export interface DocFingerprint {
+  id: string; project: string; docPath: string; sha256: string
+  updatedAt: number; lockedByTaskId?: string
+}
+export interface MergePreviewResult {
+  taskId: string; project: string; branch: string; targetBranch: string
+  canMergeCleanly: boolean; conflicts: string[]; diffStat: string
+  commits: string[]; worktreePath?: string
+}
+export interface MergeExecuteResult {
+  ok: boolean; taskId: string; branch: string; targetBranch: string
+  mergeCommit?: string; worktreeRemoved: boolean; branchDeleted: boolean; message: string
+}
+export interface StructureReviewReport {
+  project: string; totalTasks: number; ungroupedTasks: number
+  maxChainDepth: number; stalePausedTasks: number; verifiedUnmergedTasks: number
+  recommendations: string[]; generatedAt: number
+}
+
 export interface TaskRecord {
-  id: string; title: string; content: string; attachments?: TaskAttachment[]; status: Status
+  id: string; displayCode?: string; legacyId?: string; requirementId?: string
+  title: string; content: string; attachments?: TaskAttachment[]; status: Status
+  workflowStage?: TaskWorkflowStage
   project: string; directory: string; runMode: RunMode
-  worktreeBranch?: string; worktreePath?: string
-  globalSessionId?: string; projectSessionId?: string; execSessionId?: string
+  worktreeBranch?: string; worktreePath?: string; writeScopes?: string[]
+  verifiedUnmerged?: boolean
+  globalSessionId?: string; projectSessionId?: string; execSessionId?: string; devSubagentId?: string
   phase?: TaskPhase; testSessionId?: string; testModel?: string
   testRound?: number; skipTest?: boolean; pendingAcceptanceFeedback?: string
-  source?: string; goalId?: string; batch?: string; dependsOn?: string[]; pauseReason?: string
+  source?: string; goalId?: string; batch?: string; dependsOn?: string[]; strictDependency?: boolean
+  docFingerprint?: string; lockedDone?: boolean; reworkOf?: string
+  pauseReason?: string; pauseSource?: PauseSource; pausedAt?: number
+  retryAfter?: number; riskNotes?: string[]; selfCheckGate?: SelfCheckResult; stuckAlert?: StuckAlert
   model?: string; escalationIndex?: number; modelHistory?: ModelAttempt[]
   needsReview: boolean; acknowledged: boolean
   autoRetries: number
@@ -58,7 +133,8 @@ export interface TaskRecord {
   createdAt: number; updatedAt: number
 }
 export interface GoalNode {
-  id: string; title: string; description?: string; batch?: string
+  id: string; displayCode?: string; requirementId?: string
+  title: string; description?: string; batch?: string
   dependsOn: string[]; finalized: boolean; paused: boolean; pauseReason?: string
   order: number; createdAt: number; updatedAt: number
 }
@@ -73,7 +149,7 @@ export interface AcceptanceGate {
   createdAt: number; updatedAt: number
 }
 export interface ProjectGraph {
-  project: string; goals: GoalNode[]; gates: AcceptanceGate[]; updatedAt: number
+  project: string; requirements?: RequirementGroup[]; goals: GoalNode[]; gates: AcceptanceGate[]; updatedAt: number
 }
 export type GateGoalState = 'ready' | 'accepted' | 'rejected' | 'pending'
 export interface AcceptanceGateGoalItem {
@@ -103,10 +179,17 @@ export interface ManagerEntry { sessionId: string; cwd: string; preset: string; 
 export interface ConsoleState { global?: ManagerEntry; projects: Record<string, ManagerEntry> }
 export interface ProjectSummary { project: string; total: number; running: number; waiting: number; unreadDone: number }
 export interface StateSnapshot {
+  schemaVersion?: number
   tasks: TaskRecord[]; projects: ProjectSummary[]; console: ConsoleState
   graphs?: ProjectGraph[]; timeline?: Record<string, TimelineSessionSummary>
   routing?: ModelRoutingConfig; availableModels?: ModelCatalogEntry[]
   routingWarnings?: string[]
+  systemMode?: SystemModeView
+  pendingDecisions?: PendingDecision[]
+  decisionsAudit?: AutoDecision[]
+  acceptanceBatches?: AcceptanceBatchRecord[]
+  ownerSessions?: OwnerSessionRecord[]
+  docFingerprints?: DocFingerprint[]
 }
 export interface WorkspaceBrief { title: string; path: string }
 export interface ContextInfo { defaultDirectory: string; workspaces: WorkspaceBrief[] }
@@ -264,6 +347,20 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     attachLargeVideoHint: '大视频（≥ 50 MiB）会按文件附件保存：模型只能拿到只读路径，不会直接观看画面。',
     attachVideoPlaybackHint: '能否直接播放取决于浏览器编码支持（mp4/H.264、webm 最稳）；播不了可下载。',
     attachDownload: '下载', attachLightboxLabel: '查看大图', attachImageAlt: '任务附件图片',
+    viewAcceptance: '验收与合入',
+    masterOwner: '项目主会话', masterRollover: '静默换代', masterStructureReview: '结构审视',
+    modeCycleHint: '点击切换三态模式（按时段自动 / 锁定人工 / 锁定自动）',
+    pendingDecisionsTitle: '待审决策表', pendingDecisionsEmpty: '当前无待审决策',
+    decColQuestion: '问题正文', decColPurpose: '回答它是为了干什么', decColDefault: 'AI 推荐默认', decColAnswer: '你的最终选择',
+    decConfirmAll: '全部确认默认', decSubmitWake: '提交回推主会话',
+    batchTriggerBtn: '立即触发批量 AI 验收', batchSlotsTitle: '每日 4 档批量 AI 验收',
+    humanChecklistTitle: '人工勾选验收清单', humanCheckoffBtn: '☑ OK，这个功能完成了',
+    humanRejectBtn: '打回 dev-tk', lockedDoneBadge: '已锁死终态', createReworkBtn: '建返工卡',
+    wtUnmergedTitle: '待合入 Worktree 分支（零自动合并）', wtPreviewBtn: '预检冲突与 Diff',
+    wtMergeBtn: '合入主干并清理分支/worktree', wtCleanBadge: '无冲突可安全合入', wtConflictBadge: '检测到冲突',
+    readerFontLabel: '阅读字号',
+    pauseSourceUser: '人工暂停', pauseSourceManager: '主控暂缓', pauseSourceEngine: '安全门/引擎暂停',
+    stuckTitle: '重大卡死阻断告警',
   },
   en: {
     sideLabel: 'Task Manager', navLabel: 'Session Task Bar', groupWaiting: 'Waiting', groupRunning: 'Running',
@@ -367,6 +464,20 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     attachLargeVideoHint: 'Large videos (≥ 50 MiB) are stored as file attachments: the model only gets a read-only path and cannot view frames directly.',
     attachVideoPlaybackHint: 'Inline playback depends on browser codec support (mp4/H.264 and webm work best); download if it cannot play.',
     attachDownload: 'Download', attachLightboxLabel: 'View full image', attachImageAlt: 'Task attachment image',
+    viewAcceptance: 'Acceptance & Merge',
+    masterOwner: 'Owner Session', masterRollover: 'Silent Rollover', masterStructureReview: 'Structure Review',
+    modeCycleHint: 'Click to cycle mode (Auto by time / Locked Manual / Locked Auto)',
+    pendingDecisionsTitle: 'Pending Decisions', pendingDecisionsEmpty: 'No pending decisions',
+    decColQuestion: 'Question', decColPurpose: 'Why this matters', decColDefault: 'AI Default', decColAnswer: 'Your Decision',
+    decConfirmAll: 'Confirm All Defaults', decSubmitWake: 'Submit & Wake Owner',
+    batchTriggerBtn: 'Trigger Batch AI Acceptance', batchSlotsTitle: '4-Slot Batched AI Acceptance',
+    humanChecklistTitle: 'Human Acceptance Checklist', humanCheckoffBtn: '☑ OK, Feature Complete',
+    humanRejectBtn: 'Reject to dev-tk', lockedDoneBadge: 'Locked Done', createReworkBtn: 'Create Rework',
+    wtUnmergedTitle: 'Unmerged Worktree Branches (0 Auto-Merge)', wtPreviewBtn: 'Preview Conflicts & Diff',
+    wtMergeBtn: 'Merge & Cleanup Branch/Worktree', wtCleanBadge: 'Clean merge', wtConflictBadge: 'Conflicts detected',
+    readerFontLabel: 'Reader Font',
+    pauseSourceUser: 'Paused by user', pauseSourceManager: 'Paused by owner', pauseSourceEngine: 'Paused by safety gate/engine',
+    stuckTitle: 'Blocking Stuck Alert',
   },
 }
 

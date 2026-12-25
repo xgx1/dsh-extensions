@@ -233,7 +233,17 @@ assert_eq "$RC" "0" "深度环境变量=2 退出码 0"
 assert_contains "$OUT" "受管技能 2 个" "深度=2 时只含 skill-a + d2-skill"
 assert_not_contains "$OUT" "d5-skill" "深度=2 排除第 5 层"
 
-echo "== 10. 空场景与无技能源 =="
+echo "== 10. ps-tool 列入 skills.project-local 不再硬提升到全局 =="
+new_sandbox; seed_common
+run_script
+assert_link_to "$DSH_SKILLS_ROOT/pt-skill" "$HOME/projects/ps-tool/.dsh/skills/pt-skill" "未列入 project-local 时 ps-tool 技能正常安装"
+printf "ps-tool\n" > "$EXT/skills.project-local"
+run_script
+assert_eq "$RC" "0" "ps-tool 列入 project-local 后退出码 0"
+assert_absent "$DSH_SKILLS_ROOT/pt-skill" "ps-tool 列入 project-local 后不再 hoist 且清扫旧全局软链"
+assert_contains "$OUT" "项目级外移 1" "ps-tool 旧全局软链被计入项目级外移"
+
+echo "== 11. 空场景与无技能源 =="
 new_sandbox; rm -rf "$HOME/projects"
 rmdir "$EXT/skills"
 run_script

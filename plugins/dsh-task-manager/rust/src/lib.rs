@@ -9,4 +9,5 @@ pub mod resume;
 pub mod rpc;
 pub mod store;
 pub mod tools;
+pub mod v3_engine;
 pub mod workspaces;

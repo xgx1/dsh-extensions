@@ -485,6 +485,98 @@ pub fn acceptance_ready_pm_brief(
     )
 }
 
+/// 4-slot batched AI acceptance brief for parallel verification of waiting_ai_acceptance tasks.
+pub fn batch_acceptance_brief(
+    project: &str,
+    batch_id: &str,
+    slot_hour: u8,
+    tasks: &[TaskRecord],
+) -> String {
+    let mut lines = vec![
+        format!("# 4档批量 AI 验收板（槽位 {:02}:00 · 批次 {batch_id}）", slot_hour),
+        format!("项目目录：{project}"),
+        String::new(),
+        "请对下列已通过 0-Token 确定性自检门的待验收任务执行独立端到端验收（复用构建产物、核对需求行为、补缺漏测试、零历史包袱）：".into(),
+    ];
+    for t in tasks {
+        let code = t.display_code.as_deref().unwrap_or(&t.id);
+        let wt = t
+            .worktree_path
+            .as_deref()
+            .map(|p| format!(" | worktree={p}"))
+            .unwrap_or_default();
+        lines.push(format!("- [{code}] ({}) {}{wt}", t.id, t.title));
+    }
+    lines.push(String::new());
+    lines.push("判定规则：".into());
+    lines.push("1. 按单卡独立判定：通过的卡立即推入人工勾选清单；失败的卡仅 send_message 精准打回原 dev-tk 原地修复，并暂停其未完成下游。".into());
+    lines.push("2. 严禁自动执行 git merge；若任务位于 worktree，请核验 diff 后保持 verified_unmerged 等待人类一键合入。".into());
+    lines.join("\n")
+}
+
+/// Wake-up brief sent to the project's single owner main session after user backfills pending_decisions.
+pub fn decision_reval_brief(project: &str, resolved: &[crate::models::PendingDecision]) -> String {
+    let mut lines = vec![
+        format!("# 待审决策表已回填 · 请项目 Owner 主会话立刻重评（{project}）"),
+        String::new(),
+        "用户刚完成以下待审决策的确认/覆盖，请对照当前项目进度立即评估：① 是否修改目标；② 是否调整实现逻辑或触发返工卡；③ 是否重排后续并行依赖：".into(),
+    ];
+    for d in resolved {
+        let ans = d.user_answer.as_deref().unwrap_or(&d.recommended_default);
+        lines.push(format!(
+            "- [任务 {}] 状态={} | 问题：{} | 目的：{} | AI默认：{} | 用户决定：{}",
+            d.task_id,
+            d.status.as_str(),
+            d.question,
+            d.purpose,
+            d.recommended_default,
+            ans
+        ));
+    }
+    lines.push(String::new());
+    lines.push(
+        "约束提醒：Owner 主会话硬禁直接写代码，请仅通过只读调研 + subagent/任务台工具推进调整。"
+            .into(),
+    );
+    lines.join("\n")
+}
+
+/// Silent owner session rollover brief written to rollover-brief.md when in_flight_subagents == 0.
+pub fn owner_rollover_brief(
+    project: &str,
+    prev_session_id: &str,
+    rollover_count: u32,
+    active_tasks: &[TaskRecord],
+    pending_decisions: usize,
+) -> String {
+    let mut lines = vec![
+        format!("# Owner 主会话静默换代交接单（第 {rollover_count} 次）"),
+        format!("- 项目：{project}"),
+        format!("- 上一代只读归档主会话：{prev_session_id}"),
+        format!("- 当前在途子代理：0（安全静默换代边界）"),
+        format!("- 未确认待审决策数：{pending_decisions}"),
+        String::new(),
+        "## 未完成任务快照".into(),
+    ];
+    if active_tasks.is_empty() {
+        lines.push("- 暂无未完成任务".into());
+    } else {
+        for t in active_tasks.iter().take(30) {
+            let code = t.display_code.as_deref().unwrap_or(&t.id);
+            lines.push(format!(
+                "- [{code}] ({}) {} — {}",
+                t.id,
+                t.title,
+                t.status.as_str()
+            ));
+        }
+    }
+    lines.push(String::new());
+    lines.push("## Owner 硬约束".into());
+    lines.push("- 主会话硬禁直接写代码，仅负责只读调研、需求澄清、文档指纹锁定与派发/唤醒单任务 dev-tk 子代理。".into());
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +630,7 @@ mod tests {
             reports: Vec::new(),
             created_at: 1,
             updated_at: 2,
+            ..Default::default()
         }
     }
 

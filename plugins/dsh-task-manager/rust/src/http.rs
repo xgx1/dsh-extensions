@@ -2,16 +2,20 @@
 //! body-size (413), content-type (415), JSON validation (400), and `Cache-Control: no-store`.
 
 use crate::models::{
-    ErrorCode, ModelRoutingConfig, OrchestratorError, RunMode, SidebarDoneState, TaskAttachment,
+    DecisionRiskLevel, ErrorCode, ModelRoutingConfig, OrchestratorError, RunMode, SidebarDoneState,
+    TaskAttachment,
 };
 use crate::orchestrator::{CreateTaskInput, GraphActionInput, TaskManagerEngine};
+use crate::v3_engine::{
+    CreatePendingDecisionInput, CreateRequirementInput, ModeUpdateInput, ResolveDecisionItem,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub const MAX_BODY_BYTES: usize = 512 * 1024;
 
-const ROUTES: [&str; 15] = [
+const ROUTES: [&str; 26] = [
     "/plugins/dsh-task-manager/state",
     "/plugins/dsh-task-manager/context",
     "/plugins/dsh-task-manager/dispatch",
@@ -27,6 +31,17 @@ const ROUTES: [&str; 15] = [
     "/plugins/dsh-task-manager/trigger",
     "/plugins/dsh-task-manager/reconcile",
     "/plugins/dsh-task-manager/guide/launch",
+    "/plugins/dsh-task-manager/mode",
+    "/plugins/dsh-task-manager/decisions",
+    "/plugins/dsh-task-manager/acceptance/batch",
+    "/plugins/dsh-task-manager/worktree/merge-preview",
+    "/plugins/dsh-task-manager/worktree/merge",
+    "/plugins/dsh-task-manager/owner/rollover",
+    "/plugins/dsh-task-manager/structure-review",
+    "/plugins/dsh-task-manager/evidence",
+    "/plugins/dsh-task-manager/self-check",
+    "/plugins/dsh-task-manager/stuck-notify",
+    "/plugins/dsh-task-manager/requirements",
 ];
 
 pub fn route_paths() -> Vec<String> {
@@ -238,14 +253,105 @@ struct GuideLaunchBody {
     gate_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DecisionsPostBody {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    items: Vec<ResolveDecisionItem>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    question: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    recommended_default: Option<String>,
+    #[serde(default)]
+    risk_level: Option<DecisionRiskLevel>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcceptanceBatchPostBody {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    slot_hour: Option<u8>,
+    #[serde(default)]
+    batch_id: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    passed: Option<bool>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskIdBody {
+    task_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectOnlyBody {
+    project: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfCheckBody {
+    task_id: String,
+    exit_code: i32,
+    #[serde(default)]
+    commands: Vec<String>,
+    #[serde(default)]
+    summary: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StuckNotifyBody {
+    task_id: String,
+    why_stuck: String,
+    problem_purpose: String,
+    #[serde(default)]
+    decision_options: Vec<String>,
+    recommended_choice: String,
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.replace("%2F", "/").replace("%2f", "/"));
+            }
+        }
+    }
+    None
+}
+
 /// Route and handle one HTTP request forwarded from the TS boundary.
 pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpResponse {
     let path = normalize_path(&req.path);
     let method = req.method.trim().to_ascii_uppercase();
-    let _ = &req.query;
 
     let allowed = match path {
-        "/plugins/dsh-task-manager/state" | "/plugins/dsh-task-manager/context" => "GET",
+        "/plugins/dsh-task-manager/state"
+        | "/plugins/dsh-task-manager/context"
+        | "/plugins/dsh-task-manager/evidence" => "GET",
         "/plugins/dsh-task-manager/dispatch"
         | "/plugins/dsh-task-manager/tasks"
         | "/plugins/dsh-task-manager/start"
@@ -256,7 +362,17 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
         | "/plugins/dsh-task-manager/graph/action"
         | "/plugins/dsh-task-manager/guide/launch"
         | "/plugins/dsh-task-manager/trigger"
-        | "/plugins/dsh-task-manager/reconcile" => "POST",
+        | "/plugins/dsh-task-manager/reconcile"
+        | "/plugins/dsh-task-manager/worktree/merge-preview"
+        | "/plugins/dsh-task-manager/worktree/merge"
+        | "/plugins/dsh-task-manager/owner/rollover"
+        | "/plugins/dsh-task-manager/self-check"
+        | "/plugins/dsh-task-manager/stuck-notify"
+        | "/plugins/dsh-task-manager/requirements" => "POST",
+        "/plugins/dsh-task-manager/mode"
+        | "/plugins/dsh-task-manager/decisions"
+        | "/plugins/dsh-task-manager/acceptance/batch"
+        | "/plugins/dsh-task-manager/structure-review" => "GET, POST",
         "/plugins/dsh-task-manager/sidebar-done" | "/plugins/dsh-task-manager/routing" => {
             "GET, PUT"
         }
@@ -482,6 +598,291 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 Err(e) => orch_error_response(e),
             }
         }
+        ("GET", "/plugins/dsh-task-manager/mode") => {
+            let view = engine.current_system_mode_view();
+            json_response(200, &view)
+        }
+        ("POST", "/plugins/dsh-task-manager/mode") => {
+            let body: ModeUpdateInput = match parse_optional_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.update_or_cycle_system_mode(body) {
+                Ok(view) => json_response(200, &view),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("GET", "/plugins/dsh-task-manager/decisions") => {
+            let proj = query_param(&req.query, "project");
+            let pending = engine
+                .store
+                .list_pending_decisions(proj.as_deref(), false)
+                .unwrap_or_default();
+            let audit = engine.store.list_decision_audits(100).unwrap_or_default();
+            json_response(
+                200,
+                &json!({
+                    "pendingDecisions": pending,
+                    "decisions": audit,
+                }),
+            )
+        }
+        ("POST", "/plugins/dsh-task-manager/decisions") => {
+            let body: DecisionsPostBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            let act = body
+                .action
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase());
+            if act.as_deref() == Some("create") || (!body.items.is_empty() && act.is_none()) {
+                if act.as_deref() == Some("create") {
+                    let input = CreatePendingDecisionInput {
+                        project: body.project.unwrap_or_default(),
+                        task_id: body.task_id.unwrap_or_default(),
+                        question: body.question.unwrap_or_default(),
+                        purpose: body.purpose.unwrap_or_default(),
+                        recommended_default: body.recommended_default.unwrap_or_default(),
+                        risk_level: body.risk_level,
+                    };
+                    return match engine.record_pending_decision(input).await {
+                        Ok(created) => json_response(201, &created),
+                        Err(e) => orch_error_response(e),
+                    };
+                }
+            }
+            if !body.items.is_empty() {
+                match engine.resolve_pending_decisions(body.items).await {
+                    Ok(out) => json_response(200, &out),
+                    Err(e) => orch_error_response(e),
+                }
+            } else {
+                error_response(
+                    400,
+                    "INVALID_INPUT",
+                    "decisions POST requires either action='create' or non-empty items[]",
+                )
+            }
+        }
+        ("GET", "/plugins/dsh-task-manager/acceptance/batch") => {
+            let batches = engine.store.list_acceptance_batches(50).unwrap_or_default();
+            let mode = engine.current_system_mode_view();
+            let tasks = engine.store.list_tasks().unwrap_or_default();
+            let waiting_ai: Vec<_> = tasks
+                .iter()
+                .filter(|t| {
+                    t.workflow_stage == Some(crate::models::TaskWorkflowStage::WaitingAiAcceptance)
+                })
+                .cloned()
+                .collect();
+            let human_checklist: Vec<_> = tasks
+                .iter()
+                .filter(|t| {
+                    !t.locked_done
+                        && (matches!(
+                            t.workflow_stage,
+                            Some(crate::models::TaskWorkflowStage::WaitingHumanAcceptance)
+                                | Some(crate::models::TaskWorkflowStage::VerifiedUnmerged)
+                        ) || (t.status == crate::models::Status::Done && !t.acknowledged))
+                })
+                .cloned()
+                .collect();
+            json_response(
+                200,
+                &json!({
+                    "slots": mode.acceptance_slots,
+                    "nextSlot": mode.next_acceptance_slot,
+                    "batches": batches,
+                    "waitingAiAcceptance": waiting_ai,
+                    "humanChecklist": human_checklist,
+                }),
+            )
+        }
+        ("POST", "/plugins/dsh-task-manager/acceptance/batch") => {
+            let body: AcceptanceBatchPostBody = match parse_optional_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match body
+                .action
+                .as_deref()
+                .unwrap_or("trigger")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "trigger" => match engine
+                    .trigger_batch_acceptance(body.project.as_deref(), body.slot_hour, "manual")
+                    .await
+                {
+                    Ok(out) => json_response(200, &out),
+                    Err(e) => orch_error_response(e),
+                },
+                "verdict" => {
+                    let Some(tid) = body.task_id.as_deref() else {
+                        return error_response(400, "INVALID_INPUT", "taskId is required");
+                    };
+                    let Some(passed) = body.passed else {
+                        return error_response(400, "INVALID_INPUT", "passed boolean is required");
+                    };
+                    match engine
+                        .submit_batch_task_verdict(
+                            body.batch_id.as_deref(),
+                            tid,
+                            passed,
+                            body.note
+                                .as_deref()
+                                .or(body.reason.as_deref())
+                                .unwrap_or(""),
+                        )
+                        .await
+                    {
+                        Ok(out) => json_response(200, &out),
+                        Err(e) => orch_error_response(e),
+                    }
+                }
+                "human_checkoff" | "checkoff" => {
+                    let Some(tid) = body.task_id.as_deref() else {
+                        return error_response(400, "INVALID_INPUT", "taskId is required");
+                    };
+                    match engine.human_checkoff_task(tid, body.note.as_deref()).await {
+                        Ok(task) => json_response(200, &json!({ "ok": true, "task": task })),
+                        Err(e) => orch_error_response(e),
+                    }
+                }
+                "human_reject" | "reject" => {
+                    let Some(tid) = body.task_id.as_deref() else {
+                        return error_response(400, "INVALID_INPUT", "taskId is required");
+                    };
+                    let reason = body
+                        .reason
+                        .as_deref()
+                        .or(body.note.as_deref())
+                        .unwrap_or("");
+                    match engine.human_reject_task(tid, reason).await {
+                        Ok(out) => json_response(200, &out),
+                        Err(e) => orch_error_response(e),
+                    }
+                }
+                "create_rework" | "rework" => {
+                    let Some(tid) = body.task_id.as_deref() else {
+                        return error_response(400, "INVALID_INPUT", "taskId is required");
+                    };
+                    let reason = body
+                        .reason
+                        .as_deref()
+                        .or(body.note.as_deref())
+                        .unwrap_or("");
+                    match engine.create_rework_task(tid, reason).await {
+                        Ok(task) => json_response(201, &json!({ "ok": true, "task": task })),
+                        Err(e) => orch_error_response(e),
+                    }
+                }
+                other => error_response(
+                    400,
+                    "INVALID_INPUT",
+                    format!("unknown acceptance/batch action {other:?}"),
+                ),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/worktree/merge-preview") => {
+            let body: TaskIdBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.worktree_merge_preview(&body.task_id).await {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/worktree/merge") => {
+            let body: TaskIdBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.worktree_human_merge(&body.task_id).await {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/owner/rollover") => {
+            let body: ProjectOnlyBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.rollover_owner_session(&body.project).await {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("GET", "/plugins/dsh-task-manager/structure-review") => {
+            let Some(proj) = query_param(&req.query, "project") else {
+                return error_response(400, "INVALID_INPUT", "project query param is required");
+            };
+            match engine.run_structure_review(&proj) {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/structure-review") => {
+            let body: ProjectOnlyBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.run_structure_review(&body.project) {
+                Ok(out) => json_response(200, &out),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("GET", "/plugins/dsh-task-manager/evidence") => {
+            let Some(tid) = query_param(&req.query, "taskId") else {
+                return error_response(400, "INVALID_INPUT", "taskId query param is required");
+            };
+            match engine.list_task_evidence(&tid) {
+                Ok(items) => json_response(200, &json!({ "taskId": tid, "evidence": items })),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/self-check") => {
+            let body: SelfCheckBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine
+                .submit_self_check_gate(&body.task_id, body.exit_code, body.commands, body.summary)
+                .await
+            {
+                Ok(task) => json_response(200, &json!({ "ok": true, "task": task })),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/stuck-notify") => {
+            let body: StuckNotifyBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.raise_stuck_alert(
+                &body.task_id,
+                body.why_stuck,
+                body.problem_purpose,
+                body.decision_options,
+                body.recommended_choice,
+            ) {
+                Ok(task) => json_response(200, &json!({ "ok": true, "task": task })),
+                Err(e) => orch_error_response(e),
+            }
+        }
+        ("POST", "/plugins/dsh-task-manager/requirements") => {
+            let body: CreateRequirementInput = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            match engine.create_requirement_group(body) {
+                Ok(req_group) => json_response(201, &req_group),
+                Err(e) => orch_error_response(e),
+            }
+        }
         _ => orch_error_response(OrchestratorError::new(
             ErrorCode::InternalError,
             "unhandled route dispatch",
@@ -580,7 +981,7 @@ mod tests {
             },
         );
 
-        assert_eq!(route_paths().len(), 15);
+        assert_eq!(route_paths().len(), 26);
 
         // guide/launch on a project without a manual guide -> 404
         let r_launch = handle_http(

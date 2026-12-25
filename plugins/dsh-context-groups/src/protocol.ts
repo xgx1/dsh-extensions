@@ -13,16 +13,24 @@ export interface GroupView {
   readonly id: string
   readonly name: string
   readonly description: string
+  readonly scope?: 'global' | 'project'
   readonly pinned: boolean
+  readonly pinnedByProject?: boolean
   readonly loaded: boolean
   readonly skills: readonly string[]
   readonly skillPatterns: readonly string[]
   readonly skillRoots: readonly string[]
+  readonly toolPatterns?: readonly string[]
   readonly mcp: readonly GroupMcpState[]
 }
 
 export interface GroupStateResponse {
   readonly configPath: string
+  readonly projectRoot?: string
+  readonly projectConfigPath?: string
+  readonly projectError?: string
+  readonly hiddenGlobalGroups?: readonly string[]
+  readonly inlineSkills?: readonly string[]
   readonly updatedAt: number
   readonly sessionId?: string
   readonly sessionFound: boolean

@@ -25,9 +25,10 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
+    #[default]
     Queued,
     Running,
     Waiting,
@@ -339,15 +340,105 @@ pub enum TaskPhase {
     Done,
 }
 
+/// Who initiated a pause (absorbed from task/tpauseau).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PauseSource {
+    User,
+    Manager,
+    Engine,
+}
+
+impl PauseSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PauseSource::User => "user",
+            PauseSource::Manager => "manager",
+            PauseSource::Engine => "engine",
+        }
+    }
+}
+
+/// Fine-grained v3 workflow stage layered over legacy 6-state Status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskWorkflowStage {
+    Queued,
+    Running,
+    WaitingAiAcceptance,
+    WaitingHumanAcceptance,
+    VerifiedUnmerged,
+    LockedDone,
+    Paused,
+    Failed,
+}
+
+impl TaskWorkflowStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskWorkflowStage::Queued => "queued",
+            TaskWorkflowStage::Running => "running",
+            TaskWorkflowStage::WaitingAiAcceptance => "waiting_ai_acceptance",
+            TaskWorkflowStage::WaitingHumanAcceptance => "waiting_human_acceptance",
+            TaskWorkflowStage::VerifiedUnmerged => "verified_unmerged",
+            TaskWorkflowStage::LockedDone => "locked_done",
+            TaskWorkflowStage::Paused => "paused",
+            TaskWorkflowStage::Failed => "failed",
+        }
+    }
+}
+
+/// 0-Token deterministic self-check gate result (build / typecheck / tests exit 0).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfCheckResult {
+    pub passed: bool,
+    pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+    pub checked_at: i64,
+}
+
+/// 4-section structured blocking alert for major deadlocks (stuck-notify).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StuckAlert {
+    pub id: String,
+    /// ① 现在为什么严重卡死
+    pub why_stuck: String,
+    /// ② 这个问题本身是干什么的
+    pub problem_purpose: String,
+    /// ③ 怎么决策（各选项利弊）
+    #[serde(default)]
+    pub decision_options: Vec<String>,
+    /// ④ 给我怎么选（首推项）
+    pub recommended_choice: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_id: Option<String>,
     pub title: String,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<TaskAttachment>,
     pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_stage: Option<TaskWorkflowStage>,
     pub project: String,
     pub directory: String,
     pub run_mode: RunMode,
@@ -355,12 +446,18 @@ pub struct TaskRecord {
     pub worktree_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified_unmerged: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_subagent_id: Option<String>,
     #[serde(default)]
     pub phase: TaskPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,8 +480,28 @@ pub struct TaskRecord {
     pub batch: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_dependency: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_source: Option<PauseSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_check_gate: Option<SelfCheckResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_alert: Option<StuckAlert>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default)]
@@ -419,22 +536,42 @@ impl TaskRecord {
     }
 
     pub fn is_awaiting_acceptance(&self) -> bool {
-        self.status == Status::Done && !self.acknowledged
+        (self.status == Status::Done && !self.acknowledged)
+            || matches!(
+                self.workflow_stage,
+                Some(TaskWorkflowStage::WaitingAiAcceptance)
+                    | Some(TaskWorkflowStage::WaitingHumanAcceptance)
+                    | Some(TaskWorkflowStage::VerifiedUnmerged)
+            )
     }
 
-    /// Append a new report to `reports` (preserving any legacy `report` first) and set `report` to latest.
+    /// True if this task satisfies a downstream dependency edge.
+    /// Default: unlocks downstream upon reaching WaitingAiAcceptance / WaitingHumanAcceptance / VerifiedUnmerged / Done.
+    /// Strict (`strict_dependency = true`): requires locked_done or acknowledged Done.
+    pub fn satisfies_dependency(&self, strict: bool) -> bool {
+        if strict {
+            self.locked_done || (self.status == Status::Done && self.acknowledged)
+        } else {
+            self.locked_done
+                || self.status == Status::Done
+                || matches!(
+                    self.workflow_stage,
+                    Some(TaskWorkflowStage::WaitingAiAcceptance)
+                        | Some(TaskWorkflowStage::WaitingHumanAcceptance)
+                        | Some(TaskWorkflowStage::VerifiedUnmerged)
+                        | Some(TaskWorkflowStage::LockedDone)
+                )
+        }
+    }
+
+    /// Append a new report to `reports` without truncating history (v3 removes the 20-item cap).
     pub fn push_report(&mut self, next: TaskReport) {
-        const MAX_REPORT_HISTORY: usize = 20;
         if self.reports.is_empty()
             && let Some(prev) = self.report.clone()
         {
             self.reports.push(prev);
         }
         self.reports.push(next.clone());
-        if self.reports.len() > MAX_REPORT_HISTORY {
-            let drop_n = self.reports.len() - MAX_REPORT_HISTORY;
-            self.reports.drain(0..drop_n);
-        }
         self.report = Some(next);
     }
 }
@@ -443,10 +580,38 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// First-class RequirementGroup (REQ-001) wrapping GoalNode (GOAL-001) -> TaskRecord (TASK-001).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequirementGroup {
+    pub id: String,
+    pub display_code: String,
+    pub project: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_fingerprint: Option<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub order: i32,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoalNode {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_id: Option<String>,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -678,6 +843,8 @@ pub struct AcceptanceGate {
 pub struct ProjectGraph {
     pub project: String,
     #[serde(default)]
+    pub requirements: Vec<RequirementGroup>,
+    #[serde(default)]
     pub goals: Vec<GoalNode>,
     #[serde(default)]
     pub gates: Vec<AcceptanceGate>,
@@ -849,9 +1016,620 @@ pub struct ProjectSummary {
     pub unread_done: usize,
 }
 
+/// Append-only task evidence record (no 20-row truncation cap).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskEvidence {
+    pub id: String,
+    pub task_id: String,
+    pub project: String,
+    /// e.g. "report" | "self_check" | "ai_acceptance" | "human_acceptance" | "merge"
+    pub kind: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    pub created_at: i64,
+}
+
+/// Behavioral/design document SHA-256 fingerprint gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocFingerprint {
+    pub id: String,
+    pub project: String,
+    pub doc_path: String,
+    pub sha256: String,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_by_task_id: Option<String>,
+}
+
+/// Risk level for pending decisions & safety gate classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionRiskLevel {
+    #[default]
+    Low,
+    Medium,
+    High,
+    Destructive,
+}
+
+impl DecisionRiskLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DecisionRiskLevel::Low => "low",
+            DecisionRiskLevel::Medium => "medium",
+            DecisionRiskLevel::High => "high",
+            DecisionRiskLevel::Destructive => "destructive",
+        }
+    }
+
+    pub fn is_high_risk(self) -> bool {
+        matches!(
+            self,
+            DecisionRiskLevel::High | DecisionRiskLevel::Destructive
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingDecisionStatus {
+    #[default]
+    Pending,
+    AutoApplied,
+    Confirmed,
+    Overridden,
+    Dismissed,
+}
+
+impl PendingDecisionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PendingDecisionStatus::Pending => "pending",
+            PendingDecisionStatus::AutoApplied => "auto_applied",
+            PendingDecisionStatus::Confirmed => "confirmed",
+            PendingDecisionStatus::Overridden => "overridden",
+            PendingDecisionStatus::Dismissed => "dismissed",
+        }
+    }
+}
+
+/// Per-task pending decision table row (auto-mode fills default & proceeds on safe branches; user backfill wakes owner session).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDecision {
+    pub id: String,
+    pub project: String,
+    pub task_id: String,
+    pub question: String,
+    /// "回答它是为了干什么"
+    pub purpose: String,
+    pub recommended_default: String,
+    #[serde(default)]
+    pub risk_level: DecisionRiskLevel,
+    #[serde(default)]
+    pub status: PendingDecisionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_answer: Option<String>,
+    #[serde(default)]
+    pub auto_applied: bool,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+}
+
+/// Three-state system operating mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemModeKind {
+    #[default]
+    AutoByTime,
+    LockedManual,
+    LockedAuto,
+}
+
+impl SystemModeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SystemModeKind::AutoByTime => "auto_by_time",
+            SystemModeKind::LockedManual => "locked_manual",
+            SystemModeKind::LockedAuto => "locked_auto",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto_by_time" | "auto-by-time" | "auto-schedule" | "auto_schedule" => {
+                Some(SystemModeKind::AutoByTime)
+            }
+            "locked_manual" | "locked-manual" | "lock-manual" | "lock_manual" | "manual" => {
+                Some(SystemModeKind::LockedManual)
+            }
+            "locked_auto" | "locked-auto" | "lock-auto" | "lock_auto" | "auto" => {
+                Some(SystemModeKind::LockedAuto)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            SystemModeKind::AutoByTime => SystemModeKind::LockedManual,
+            SystemModeKind::LockedManual => SystemModeKind::LockedAuto,
+            SystemModeKind::LockedAuto => SystemModeKind::AutoByTime,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveMode {
+    Manual,
+    Auto,
+}
+
+impl EffectiveMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EffectiveMode::Manual => "manual",
+            EffectiveMode::Auto => "auto",
+        }
+    }
+}
+
+/// Persisted system_mode singleton row (table system_mode, id = 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemModeState {
+    #[serde(default)]
+    pub mode: SystemModeKind,
+    #[serde(default = "default_work_start_hour")]
+    pub work_start_hour: u8,
+    #[serde(default = "default_work_end_hour")]
+    pub work_end_hour: u8,
+    #[serde(default = "default_acceptance_slots")]
+    pub acceptance_slots: Vec<u8>,
+    /// t-auto-ts switch: enables safe L0/L1 autonomous task-scheduling helpers (NEVER L2 auto-approval!).
+    #[serde(default)]
+    pub auto_ts_enabled: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default = "default_system_actor")]
+    pub updated_by: String,
+}
+
+fn default_work_start_hour() -> u8 {
+    8
+}
+fn default_work_end_hour() -> u8 {
+    20
+}
+fn default_acceptance_slots() -> Vec<u8> {
+    vec![7, 11, 14, 19]
+}
+fn default_system_actor() -> String {
+    "system".into()
+}
+
+impl Default for SystemModeState {
+    fn default() -> Self {
+        Self {
+            mode: SystemModeKind::AutoByTime,
+            work_start_hour: default_work_start_hour(),
+            work_end_hour: default_work_end_hour(),
+            acceptance_slots: default_acceptance_slots(),
+            auto_ts_enabled: false,
+            updated_at: now_ms(),
+            updated_by: default_system_actor(),
+        }
+    }
+}
+
+impl SystemModeState {
+    /// Resolve effective operating mode for a given local hour (0..24).
+    pub fn effective_at_hour(&self, hour: u8) -> EffectiveMode {
+        match self.mode {
+            SystemModeKind::LockedManual => EffectiveMode::Manual,
+            SystemModeKind::LockedAuto => EffectiveMode::Auto,
+            SystemModeKind::AutoByTime => {
+                if self.work_start_hour < self.work_end_hour {
+                    if hour >= self.work_start_hour && hour < self.work_end_hour {
+                        EffectiveMode::Manual
+                    } else {
+                        EffectiveMode::Auto
+                    }
+                } else if hour >= self.work_start_hour || hour < self.work_end_hour {
+                    EffectiveMode::Manual
+                } else {
+                    EffectiveMode::Auto
+                }
+            }
+        }
+    }
+
+    pub fn to_view(&self, local_hour: u8) -> SystemModeView {
+        let effective = self.effective_at_hour(local_hour);
+        let label = match (self.mode, effective) {
+            (SystemModeKind::AutoByTime, EffectiveMode::Manual) => "自动时段(人工)".to_string(),
+            (SystemModeKind::AutoByTime, EffectiveMode::Auto) => "自动时段(自动)".to_string(),
+            (SystemModeKind::LockedManual, _) => "锁定人工".to_string(),
+            (SystemModeKind::LockedAuto, _) => "锁定自动".to_string(),
+        };
+        let next_change_hour = match self.mode {
+            SystemModeKind::AutoByTime => {
+                if effective == EffectiveMode::Manual {
+                    Some(self.work_end_hour)
+                } else {
+                    Some(self.work_start_hour)
+                }
+            }
+            _ => None,
+        };
+        let mut slots = self.acceptance_slots.clone();
+        slots.sort_unstable();
+        slots.dedup();
+        let next_acceptance_slot = slots
+            .iter()
+            .copied()
+            .find(|&h| h > local_hour)
+            .or_else(|| slots.first().copied());
+        SystemModeView {
+            mode: self.mode,
+            effective_mode: effective,
+            label,
+            work_start_hour: self.work_start_hour,
+            work_end_hour: self.work_end_hour,
+            acceptance_slots: slots,
+            auto_ts_enabled: self.auto_ts_enabled,
+            next_schedule_change_hour: next_change_hour,
+            next_acceptance_slot,
+            updated_at: self.updated_at,
+            updated_by: self.updated_by.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemModeView {
+    pub mode: SystemModeKind,
+    pub effective_mode: EffectiveMode,
+    pub label: String,
+    pub work_start_hour: u8,
+    pub work_end_hour: u8,
+    pub acceptance_slots: Vec<u8>,
+    pub auto_ts_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_schedule_change_hour: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_acceptance_slot: Option<u8>,
+    pub updated_at: i64,
+    pub updated_by: String,
+}
+
+/// Failure classification (absorbed from task/tautocor): transient backoff vs quota vs terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FailureClass {
+    Transient,
+    Quota,
+    Terminal,
+}
+
+impl FailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailureClass::Transient => "transient",
+            FailureClass::Quota => "quota",
+            FailureClass::Terminal => "terminal",
+        }
+    }
+}
+
+pub fn classify_failure_text(raw: &str) -> FailureClass {
+    let lower = raw.to_ascii_lowercase();
+    if [
+        "quota",
+        "额度",
+        "配额",
+        "rate limit",
+        "too many requests",
+        "insufficient_quota",
+        "quota_exceeded",
+        "余额不足",
+        "限流",
+        "429",
+    ]
+    .iter()
+    .any(|n| lower.contains(n))
+    {
+        return FailureClass::Quota;
+    }
+    if [
+        "invalid_input",
+        "invalid input",
+        "forbidden",
+        "unauthorized",
+        "permission denied",
+        "安全门",
+        "already answered",
+        "not found",
+        "task_running",
+        "locked_done",
+    ]
+    .iter()
+    .any(|n| lower.contains(n))
+    {
+        return FailureClass::Terminal;
+    }
+    FailureClass::Transient
+}
+
+/// Exponential backoff delay (ms) for transient failures (15s -> 30s -> 60s -> 120s).
+pub fn backoff_delay_ms(attempt: u32) -> i64 {
+    let clamped = attempt.min(4);
+    15_000i64.saturating_mul(1i64 << clamped)
+}
+
+/// Safety gate tier (absorbed from task/tautocor, strictly NO default L2 auto-approval!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyGateLevel {
+    L0Safe,
+    L1Review,
+    L2Restricted,
+    L3Destructive,
+}
+
+impl SafetyGateLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SafetyGateLevel::L0Safe => "l0_safe",
+            SafetyGateLevel::L1Review => "l1_review",
+            SafetyGateLevel::L2Restricted => "l2_restricted",
+            SafetyGateLevel::L3Destructive => "l3_destructive",
+        }
+    }
+
+    /// Strictly forbid automatic approval for L2 (restricted) and L3 (destructive).
+    pub fn allows_auto_proceed(self) -> bool {
+        matches!(self, SafetyGateLevel::L0Safe | SafetyGateLevel::L1Review)
+    }
+}
+
+/// Classify text (question/action/command) against safety gates.
+/// L2/L3 (production merge, credentials, destructive deletion, DB drops, force push) NEVER auto-approve.
+pub fn classify_safety_gate(text: &str) -> SafetyGateLevel {
+    let lower = text.to_ascii_lowercase();
+    if [
+        "rm -rf",
+        "drop table",
+        "drop database",
+        "truncate table",
+        "git push --force",
+        "git push -f",
+        "git reset --hard",
+        "delete production",
+        "删库",
+        "清库",
+        "销毁数据",
+        "不可逆删除",
+        "强覆未提交",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        return SafetyGateLevel::L3Destructive;
+    }
+    if [
+        "git merge",
+        "auto-merge",
+        "自动合并",
+        "api key",
+        "apikey",
+        "token",
+        "password",
+        "credential",
+        "secret",
+        "billing",
+        "payment",
+        "生产部署",
+        "发布上线",
+        "凭据",
+        "密钥",
+        "付款",
+        "权限变更",
+        "destructive",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        return SafetyGateLevel::L2Restricted;
+    }
+    if [
+        "schema",
+        "migration",
+        "refactor",
+        "architecture",
+        "依赖升级",
+        "接口变更",
+        "配置变更",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        return SafetyGateLevel::L1Review;
+    }
+    SafetyGateLevel::L0Safe
+}
+
+/// Decision audit log entry (append-only in decisions_audit).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoDecision {
+    pub id: String,
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_id: Option<String>,
+    pub action: String,
+    pub source: String,
+    #[serde(default = "default_safety_l0")]
+    pub safety_level: SafetyGateLevel,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+fn default_safety_l0() -> SafetyGateLevel {
+    SafetyGateLevel::L0Safe
+}
+
+impl AutoDecision {
+    pub fn new(
+        action: impl Into<String>,
+        source: impl Into<String>,
+        safety_level: SafetyGateLevel,
+        detail: impl Into<String>,
+        at: i64,
+    ) -> Self {
+        Self {
+            id: format!("dec-{}", uuid::Uuid::new_v4().simple()),
+            at,
+            project: None,
+            task_id: None,
+            gate_id: None,
+            action: action.into(),
+            source: source.into(),
+            safety_level,
+            detail: detail.into(),
+            actor: None,
+        }
+    }
+
+    pub fn for_project(mut self, project: impl Into<String>) -> Self {
+        self.project = Some(project.into());
+        self
+    }
+
+    pub fn for_task(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
+        self
+    }
+
+    pub fn for_gate(mut self, gate_id: impl Into<String>) -> Self {
+        self.gate_id = Some(gate_id.into());
+        self
+    }
+}
+
+/// 4-slot batched AI acceptance run record (07:00 / 11:00 / 14:00 / 19:00 or manual).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptanceBatchRecord {
+    pub id: String,
+    pub slot_hour: u8,
+    pub project: String,
+    /// "scheduled" | "manual"
+    pub trigger: String,
+    /// "running" | "completed" | "partial"
+    pub status: String,
+    #[serde(default)]
+    pub task_ids: Vec<String>,
+    #[serde(default)]
+    pub passed_ids: Vec<String>,
+    #[serde(default)]
+    pub failed_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_session_id: Option<String>,
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+}
+
+/// Single owner main session per project + rollover metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerSessionRecord {
+    pub project: String,
+    pub session_id: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub rollover_count: u32,
+    #[serde(default)]
+    pub context_tokens: u64,
+    #[serde(default)]
+    pub in_flight_subagents: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollover_brief_path: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Worktree conflict pre-check + diff summary result (NEVER auto-merges).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergePreviewResult {
+    pub task_id: String,
+    pub project: String,
+    pub branch: String,
+    pub target_branch: String,
+    pub can_merge_cleanly: bool,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    #[serde(default)]
+    pub diff_stat: String,
+    #[serde(default)]
+    pub commits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+}
+
+/// Explicit human one-click Merge & Cleanup result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeExecuteResult {
+    pub ok: bool,
+    pub task_id: String,
+    pub branch: String,
+    pub target_branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
+    pub worktree_removed: bool,
+    pub branch_deleted: bool,
+    pub message: String,
+}
+
+/// Structure review insight for project task graph (structure-review feature).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureReviewReport {
+    pub project: String,
+    pub total_tasks: usize,
+    pub ungrouped_tasks: usize,
+    pub max_chain_depth: usize,
+    pub stale_paused_tasks: usize,
+    pub verified_unmerged_tasks: usize,
+    #[serde(default)]
+    pub recommendations: Vec<String>,
+    pub generated_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateSnapshot {
+    #[serde(default = "default_schema_version_3")]
+    pub schema_version: u32,
     pub tasks: Vec<TaskRecord>,
     pub projects: Vec<ProjectSummary>,
     pub console: ConsoleState,
@@ -865,6 +1643,22 @@ pub struct StateSnapshot {
     pub available_models: Vec<ModelCatalogEntry>,
     #[serde(default)]
     pub routing_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_mode: Option<SystemModeView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_decisions: Vec<PendingDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions_audit: Vec<AutoDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptance_batches: Vec<AcceptanceBatchRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_sessions: Vec<OwnerSessionRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doc_fingerprints: Vec<DocFingerprint>,
+}
+
+fn default_schema_version_3() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -901,6 +1695,8 @@ pub enum ErrorCode {
     Forbidden,
     NotGitRepo,
     WorktreeFailed,
+    LockedDone,
+    MergeConflict,
     DeliveryUnavailable,
     CreationFailed,
     InternalError,
@@ -917,6 +1713,8 @@ impl ErrorCode {
             ErrorCode::Forbidden => "FORBIDDEN",
             ErrorCode::NotGitRepo => "NOT_GIT_REPO",
             ErrorCode::WorktreeFailed => "WORKTREE_FAILED",
+            ErrorCode::LockedDone => "LOCKED_DONE",
+            ErrorCode::MergeConflict => "MERGE_CONFLICT",
             ErrorCode::DeliveryUnavailable => "DELIVERY_UNAVAILABLE",
             ErrorCode::CreationFailed => "CREATION_FAILED",
             ErrorCode::InternalError => "INTERNAL_ERROR",
@@ -928,7 +1726,11 @@ impl ErrorCode {
             ErrorCode::InvalidInput => 400,
             ErrorCode::Forbidden => 403,
             ErrorCode::TaskNotFound | ErrorCode::QuestionNotFound => 404,
-            ErrorCode::AlreadyAnswered | ErrorCode::TaskRunning | ErrorCode::NotGitRepo => 409,
+            ErrorCode::AlreadyAnswered
+            | ErrorCode::TaskRunning
+            | ErrorCode::NotGitRepo
+            | ErrorCode::LockedDone
+            | ErrorCode::MergeConflict => 409,
             ErrorCode::DeliveryUnavailable => 503,
             ErrorCode::WorktreeFailed | ErrorCode::CreationFailed | ErrorCode::InternalError => 500,
         }

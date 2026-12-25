@@ -7,7 +7,7 @@ import { readJson, writeJsonAtomic, ensureDir, nowIso, addTask, updateTask, addO
 import { runPool } from './llm.mjs'
 import { listKnownProjects, slugifySkillName } from './skills.mjs'
 
-export const MEMORY_PARALLEL = 10
+export const MEMORY_PARALLEL = 2
 // 只把规则类目录 + 带明确规则结构的 experience 送模型判定；events/trajectories/entities/cases 只归档，不进入技能候选。
 // （实测 9523 个记忆里宽泛关键词预筛会得到 5317 个候选，其中 98.7% 是事件流水噪音。）
 export const RULE_CATEGORIES = new Set(['rules', 'preferences', 'tools', 'root', 'skills'])
@@ -100,7 +100,8 @@ export async function runMemoryLine({ store, llm, config = {}, stateDir, runDir,
   const home = config.home || os.homedir()
   const line = store.data.lines.memory
   const startedAt = nowIso()
-  line.status = 'running'; line.startedAt = startedAt; line.message = '扫描记忆文件…'; line.poolSize = MEMORY_PARALLEL
+  const parallel = Math.max(1, Number(config.aiParallel ?? MEMORY_PARALLEL))
+  line.status = 'running'; line.startedAt = startedAt; line.message = '扫描记忆文件…'; line.poolSize = parallel
   store.touch()
   const stats = { totalFiles: 0, changedFiles: 0, archivedFiles: 0, candidates: 0, filteredOut: 0, processed: 0, skippedClassified: 0, capped: 0, failed: 0, skillsCreated: 0, skillsStaged: 0, skillsDuplicate: 0, skillsInvalid: 0, decisions: { event: 0, rule: 0, skill: 0, preference: 0, identity: 0, other: 0 } }
   try {
@@ -166,7 +167,7 @@ export async function runMemoryLine({ store, llm, config = {}, stateDir, runDir,
     const maxItems = Math.max(1, Number(config.memoryMaxItems || 120))
     const selected = candidates.slice(0, maxItems)
     stats.capped = Math.max(0, candidates.length - selected.length)
-    line.message = '候选 ' + candidates.length + '（预筛排除 ' + stats.filteredOut + '），本轮判定 ' + selected.length + '（10 路并行）'
+    line.message = '候选 ' + candidates.length + '（预筛排除 ' + stats.filteredOut + '），本轮判定 ' + selected.length + '（' + parallel + ' 路并行）'
     line.totals = { ...stats }
     store.touch()
     const knownProjects = listKnownProjects(home)
@@ -175,7 +176,7 @@ export async function runMemoryLine({ store, llm, config = {}, stateDir, runDir,
     const selectedItems = selected
     const results = await runPool({
       items: selectedItems,
-      concurrency: MEMORY_PARALLEL,
+      concurrency: parallel,
       signal,
       worker: async (item, i) => {
         const task = tasks[i]

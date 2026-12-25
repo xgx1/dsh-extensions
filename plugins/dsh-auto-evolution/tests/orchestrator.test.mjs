@@ -99,7 +99,7 @@ function setupFixture() {
   fs.writeFileSync(path.join(drawDir, 'out', 'a.png'), Buffer.from([137, 80, 78, 71, 1, 2, 3, 4]))
   fs.writeFileSync(path.join(drawDir, 'out', 'images.json'), JSON.stringify([{ id: 'img-0001', prompt: 'a gray sci-fi crate, front view', model: 'Qwen/Qwen-Image-2.1', size: '1024x1024', seed: 42, steps: 40, file: 'a.png', createdAt: today + ' 10:00:00', status: 'ok' }]))
   fs.mkdirSync(stateDir, { recursive: true })
-  fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ drawingDirs: [drawDir], memoryMaxItems: 50, drawingMaxItems: 10, publishMaxPerNight: 20, dedupeSimilarity: 0.99 }))
+  fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ drawingDirs: [drawDir], memoryMaxItems: 50, drawingMaxItems: 10, aiParallel: 10, drawingParallel: 10, publishMaxPerNight: 20, dedupeSimilarity: 0.99, skillsReposRoot: path.join(home, 'projects', 'dsh-extensions', 'skills') }))
   return { tmp, home, stateDir, drawDir, today }
 }
 
@@ -141,9 +141,11 @@ test('forced run: archive, 10-way memory pool, exactly 10 drawing calls, skills 
     assert.equal(state.lines.drawing.totals.toolchainIdeas, 1)
     assert.equal(state.lines.drawing.totals.dshBugs, 1)
     assert.equal(state.lines.drawing.totals.otherIssues, 1)
-    // 技能落点：通用 → my-skills/_auto；项目 → ps-tool/.dsh/skills；并建立运行时软链
-    const general = path.join(fx.home, 'projects', 'my-skills', '_auto', 'auto-rule-01', 'SKILL.md')
-    assert.ok(fs.existsSync(general), 'generic skill written')
+    // 技能落点：通用 → 权威仓库 dsh-extensions/skills/<repo>（严禁写入 _auto/）；项目 → ps-tool/.dsh/skills；并建立运行时软链
+    const genReg = JSON.parse(fs.readFileSync(path.join(fx.stateDir, 'generated-skills.json'), 'utf8'))
+    const general = genReg.skills['auto-rule-01']?.path
+    assert.ok(general && fs.existsSync(general), 'generic skill written to authoritative repo')
+    assert.equal(general.includes('_auto'), false, 'must never write to _auto/')
     assert.match(fs.readFileSync(general, 'utf8'), /^---\nname: auto-rule-01\ndescription: /)
     assert.ok(fs.lstatSync(path.join(fx.home, '.dsh', 'skills', 'auto-rule-01')).isSymbolicLink())
     const project = path.join(fx.home, 'projects', 'ps-tool', '.dsh', 'skills', 'auto-peer-rule', 'SKILL.md')

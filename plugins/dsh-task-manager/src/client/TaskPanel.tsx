@@ -40,11 +40,16 @@ import {
   type TaskAttachment,
   type TaskRecord,
   type TimelineSessionSummary,
-  type Translate,
+  type AcceptanceBatchRecord, type OwnerSessionRecord, type PendingDecision,
+  type StructureReviewReport, type SystemModeView, type Translate,
 } from './model.ts'
 import { ModelRoutingModal, ProjectGraphView } from './ProjectGraphView.tsx'
 import { GateAcceptanceDetail, TaskGateAcceptanceSection } from './AcceptancePanel.tsx'
 import { TaskAttachmentPicker, TaskAttachments } from './attachments.tsx'
+import {
+  AcceptanceWorkbenchView, PendingDecisionsSection, ProjectMasterControlBar,
+  StuckAndPauseBanners, type ReaderFontSize,
+} from './V3Workbench.tsx'
 
 const POLL_MS = 5000
 const FILTER_TABS: readonly FilterTab[] = ['all', 'queued', 'running', 'waiting', 'awaitingAcceptance', 'paused', 'done', 'failed']
@@ -374,7 +379,14 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
-  const [viewMode, setViewMode] = useState<'list' | 'graph'>('list')
+  const [viewMode, setViewMode] = useState<'list' | 'graph' | 'acceptance'>('list')
+  const [systemMode, setSystemMode] = useState<SystemModeView | undefined>(undefined)
+  const [pendingDecisions, setPendingDecisions] = useState<PendingDecision[]>([])
+  const [acceptanceBatches, setAcceptanceBatches] = useState<AcceptanceBatchRecord[]>([])
+  const [ownerSessions, setOwnerSessions] = useState<OwnerSessionRecord[]>([])
+  const [structureReview, setStructureReview] = useState<StructureReviewReport | null>(null)
+  const [readerFontSize, setReaderFontSize] = useState<ReaderFontSize>(14)
+  const [showDecisionsPanel, setShowDecisionsPanel] = useState(true)
   const [statusTab, setStatusTab] = useState<FilterTab>('all')
   const [projectFilter, setProjectFilter] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -434,6 +446,10 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
       if (snap.routing) setRouting(snap.routing)
       if (Array.isArray(snap.availableModels)) setAvailableModels(snap.availableModels)
       setRoutingWarnings(Array.isArray(snap.routingWarnings) ? snap.routingWarnings : [])
+      if (snap.systemMode) setSystemMode(snap.systemMode)
+      setPendingDecisions(Array.isArray(snap.pendingDecisions) ? snap.pendingDecisions : [])
+      setAcceptanceBatches(Array.isArray(snap.acceptanceBatches) ? snap.acceptanceBatches : [])
+      setOwnerSessions(Array.isArray(snap.ownerSessions) ? snap.ownerSessions : [])
       setError(null)
       publishTasks(list)
       setSelectedId((prev) => {
@@ -714,8 +730,92 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
     }
   }
 
+  const activeProject = projectFilter || selectedTask?.project || projectOptions[0] || ''
+  const activeOwnerSession = ownerSessions.find((o) => o.project === activeProject)
+    ?? (activeProject && consoleState.projects[activeProject]
+      ? {
+          project: activeProject,
+          sessionId: consoleState.projects[activeProject]!.sessionId,
+          cwd: consoleState.projects[activeProject]!.cwd,
+          rolloverCount: 0,
+          contextTokens: 0,
+          inFlightSubagents: 0,
+          updatedAt: consoleState.projects[activeProject]!.updatedAt,
+        }
+      : undefined)
+  const unresolvedDecisionCount = pendingDecisions.filter((d) => d.status === 'pending' || d.status === 'auto_applied').length
+
+  const handleCycleMode = async (): Promise<void> => {
+    setBusyAction('mode-cycle')
+    try {
+      const next = await apiJson<SystemModeView>('/mode', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'cycle', updatedBy: 'ui' }),
+      })
+      setSystemMode(next)
+      setBulkNotice({ text: `模式已切换：${next.label}（当前生效：${next.effectiveMode === 'manual' ? '人工模式' : '自动模式'}）`, isError: false })
+    } catch (err) {
+      setBulkNotice({ text: formatError(err), isError: true })
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleToggleAutoTs = async (): Promise<void> => {
+    setBusyAction('mode-auto-ts')
+    try {
+      const next = await apiJson<SystemModeView>('/mode', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'set', autoTsEnabled: !(systemMode?.autoTsEnabled ?? false), updatedBy: 'ui' }),
+      })
+      setSystemMode(next)
+      setBulkNotice({ text: `auto-ts 开关已置为 ${next.autoTsEnabled ? 'ON' : 'OFF'}`, isError: false })
+    } catch (err) {
+      setBulkNotice({ text: formatError(err), isError: true })
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleRolloverOwner = async (proj: string): Promise<void> => {
+    setBusyAction('owner-rollover')
+    try {
+      const res = await apiJson<{ rolloverCount: number; newSessionId: string }>('/owner/rollover', {
+        method: 'POST',
+        body: JSON.stringify({ project: proj }),
+      })
+      setBulkNotice({ text: `项目主会话已静默换代至 R${res.rolloverCount} (${res.newSessionId})`, isError: false })
+      await fetchState(false)
+    } catch (err) {
+      setBulkNotice({ text: formatError(err), isError: true })
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleStructureReview = async (proj: string): Promise<void> => {
+    setBusyAction('structure-review')
+    try {
+      const rep = await apiJson<StructureReviewReport>('/structure-review', {
+        method: 'POST',
+        body: JSON.stringify({ project: proj }),
+      })
+      setStructureReview(rep)
+      setViewMode('acceptance')
+      setBulkNotice({ text: `已完成 ${shortPath(proj)} 结构审视（${rep.recommendations.length} 条建议）`, isError: false })
+    } catch (err) {
+      setBulkNotice({ text: formatError(err), isError: true })
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
   return (
-    <div className="dsh-taskm-root" data-detail-open={mobileDetailOpen && (activeGate !== null || selectedTask !== null) ? 'true' : 'false'}>
+    <div
+      className="dsh-taskm-root"
+      data-reader-font={readerFontSize}
+      data-detail-open={mobileDetailOpen && (activeGate !== null || selectedTask !== null) ? 'true' : 'false'}
+    >
       <header className="dsh-taskm-topbar">
         <form className="dsh-taskm-dispatch" data-dispatch-form="" onSubmit={(e) => { void handleDispatch(e) }}>
           <input ref={dispatchTriggerRef} className="dsh-taskm-input" data-dispatch-input="" value={dispatchText} placeholder={t('dispatchPlaceholder')} onClick={openDispatchModal} onChange={(e) => setDispatchText(e.target.value)} aria-label={t('dispatchPlaceholder')} />
@@ -733,6 +833,23 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
           <button type="button" data-refresh-btn="" className="dsh-taskm-btn" onClick={() => { void fetchState(false) }}>{t('refresh')}</button>
         </div>
       </header>
+
+      <ProjectMasterControlBar
+        localeId={localeId}
+        project={activeProject}
+        ownerSession={activeOwnerSession}
+        systemMode={systemMode}
+        pendingDecisionCount={unresolvedDecisionCount}
+        readerFontSize={readerFontSize}
+        busy={busyAction}
+        onCycleMode={() => { void handleCycleMode() }}
+        onToggleAutoTs={() => { void handleToggleAutoTs() }}
+        onRolloverOwner={(proj) => { void handleRolloverOwner(proj) }}
+        onOpenSession={openSession}
+        onJumpDecisions={() => { setViewMode('list'); setShowDecisionsPanel(true) }}
+        onReaderFontChange={setReaderFontSize}
+        onStructureReview={(proj) => { void handleStructureReview(proj) }}
+      />
 
       {error ? (
         <div className="dsh-taskm-banner is-error" role="alert">
@@ -762,6 +879,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
         <div className="dsh-taskm-view-switch" role="group" aria-label={t('viewGraph')}>
           <button type="button" data-view-switch="list" aria-pressed={viewMode === 'list'} className={viewMode === 'list' ? 'dsh-taskm-tab is-on' : 'dsh-taskm-tab'} onClick={() => setViewMode('list')}>{t('viewList')}</button>
           <button type="button" data-view-switch="graph" aria-pressed={viewMode === 'graph'} className={viewMode === 'graph' ? 'dsh-taskm-tab is-on' : 'dsh-taskm-tab'} onClick={() => { setViewMode('graph'); if (!projectFilter && projectOptions[0]) setProjectFilter(projectOptions[0]) }}>{t('viewGraph')}</button>
+          <button type="button" data-view-switch="acceptance" aria-pressed={viewMode === 'acceptance'} className={viewMode === 'acceptance' ? 'dsh-taskm-tab is-on' : 'dsh-taskm-tab'} onClick={() => setViewMode('acceptance')}>{t('viewAcceptance')}</button>
         </div>
         {viewMode === 'list' ? (
           <div className="dsh-taskm-tabs" role="tablist" aria-label={t('sideLabel')}>
@@ -796,7 +914,29 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
         </div>
       ) : null}
 
-      {viewMode === 'graph' ? (
+      {viewMode === 'list' && showDecisionsPanel && unresolvedDecisionCount > 0 ? (
+        <PendingDecisionsSection
+          localeId={localeId}
+          decisions={projectFilter ? pendingDecisions.filter((d) => d.project === projectFilter) : pendingDecisions}
+          busy={busyAction}
+          onResolved={(msg) => { setBulkNotice({ text: msg, isError: false }); void fetchState(false) }}
+        />
+      ) : null}
+
+      {viewMode === 'acceptance' ? (
+        <AcceptanceWorkbenchView
+          localeId={localeId}
+          tasks={tasks}
+          batches={acceptanceBatches}
+          systemMode={systemMode}
+          projectFilter={projectFilter}
+          structureReview={structureReview}
+          onRefresh={() => { void fetchState(false) }}
+          onOpenSession={openSession}
+          onSelectTask={(tid) => { setSelectedId(tid); setViewMode('list'); setMobileDetailOpen(true) }}
+          onNotice={(text, isError = false) => setBulkNotice({ text, isError })}
+        />
+      ) : viewMode === 'graph' ? (
         <ProjectGraphView
           project={projectFilter || projectOptions[0] || ''}
           graph={graphs.find((g) => g.project === (projectFilter || projectOptions[0]))}
@@ -902,7 +1042,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
           )}
         </section>
 
-        <section className="dsh-taskm-detail-pane">
+        <section className="dsh-taskm-detail-pane dsh-taskm-reader">
           {activeGate !== null ? (
             <>
               <button type="button" className="dsh-taskm-btn dsh-taskm-back" onClick={() => setMobileDetailOpen(false)}>{t('backToList')}</button>
@@ -930,7 +1070,12 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
             <>
               <button type="button" className="dsh-taskm-btn dsh-taskm-back" onClick={() => setMobileDetailOpen(false)}>{t('backToList')}</button>
               <div className="dsh-taskm-detail-head">
+                <StuckAndPauseBanners task={selectedTask} localeId={localeId} />
                 <div className="dsh-taskm-meta-row">
+                  {selectedTask.displayCode ? <span className="dsh-taskm-pill" data-display-code={selectedTask.displayCode}>{selectedTask.displayCode}</span> : null}
+                  {selectedTask.requirementId ? <span className="dsh-taskm-pill">{selectedTask.requirementId.toUpperCase()}</span> : null}
+                  {selectedTask.lockedDone ? <span className="dsh-taskm-pill is-await-accept" data-locked-done="true">{t('lockedDoneBadge')}</span> : null}
+                  {selectedTask.verifiedUnmerged ? <span className="dsh-taskm-pill is-warn" data-verified-unmerged="true">verified-unmerged</span> : null}
                   <StatusBadge status={selectedTask.status} localeId={localeId} />
                   {selectedTask.status === 'running' && selectedTask.phase === 'testing' ? (
                     <span className="dsh-taskm-pill is-await-accept" data-detail-phase="testing">

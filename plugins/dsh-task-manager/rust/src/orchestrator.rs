@@ -48,12 +48,12 @@ const GUIDE_LAUNCH_PRELUDE: &str = "export WAYLAND_DISPLAY=\"${PROD_WAYLAND_DISP
 
 /// Per-key async mutex map using Weak entries so idle keys never leak.
 #[derive(Default)]
-struct KeyedLocks {
+pub(crate) struct KeyedLocks {
     map: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl KeyedLocks {
-    async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let mutex = {
             let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
             map.retain(|_, weak| weak.strong_count() > 0);
@@ -604,13 +604,13 @@ struct EmptyGoalNudgeState {
 }
 
 pub struct TaskManagerEngine {
-    store: Arc<Store>,
-    bridge: Arc<dyn HostBridge>,
-    cfg: EngineConfig,
-    console_locks: KeyedLocks,
-    graph_locks: KeyedLocks,
-    task_locks: KeyedLocks,
-    worktree_lock: tokio::sync::Mutex<()>,
+    pub(crate) store: Arc<Store>,
+    pub(crate) bridge: Arc<dyn HostBridge>,
+    pub(crate) cfg: EngineConfig,
+    pub(crate) console_locks: KeyedLocks,
+    pub(crate) graph_locks: KeyedLocks,
+    pub(crate) task_locks: KeyedLocks,
+    pub(crate) worktree_lock: tokio::sync::Mutex<()>,
     reconcile_lock: tokio::sync::Mutex<()>,
     empty_goal_nudges: std::sync::Mutex<HashMap<String, EmptyGoalNudgeState>>,
     errored_sessions: std::sync::Mutex<HashMap<String, (i64, String)>>,
@@ -795,7 +795,17 @@ impl TaskManagerEngine {
         let routing = self.store.load_routing().unwrap_or_default();
         let available_models = self.bridge.list_model_catalog().await.unwrap_or_default();
         let warnings = routing_warnings(&routing, &available_models);
+        let system_mode = Some(self.current_system_mode_view());
+        let pending_decisions = self
+            .store
+            .list_pending_decisions(None, false)
+            .unwrap_or_default();
+        let decisions_audit = self.store.list_decision_audits(100).unwrap_or_default();
+        let acceptance_batches = self.store.list_acceptance_batches(30).unwrap_or_default();
+        let owner_sessions = self.store.list_owner_sessions().unwrap_or_default();
+        let doc_fingerprints = self.store.list_doc_fingerprints(None).unwrap_or_default();
         Ok(StateSnapshot {
+            schema_version: 3,
             tasks,
             projects,
             console,
@@ -804,6 +814,12 @@ impl TaskManagerEngine {
             routing,
             available_models,
             routing_warnings: warnings,
+            system_mode,
+            pending_decisions,
+            decisions_audit,
+            acceptance_batches,
+            owner_sessions,
+            doc_fingerprints,
         })
     }
 
@@ -1570,6 +1586,7 @@ impl TaskManagerEngine {
                 reports: Vec::new(),
                 created_at: stamp,
                 updated_at: stamp,
+                ..Default::default()
             };
             self.store.upsert_task(&fresh)?;
             self.sync_project_graph(&fresh.project).await;
@@ -1724,6 +1741,7 @@ impl TaskManagerEngine {
             reports: Vec::new(),
             created_at: stamp,
             updated_at: stamp,
+            ..Default::default()
         };
         self.store.upsert_task(&task)?;
         if input.start_now {
@@ -2432,6 +2450,14 @@ impl TaskManagerEngine {
                         t.push_report(report_clone);
                         t.status = Status::Done;
                         t.phase = TaskPhase::Done;
+                        if t.worktree_branch.is_some() {
+                            t.verified_unmerged = true;
+                            t.workflow_stage =
+                                Some(crate::models::TaskWorkflowStage::VerifiedUnmerged);
+                        } else {
+                            t.workflow_stage =
+                                Some(crate::models::TaskWorkflowStage::WaitingHumanAcceptance);
+                        }
                         t.test_nudge_count = 0;
                         t.pending_acceptance_feedback = None;
                         t.pause_reason = None;
@@ -2809,7 +2835,10 @@ impl TaskManagerEngine {
                     .map(ToString::to_string);
                 let updated = self.store.mutate_task(tid, |t| {
                     t.status = Status::Paused;
+                    t.workflow_stage = Some(crate::models::TaskWorkflowStage::Paused);
                     t.pause_reason = reason_text.or_else(|| Some("用户手动暂停".into()));
+                    t.pause_source = Some(crate::models::PauseSource::User);
+                    t.paused_at = Some(now_ms());
                     Ok(())
                 })?;
                 Ok(StatusActionResult {
@@ -3209,7 +3238,7 @@ impl TaskManagerEngine {
         } else {
             1
         };
-        let (ready_ids, already_running, mode_by_id) = {
+        let (ready_ids, proj_tasks) = {
             let _graph_guard = self.graph_locks.lock(project_root).await;
             let graph = self.store.get_graph(project_root).ok().flatten();
             let all_tasks = match self.store.list_tasks() {
@@ -3220,27 +3249,45 @@ impl TaskManagerEngine {
                 .into_iter()
                 .filter(|t| t.project == project_root)
                 .collect();
-            let running = proj_tasks
-                .iter()
-                .filter(|t| t.status == Status::Running)
-                .count();
-            let modes: HashMap<String, RunMode> = proj_tasks
-                .iter()
-                .map(|t| (t.id.clone(), t.run_mode))
-                .collect();
             let ready = graph::select_ready_tasks(graph.as_ref(), &proj_tasks, effective_max);
-            (ready, running, modes)
+            (ready, proj_tasks)
         };
 
-        let mut started = Vec::new();
-        let wave_len = ready_ids.len();
-        for tid in ready_ids {
-            let need_isolation = is_git && (already_running + started.len() >= 1 || wave_len > 1);
-            let mode_override = if need_isolation && mode_by_id.get(&tid) == Some(&RunMode::Cwd) {
+        let by_id: HashMap<&str, &TaskRecord> =
+            proj_tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut active_peers: Vec<&TaskRecord> = proj_tasks
+            .iter()
+            .filter(|t| t.status == Status::Running)
+            .collect();
+        let ready_set: HashSet<&str> = ready_ids.iter().map(String::as_str).collect();
+        for rid in &ready_ids {
+            if let Some(t) = by_id.get(rid.as_str()) {
+                active_peers.push(*t);
+            }
+        }
+        let mut plan: Vec<(String, Option<RunMode>)> = Vec::with_capacity(ready_ids.len());
+        for tid in &ready_ids {
+            let Some(candidate) = by_id.get(tid.as_str()) else {
+                continue;
+            };
+            let peers: Vec<&TaskRecord> = active_peers
+                .iter()
+                .copied()
+                .filter(|p| {
+                    p.id != *tid
+                        && (p.status == Status::Running || ready_set.contains(p.id.as_str()))
+                })
+                .collect();
+            let need_isolation = graph::needs_worktree_isolation(is_git, candidate, &peers);
+            let mode_override = if need_isolation && candidate.run_mode == RunMode::Cwd {
                 Some(RunMode::Worktree)
             } else {
                 None
             };
+            plan.push((tid.clone(), mode_override));
+        }
+        let mut started = Vec::new();
+        for (tid, mode_override) in plan {
             if self.start_execution(&tid, mode_override).await.is_ok() {
                 started.push(tid);
             }
@@ -3272,6 +3319,7 @@ impl TaskManagerEngine {
                 .get_graph(&project_root)?
                 .unwrap_or_else(|| ProjectGraph {
                     project: project_root.clone(),
+                    requirements: Vec::new(),
                     goals: Vec::new(),
                     gates: Vec::new(),
                     updated_at: stamp,
@@ -3403,6 +3451,7 @@ impl TaskManagerEngine {
                         order: next_order,
                         created_at: stamp,
                         updated_at: stamp,
+                        ..Default::default()
                     });
                 }
             }
@@ -3783,6 +3832,7 @@ impl TaskManagerEngine {
                             reports: Vec::new(),
                             created_at: stamp,
                             updated_at: stamp,
+                            ..Default::default()
                         },
                     );
                 }
@@ -5483,7 +5533,9 @@ impl TaskManagerEngine {
         let Ok(_single) = self.reconcile_lock.try_lock() else {
             return Ok(ReconcileResult::default());
         };
-        let (inbox_processed, inbox_failed) = self.scan_inbox().await.unwrap_or((0, 0));
+        // v3: idle legacy inbox polling removed from reconcile; trigger scheduled 4-slot batch acceptance instead.
+        let (inbox_processed, inbox_failed) = (0usize, 0usize);
+        let _ = self.maybe_run_scheduled_acceptance_slot().await;
         let idle_threshold = idle_ms.unwrap_or(DEFAULT_RECONCILE_IDLE_MS).max(0);
         let max_scan = limit.unwrap_or(DEFAULT_RECONCILE_LIMIT);
         let now = now_ms();
@@ -6348,6 +6400,9 @@ impl TaskManagerEngine {
     }
 
     fn should_reopen_on_active_turn(task: &TaskRecord) -> bool {
+        if task.locked_done {
+            return false;
+        }
         matches!(
             task.status,
             Status::Done | Status::Failed | Status::Paused | Status::Queued
@@ -10440,7 +10495,7 @@ mod tests {
                             skip_test: None,
                             start_now: true,
                             source: None,
-                            attachments: None,
+                            attachments: Vec::new(),
                         },
                         None,
                     )
@@ -10546,7 +10601,7 @@ mod tests {
                             skip_test: None,
                             start_now: true,
                             source: None,
-                            attachments: None,
+                            attachments: Vec::new(),
                         },
                         None,
                     )
@@ -10569,7 +10624,7 @@ mod tests {
                     skip_test: None,
                     start_now: true,
                     source: None,
-                    attachments: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )

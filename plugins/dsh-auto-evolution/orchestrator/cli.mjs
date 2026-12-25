@@ -36,6 +36,8 @@ function loadConfig(stateDir) {
     drawingRequireMetadata: fileCfg.drawingRequireMetadata !== false,
     drawingPerViewItems: Number(fileCfg.drawingPerViewItems || 5),
     drawingSkillsPerAspect: Number(fileCfg.drawingSkillsPerAspect ?? 1),
+    aiParallel: Number(fileCfg.aiParallel ?? process.env.DSH_AUTO_EVOLUTION_PARALLEL ?? 2),
+    drawingParallel: Number(fileCfg.drawingParallel ?? process.env.DSH_AUTO_EVOLUTION_PARALLEL ?? 2),
     publishMaxPerNight: Number(fileCfg.publishMaxPerNight ?? 0),
     minSkillQuality: Number(fileCfg.minSkillQuality ?? 60),
     dedupeSimilarity: Number(fileCfg.dedupeSimilarity ?? 0.35),
@@ -206,14 +208,14 @@ export function skillsCommand(flags = {}) {
   }
   if (sub === 'publish') {
     const targets = names.length ? names : (flags.all ? Object.keys(writer.staged.items) : [])
-    if (!targets.length) return { ok: false, error: 'usage: skills publish <name...> | --all [--force]' }
-    const results = targets.map((n) => ({ requested: n, ...writer.publishStaged(n, { force: !!flags.force }) }))
+    if (!targets.length) return { ok: false, error: 'usage: skills publish <name...> | --all [--force] [--repo=self-ops] [--group=media]' }
+    const results = targets.map((n) => ({ requested: n, ...writer.publishStaged(n, { force: !!flags.force, targetRepo: flags.repo || null, targetGroup: flags.group || null, projectPath: flags.project || null, recordFeedback: true }) }))
     for (const r of results) log(r.ok ? '[publish] ' + r.requested + ' -> ' + r.name : '[publish] ' + r.requested + ' failed: ' + r.error)
     return { ok: results.every((r) => r.ok), results }
   }
   if (sub === 'reject') {
-    if (!names.length) return { ok: false, error: 'usage: skills reject <name...>' }
-    const results = names.map((n) => ({ name: n, ...writer.rejectStaged(n) }))
+    if (!names.length) return { ok: false, error: 'usage: skills reject <name...> [--reason=...]' }
+    const results = names.map((n) => ({ name: n, ...writer.rejectStaged(n, { reason: flags.reason || '', recordFeedback: true }) }))
     for (const r of results) log(r.ok ? '[reject] ' + r.name : '[reject] ' + r.name + ' failed: ' + r.error)
     return { ok: results.every((r) => r.ok), results }
   }

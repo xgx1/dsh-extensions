@@ -234,10 +234,15 @@ if [ -d "$DSH_EXT/skills" ]; then
   fi
 fi
 # 源 2：ps-tool 仓自带技能（update-all 随它的 CLI，2026-11-17 从独立仓 update-app 并进 ps-tool）；
+# 若 ps-tool 列入 skills.project-local，则尊重项目级装载，不再硬提升到全局；
 # 本机没有 ps-tool 时回落到 update-app skills/（同样的 SKILL.md 约定）
 if [ -d "$PSTOOL" ]; then
-  for sk in "$PSTOOL"/*/; do add_skill "$sk"; done
-elif [ -d "$UPDATE_APP/skills" ]; then
+  if [ -z "${project_local_map[ps-tool]:-}" ]; then
+    for sk in "$PSTOOL"/*/; do add_skill "$sk"; done
+  elif [ "${PSTOOL#"$PROJECTS_ROOT"/}" = "$PSTOOL" ]; then
+    for sk in "$PSTOOL"/*/; do [ -f "${sk%/}/SKILL.md" ] && local_skipped+=("${sk%/}"); done
+  fi
+elif [ -d "$UPDATE_APP/skills" ] && [ -z "${project_local_map[ps-tool]:-}" ]; then
   echo "ps-tool 技能源不存在（$PSTOOL），回落到 $UPDATE_APP/skills" >&2
   for sk in "$UPDATE_APP"/skills/*/; do add_skill "$sk"; done
 fi

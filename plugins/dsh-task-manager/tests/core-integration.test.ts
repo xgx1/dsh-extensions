@@ -103,25 +103,71 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
     expect(registered.map((t) => t.name).sort()).toEqual(general.map((s) => s.name).sort())
   })
 
-  it('http.routes exposes the 15 routes under /plugins/dsh-task-manager', async () => {
+  it('http.routes exposes the 26 v3 routes under /plugins/dsh-task-manager', async () => {
     const res = await client.call<{ routes: string[] }>('http.routes', {})
     expect([...res.routes].sort()).toEqual([
+      '/plugins/dsh-task-manager/acceptance/batch',
       '/plugins/dsh-task-manager/answer',
       '/plugins/dsh-task-manager/context',
+      '/plugins/dsh-task-manager/decisions',
       '/plugins/dsh-task-manager/dispatch',
+      '/plugins/dsh-task-manager/evidence',
       '/plugins/dsh-task-manager/graph/action',
       '/plugins/dsh-task-manager/guide/launch',
+      '/plugins/dsh-task-manager/mode',
+      '/plugins/dsh-task-manager/owner/rollover',
       '/plugins/dsh-task-manager/reconcile',
+      '/plugins/dsh-task-manager/requirements',
       '/plugins/dsh-task-manager/resume-paused',
       '/plugins/dsh-task-manager/retry-failed',
       '/plugins/dsh-task-manager/routing',
+      '/plugins/dsh-task-manager/self-check',
       '/plugins/dsh-task-manager/sidebar-done',
       '/plugins/dsh-task-manager/start',
       '/plugins/dsh-task-manager/state',
       '/plugins/dsh-task-manager/status',
+      '/plugins/dsh-task-manager/structure-review',
+      '/plugins/dsh-task-manager/stuck-notify',
       '/plugins/dsh-task-manager/tasks',
       '/plugins/dsh-task-manager/trigger',
+      '/plugins/dsh-task-manager/worktree/merge',
+      '/plugins/dsh-task-manager/worktree/merge-preview',
     ])
+  })
+
+  it('v3 /mode cycles atomically and /decisions creates & resolves pending decisions over stdio', async () => {
+    const m0 = await client.call<HttpResponse>('http.handle', {
+      method: 'GET', path: '/plugins/dsh-task-manager/mode', query: '', body: '', bodyTooLarge: false,
+    })
+    expect(m0.status).toBe(200)
+    expect(JSON.parse(m0.body).mode).toBe('auto_by_time')
+
+    const m1 = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/mode', query: '', contentType: 'application/json',
+      body: JSON.stringify({ action: 'cycle' }), bodyTooLarge: false,
+    })
+    expect(m1.status).toBe(200)
+    expect(JSON.parse(m1.body).mode).toBe('locked_manual')
+
+    const created = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/decisions', query: '', contentType: 'application/json',
+      body: JSON.stringify({
+        action: 'create', project: stateDir, taskId: 'tk-1',
+        question: 'Use strict mode?', purpose: 'Type safety', recommendedDefault: 'yes',
+      }),
+      bodyTooLarge: false,
+    })
+    expect(created.status).toBe(201)
+    const pd = JSON.parse(created.body)
+    expect(pd.status).toBe('pending')
+
+    const resolved = await client.call<HttpResponse>('http.handle', {
+      method: 'POST', path: '/plugins/dsh-task-manager/decisions', query: '', contentType: 'application/json',
+      body: JSON.stringify({ items: [{ id: pd.id, confirmDefault: true }] }),
+      bodyTooLarge: false,
+    })
+    expect(resolved.status).toBe(200)
+    expect(JSON.parse(resolved.body).resolved[0].status).toBe('confirmed')
   })
 
   it('HTTP task lifecycle: POST /tasks -> GET /state -> POST /status(done/acknowledge/delete)', async () => {

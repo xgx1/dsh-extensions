@@ -145,4 +145,5 @@ export function apply(ctx: ClientContext): void {
   }
 }
 
+export { AcceptanceWorkbenchView, PendingDecisionsSection, ProjectMasterControlBar, StuckAndPauseBanners } from './V3Workbench.tsx'
 export { CLIENT_CSS, CreateTaskModal, DICTS, MarkdownView, SidebarBar, SidebarGroup, StatusBadge, TaskAttachmentPicker, TaskAttachments, TaskPanel, installStyles, mountSidebarBar }

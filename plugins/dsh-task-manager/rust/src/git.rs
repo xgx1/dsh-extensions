@@ -1,6 +1,6 @@
 //! Safe git repository and worktree helpers (ZERO automatic git merge per ADR-0017).
 
-use crate::models::{ErrorCode, OrchestratorError, Result};
+use crate::models::{ErrorCode, MergeExecuteResult, MergePreviewResult, OrchestratorError, Result};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
@@ -194,6 +194,188 @@ pub async fn diff_summary(dir: &Path) -> Option<String> {
 ",
     );
     Some(joined.chars().take(3500).collect())
+}
+
+/// Resolve current HEAD branch name in repo_root (fallback "HEAD").
+pub async fn current_branch(repo_root: &Path) -> String {
+    git_output(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"], 10)
+        .await
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".into())
+}
+
+/// Pure read-only conflict pre-check + diff summary using `git merge-tree --write-tree`.
+/// Does NOT modify working tree, index, or refs.
+pub async fn merge_preview(
+    repo_root: &Path,
+    task_id: &str,
+    branch: &str,
+    worktree_path: Option<String>,
+) -> Result<MergePreviewResult> {
+    if !is_git_repo(repo_root).await {
+        return Err(OrchestratorError::new(
+            ErrorCode::NotGitRepo,
+            format!("{} is not a git repository", repo_root.display()),
+        ));
+    }
+    validate_branch_name(repo_root, branch).await?;
+    let target_branch = current_branch(repo_root).await;
+
+    // Verify branch ref exists
+    git_output(repo_root, &["rev-parse", "--verify", branch], 10)
+        .await
+        .map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                format!("branch {branch} not found: {e}"),
+            )
+        })?;
+
+    let diff_stat = git_output(
+        repo_root,
+        &["diff", "--stat", &format!("HEAD...{branch}")],
+        15,
+    )
+    .await
+    .unwrap_or_default();
+    let commits: Vec<String> = git_output(
+        repo_root,
+        &["log", "--oneline", &format!("HEAD..{branch}")],
+        15,
+    )
+    .await
+    .unwrap_or_default()
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .take(50)
+    .map(ToString::to_string)
+    .collect();
+
+    // Run git merge-tree --write-tree --name-only HEAD <branch> (git >= 2.38, zero working-tree mutation).
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_root)
+        .args(["merge-tree", "--write-tree", "--name-only", "HEAD", branch]);
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| OrchestratorError::new(ErrorCode::WorktreeFailed, "git merge-tree timed out"))?
+        .map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::WorktreeFailed,
+                format!("failed to run git merge-tree: {e}"),
+            )
+        })?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let can_merge_cleanly = out.status.success();
+    let mut conflicts = Vec::new();
+    if !can_merge_cleanly {
+        for line in stdout.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("CONFLICT")
+                || trimmed.starts_with("Auto-merging")
+            {
+                if trimmed.starts_with("CONFLICT") {
+                    conflicts.push(trimmed.to_string());
+                }
+                continue;
+            }
+            if !conflicts.iter().any(|c| c == trimmed) {
+                conflicts.push(trimmed.to_string());
+            }
+        }
+        if conflicts.is_empty() && !stderr.trim().is_empty() {
+            conflicts.push(stderr.trim().to_string());
+        }
+    }
+
+    Ok(MergePreviewResult {
+        task_id: task_id.to_string(),
+        project: repo_root.to_string_lossy().to_string(),
+        branch: branch.to_string(),
+        target_branch,
+        can_merge_cleanly,
+        conflicts,
+        diff_stat,
+        commits,
+        worktree_path,
+    })
+}
+
+/// Explicit HUMAN-ONLY merge & worktree/branch cleanup (invoked strictly from user click).
+/// Never called automatically by scheduler or AI tools.
+pub async fn human_merge_and_cleanup(
+    repo_root: &Path,
+    task_id: &str,
+    worktree_dir: Option<&Path>,
+    branch: &str,
+) -> Result<MergeExecuteResult> {
+    let preview = merge_preview(
+        repo_root,
+        task_id,
+        branch,
+        worktree_dir.map(|p| p.to_string_lossy().to_string()),
+    )
+    .await?;
+    if !preview.can_merge_cleanly {
+        return Err(OrchestratorError::new(
+            ErrorCode::MergeConflict,
+            format!(
+                "merge conflict detected between {} and {}: {}",
+                preview.target_branch,
+                branch,
+                preview.conflicts.join("; ")
+            ),
+        ));
+    }
+
+    let merge_msg = format!("Merge worktree branch '{branch}' for task {task_id} (human-approved)");
+    if let Err(err) = git_output(
+        repo_root,
+        &["merge", "--no-ff", "-m", &merge_msg, branch],
+        30,
+    )
+    .await
+    {
+        let _ = git_output(repo_root, &["merge", "--abort"], 15).await;
+        return Err(OrchestratorError::new(
+            ErrorCode::MergeConflict,
+            format!("git merge failed and was aborted cleanly: {err}"),
+        ));
+    }
+
+    let merge_commit = git_output(repo_root, &["rev-parse", "HEAD"], 10).await.ok();
+    let mut worktree_removed = false;
+    if let Some(wt) = worktree_dir {
+        let target = wt.to_string_lossy().to_string();
+        if git_output(repo_root, &["worktree", "remove", "--force", &target], 20)
+            .await
+            .is_ok()
+            || tokio::fs::remove_dir_all(wt).await.is_ok()
+        {
+            worktree_removed = true;
+        }
+    }
+    let branch_deleted = git_output(repo_root, &["branch", "-d", branch], 15)
+        .await
+        .is_ok()
+        || git_output(repo_root, &["branch", "-D", branch], 15)
+            .await
+            .is_ok();
+
+    Ok(MergeExecuteResult {
+        ok: true,
+        task_id: task_id.to_string(),
+        branch: branch.to_string(),
+        target_branch: preview.target_branch,
+        merge_commit,
+        worktree_removed,
+        branch_deleted,
+        message: format!("已人工确认合入分支 {branch} 并清理隔离环境"),
+    })
 }
 
 #[cfg(test)]

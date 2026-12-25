@@ -160,8 +160,24 @@ const CLIENT_CSS = [
   '.ao-feat h3{margin:0 0 6px;font-size:13px;font-weight:600}',
   '.ao-feat ul{margin:0;padding-left:18px;font-size:12.5px;color:var(--ao-onvar);line-height:1.6}',
   '.ao-ps2{display:flex;gap:6px;flex-wrap:wrap}',
+  '.ao-phases{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}',
+  '.ao-phase{padding:10px 11px;border-radius:12px;background:var(--ao-surface);border:1px solid color-mix(in srgb,var(--ao-outline) 35%,transparent);display:flex;flex-direction:column;gap:4px}',
+  '.ao-phase-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;font-weight:600}',
+  '.ao-phase-sub{font-size:11px;color:var(--ao-subtle);line-height:1.45;overflow-wrap:anywhere}',
+  '.ao-approve-list{display:flex;flex-direction:column;gap:10px}',
+  '.ao-approve-card{padding:12px 14px;border-radius:14px;background:var(--ao-surface);border:1px solid color-mix(in srgb,var(--ao-outline) 40%,transparent);display:flex;flex-direction:column;gap:8px}',
+  '.ao-approve-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+  '.ao-approve-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px}',
+  '.ao-select{height:30px;padding:0 8px;border-radius:8px;border:1px solid color-mix(in srgb,var(--ao-outline) 50%,transparent);background:var(--ao-card);color:var(--ao-on);font-size:12px}',
+  '.ao-preview{margin:4px 0 0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--ao-on) 4%,transparent);font-family:var(--ao-mono);font-size:11.5px;white-space:pre-wrap;max-height:180px;overflow:auto;color:var(--ao-onvar)}',
+  '.ao-engines{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}',
+  '.ao-engine{padding:10px 12px;border-radius:12px;background:var(--ao-surface);border:1px solid color-mix(in srgb,var(--ao-outline) 35%,transparent);display:flex;flex-direction:column;gap:5px}',
+  '.ao-engine-head{display:flex;align-items:center;justify-content:space-between;gap:8px}',
+  '.ao-engine-facts{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--ao-onvar)}',
+  '.ao-engine-fact{display:flex;gap:6px;line-height:1.45;overflow-wrap:anywhere}',
+  '.ao-engine-fact b{flex:0 0 auto;color:var(--ao-subtle);font-weight:600}',
   '.ao-foot{margin-top:14px;font-size:11.5px;color:var(--ao-subtle);overflow-wrap:anywhere}',
-  '@container (max-width:960px){.ao-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.ao-lines{grid-template-columns:1fr}.ao-feats{grid-template-columns:1fr}}',
+  '@container (max-width:960px){.ao-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.ao-phases{grid-template-columns:repeat(2,minmax(0,1fr))}.ao-engines{grid-template-columns:1fr}.ao-lines{grid-template-columns:1fr}.ao-feats{grid-template-columns:1fr}}',
   '@container (max-width:720px){.ao-root{padding:18px 16px 30px}.ao-out-body{padding-left:18px}}',
   '@container (max-width:640px){.ao-out-desc{display:none}.ao-out-body{padding-left:14px}}',
   '@container (max-width:520px){.ao-root{padding:16px 12px 28px}.ao-kpis{grid-template-columns:minmax(0,1fr)}.ao-sec{padding:12px 12px}.ao-search{flex:1 1 100%}}',
@@ -589,6 +605,126 @@ function ReportView({ markdown, raw }) {
     }))
 }
 
+
+function OvernightPipelineSection({ overnight }) {
+  const defaultPhases = [
+    { id: 1, name: 'Phase 1 · SkillLens', slot: '21:00', desc: 'Turso 无锁桥接 + 轨迹抽样' },
+    { id: 2, name: 'Phase 2 · 记忆/去重', slot: '22:30', desc: '记忆发现 + SkillEvaluator 全文去重' },
+    { id: 3, name: 'Phase 3 · SkillOpt', slot: '00:30', desc: '活跃项目局部补丁优化' },
+    { id: 4, name: 'Phase 4 · EvalOpt', slot: '02:00', desc: 'score 评分 / ≥60样本周末evolve' },
+    { id: 5, name: 'Phase 5 · Darwin/Hermes', slot: '03:30', desc: '盲评建议 + 周末GEPA + 06:30简报' },
+  ]
+  const map = new Map(((overnight && Array.isArray(overnight.phases)) ? overnight.phases : []).map((p) => [Number(p.id), p]))
+  const run = (overnight && overnight.run) || {}
+  return h('section', { className: 'ao-sec' },
+    h('h2', { className: 'ao-sec-title' }, '21:00–07:00 夜间五阶段串行流水线',
+      h('span', { className: 'ao-sec-count' }, run.id ? ('最近 ' + run.id + ' · ' + statusText(run.status) + (run.dryRun ? '（dry-run）' : '')) : '等待 21:00 触发 · auto-bg · 并发 ≤2 · 0 自动发布')),
+    h('div', { className: 'ao-phases' }, defaultPhases.map((dp) => {
+      const live = map.get(dp.id) || {}
+      const st = live.status || 'idle'
+      return h('div', { key: dp.id, className: 'ao-phase' },
+        h('div', { className: 'ao-phase-head' }, h('span', null, dp.name), h(Badge, { tone: statusTone(st) }, statusText(st))),
+        h('div', { className: 'ao-phase-sub' }, live.summary || (dp.slot + ' · ' + dp.desc)))
+    })))
+}
+
+function StagingApprovalSection({ items, catalogOptions, evaloptGate, onRefresh }) {
+  const [choices, setChoices] = useState({})
+  const [busyName, setBusyName] = useState(null)
+  const [feedback, setFeedback] = useState(null)
+  const repos = (catalogOptions && Array.isArray(catalogOptions.repos) && catalogOptions.repos.length) ? catalogOptions.repos : ['self-dsh', 'self-ops', 'self-ue', 'self-desktop', 'project']
+  const groups = (catalogOptions && Array.isArray(catalogOptions.groups) && catalogOptions.groups.length) ? catalogOptions.groups : ['dsh-dev', 'desktop-ops', 'software-dev', 'media', 'unreal', 'docs-notes']
+  const list = Array.isArray(items) ? items : []
+
+  const getChoice = (it) => choices[it.name] || { targetRepo: it.targetRepo || 'self-dsh', targetGroup: it.targetGroup || 'dsh-dev' }
+  const setChoice = (name, patch) => setChoices((prev) => ({ ...prev, [name]: { ...(prev[name] || {}), ...patch } }))
+
+  const doApprove = (it) => {
+    const ch = getChoice(it)
+    setBusyName(it.name); setFeedback(null)
+    fetch(BASE + '/staging/' + encodeURIComponent(it.name) + '/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetRepo: ch.targetRepo, targetGroup: ch.targetGroup, projectPath: it.projectPath || null, force: true }),
+    })
+      .then((r) => r.json())
+      .then((j) => {
+        if (!j.ok) setFeedback({ tone: 'err', text: '批准失败：' + (j.error || '未知错误') })
+        else { setFeedback({ tone: 'ok', text: '已批准入库一等公民：' + j.name + ' → ' + j.targetRepo + ' / ' + j.targetGroup + '（' + j.path + '）' }); onRefresh() }
+      })
+      .catch((e) => setFeedback({ tone: 'err', text: '请求失败：' + String((e && e.message) || e) }))
+      .finally(() => setBusyName(null))
+  }
+
+  const doReject = (it) => {
+    setBusyName(it.name); setFeedback(null)
+    fetch(BASE + '/staging/' + encodeURIComponent(it.name) + '/reject', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'rejected-via-10030' }),
+    })
+      .then((r) => r.json())
+      .then((j) => {
+        if (!j.ok) setFeedback({ tone: 'err', text: '驳回失败：' + (j.error || '未知错误') })
+        else { setFeedback({ tone: 'warn', text: '已驳回并记录 EvalOpt 负样本：' + it.name }); onRefresh() }
+      })
+      .catch((e) => setFeedback({ tone: 'err', text: '请求失败：' + String((e && e.message) || e) }))
+      .finally(() => setBusyName(null))
+  }
+
+  const gateHint = evaloptGate ? ('EvalOpt 人类样本 ' + (evaloptGate.pairsCount || 0) + '/' + (evaloptGate.requiredPairs || 60) + (evaloptGate.evolveUnlocked ? '（周末 evolve 已解锁）' : '（攒满 ≥60 对后周末解锁 evolve）')) : ''
+
+  return h('section', { className: 'ao-sec' },
+    h('h2', { className: 'ao-sec-title' }, '一等公民待审入库队列（已彻底废弃 _auto/）',
+      h('span', { className: 'ao-sec-count' }, list.length + ' 项待审批' + (gateHint ? ' · ' + gateHint : ''))),
+    feedback ? h('div', { className: 'ao-alert', style: { marginBottom: '10px' } }, h(Badge, { tone: feedback.tone }, feedback.tone === 'ok' ? '已入库' : '提示'), h('span', null, feedback.text)) : null,
+    list.length === 0
+      ? h('div', { className: 'ao-empty' }, '当前无待审候选技能。所有夜间产出均严守 0 自动发布铁律，经去重门禁后在此等待你一键归位权威仓库。')
+      : h('div', { className: 'ao-approve-list' }, list.map((it) => {
+          const ch = getChoice(it)
+          const busy = busyName === it.name
+          return h('div', { key: it.name, className: 'ao-approve-card' },
+            h('div', { className: 'ao-approve-head' },
+              h('strong', null, it.name),
+              h(Badge, { tone: 'pri' }, it.engine || it.line || 'evolution'),
+              typeof it.quality === 'number' ? h(Badge, { tone: qualityTone(it.quality) }, '质量 ' + it.quality) : null,
+              typeof it.evaloptScore === 'number' ? h(Badge, { tone: 'ok' }, 'EvalOpt ' + it.evaloptScore) : null,
+              it.darwinVerdict ? h(Badge, { tone: it.darwinVerdict === 'keep' ? 'ok' : 'warn' }, 'Darwin ' + it.darwinVerdict) : null,
+              h('span', { className: 'ao-sec-count' }, it.targetReason || '')),
+            it.description ? h('div', { className: 'ao-out-detail' }, it.description) : null,
+            h('div', { className: 'ao-approve-controls' },
+              h('label', { style: { fontSize: '12px', color: 'var(--ao-subtle)' } }, '目标权威仓库：'),
+              h('select', { className: 'ao-select', value: ch.targetRepo, onChange: (e) => setChoice(it.name, { targetRepo: e.target.value }) },
+                repos.map((r) => h('option', { key: r, value: r }, r === 'project' ? '项目 .dsh/skills/' : ('dsh-extensions/skills/' + r)))),
+              h('label', { style: { fontSize: '12px', color: 'var(--ao-subtle)' } }, '目标上下文分组：'),
+              h('select', { className: 'ao-select', value: ch.targetGroup, onChange: (e) => setChoice(it.name, { targetGroup: e.target.value }) },
+                (groups.includes(ch.targetGroup) ? groups : [ch.targetGroup, ...groups]).map((g) => h('option', { key: g, value: g }, g))),
+              h('button', { className: 'ao-btn ao-btn-sm', type: 'button', 'data-tone': 'pri', disabled: busy, onClick: () => doApprove(it) }, busy ? '处理中…' : '一键批准入库'),
+              h('button', { className: 'ao-btn ao-btn-sm', type: 'button', disabled: busy, onClick: () => doReject(it) }, '驳回')),
+            it.preview ? h('details', null, h('summary', { style: { fontSize: '12px', cursor: 'pointer', color: 'var(--ao-subtle)' } }, '预览 SKILL.md 摘要'), h('pre', { className: 'ao-preview' }, it.preview)) : null)
+        })))
+}
+
+function UnifiedEnginesSection({ enginesData }) {
+  const engines = (enginesData && Array.isArray(enginesData.engines)) ? enginesData.engines : []
+  const aux = (enginesData && Array.isArray(enginesData.auxTools)) ? enginesData.auxTools : []
+  const all = [...engines, ...aux]
+  const sum = (enginesData && enginesData.summary) || { total: all.length, ok: 0, warn: 0, off: 0, error: 0 }
+  return h('details', { className: 'ao-sec ao-ref', open: true },
+    h('summary', null, '全量 7 大技能进化引擎状态总览（原 10012 已合并入 10030）',
+      h('span', { className: 'ao-sec-count' }, '正常 ' + (sum.ok || 0) + ' · 注意 ' + (sum.warn || 0) + ' · 未启用 ' + (sum.off || 0) + ' · 异常 ' + (sum.error || 0))),
+    h('div', { className: 'ao-ref-body' },
+      all.length === 0
+        ? h('div', { className: 'ao-empty' }, '暂无引擎采集数据。')
+        : h('div', { className: 'ao-engines' }, all.map((t) => h('div', { key: t.id, className: 'ao-engine' },
+            h('div', { className: 'ao-engine-head' },
+              h('strong', { style: { fontSize: '13px' } }, t.title || t.id),
+              h(Badge, { tone: statusTone(t.status) }, statusText(t.status))),
+            h('div', { style: { fontSize: '11px', color: 'var(--ao-subtle)' } }, t.kind || ''),
+            h('div', { className: 'ao-engine-facts' }, (t.facts || []).map((f, idx) => h('div', { key: idx, className: 'ao-engine-fact' },
+              h('b', null, f.label + ':'), h('span', null, f.value)))))))))
+}
+
 function ObservatoryPanel() {
   const [snap, setSnap] = useState(null)
   const [err, setErr] = useState(null)
@@ -692,6 +828,12 @@ function ObservatoryPanel() {
           stagedCount > 0 ? h('div', { className: 'ao-kpi-actions' }, h('button', { className: 'ao-btn ao-btn-sm', type: 'button', 'data-tone': 'pri', onClick: openPending }, '查看待审技能')) : null),
         h(KpiCard, { label: 'AI 调用', value: llmCalls, unit: '次', sub: '成功 ' + llmOk + ' · 失败 ' + llmFailed + ' · 并发峰值 ' + (stats.maxInFlight || 0), title: tokenTotal ? '输入 ' + (stats.promptTokens || 0) + ' / 输出 ' + (stats.completionTokens || 0) + ' tokens' : undefined }),
         h(KpiCard, { label: '最近运行', value: runValue, unit: '', sub: runMeta, title: run.id ? '运行 ID：' + run.id : undefined }))),
+    h(OvernightPipelineSection, { overnight: snap.overnight }),
+    h(StagingApprovalSection, { items: snap.staging, catalogOptions: snap.catalogOptions, evaloptGate: snap.engines && snap.engines.evaloptGate, onRefresh: () => load(true) }),
+    h(UnifiedEnginesSection, { enginesData: snap.engines }),
+    (snap.report && snap.report.morningBrief) ? h('section', { className: 'ao-sec' },
+      h('h2', { className: 'ao-sec-title' }, '晨间技能进化简报', h('span', { className: 'ao-sec-count' }, '06:30 汇总推送')),
+      h(ReportView, { markdown: snap.report.morningBrief, raw: false })) : null,
     h('section', { className: 'ao-sec' },
       h('h2', { className: 'ao-sec-title' }, '两条线运行状态', h('span', { className: 'ao-sec-count' }, activeTasks.length > 0 ? activeTasks.length + ' 项正在进行' : '当前无进行中任务')),
       h('div', { className: 'ao-lines' },
@@ -720,7 +862,7 @@ function ObservatoryPanel() {
       h('div', { className: 'ao-ref-body' },
         h('div', { className: 'ao-ps2' }, (ps2.names || []).map((n) => h('span', { key: n, className: 'ao-tag' }, 'pstool ' + n))),
         h('div', { className: 'ao-empty', style: { marginTop: '8px' } }, '每次提示词输入时先阅读 PS2 工具清单；可联网且 pstool 能快速执行时优先用 PS2 工具。清单生成于 ' + (ps2.generatedAt ? fmtDateTime(ps2.generatedAt) : '—')))),
-    h('div', { className: 'ao-foot' }, '状态目录 ' + (snap.stateDir || '—') + ' · 数据源 ' + BASE + ' · 每 ' + (POLL_MS / 1000) + ' 秒自动刷新 · 只读展示；运行由 systemd 夜间 22:00 触发，05:00 截止并生成日报。')))
+    h('div', { className: 'ao-foot' }, '状态目录 ' + (snap.stateDir || '—') + ' · 数据源 ' + BASE + '（仅 127.0.0.1 本机审批）· 每 ' + (POLL_MS / 1000) + ' 秒自动刷新 · 夜间 21:00–06:45 五阶段串行运行，0 自动发布。')))
 }
 
 function ObservatoryIcon(props) {

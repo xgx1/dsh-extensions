@@ -106,3 +106,6 @@
 [submodule "vendor/dsh-openviking-enhance"]
 	path = vendor/dsh-openviking-enhance
 	url = https://github.com/A2chitect/dsh-openviking-enhance.git
+[submodule "vendor/dsh-openviking-manager"]
+	path = vendor/dsh-openviking-manager
+	url = https://github.com/xbzbing/dsh-openviking-manager.git

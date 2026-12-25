@@ -1,5 +1,5 @@
 /**
- * Durable session skill catalog and model-facing `skill` loader tool.
+ * Durable session skill catalog (baseline + incremental delta) and model-facing `skill` loader tool.
  *
  * @module @deepseek-ai/dsh-tool-skill
  */
@@ -32,32 +32,68 @@ export interface SkillVisibilityPolicy {
   /** Hidden grouped skills stay absent from the model catalog and `skill` tool. */
   visible(agent: Agent, skill: SkillSummary): Promise<boolean> | boolean
   /** Excluded skills also refuse user `/name` invocation. */
-  excluded(name: string): boolean
+  excluded(agent: Agent | undefined, name: string): boolean
+  /** Skills already inlined into the static system prompt prefix are omitted from `<available_skills>`. */
+  inlined?(agent: Agent, name: string): boolean
+  /** Hook run before assembling the catalog (e.g. to sync persisted loaded groups). */
+  beforeCatalog?(agent: Agent): Promise<void> | void
 }
 
 const DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH = 500
 const DEFAULT_COMPACT_DESCRIPTION_MAX_LENGTH = 60
+
+export interface CatalogEntry {
+  readonly name: string
+  readonly description: string
+}
+
+export interface CatalogDiff {
+  readonly added: readonly CatalogEntry[]
+  readonly removed: readonly string[]
+  readonly updated: readonly CatalogEntry[]
+}
+
 /**
- * Durable provider and item records for one published session skill catalog. The catalog is a
- * `catalog`-form context, so it records the entries it published beside the
- * model-facing prose: a consumer presenting the list must not re-parse the
- * `<available_skills>` block, whose framing exists for the model.
+ * Durable provider and item records for one published session skill catalog.
+ * `entries` always stores the complete current visible snapshot so consumers
+ * (UI and subsequent delta diffs) never need to replay a chain of deltas,
+ * while model-facing text for updates renders only the compact delta.
  */
 export interface SkillCatalogSource {
   readonly kind: 'skill-catalog'
   readonly form: 'catalog'
-  /** Marks a replacement catalog rather than this session's first publication. */
+  /** Marks an incremental update rather than this session's baseline publication. */
   readonly update?: true
+  /** Marks that the model-facing text carries a compact +/-/~ delta rather than a full table. */
+  readonly delta?: true
   /** Some discovery failed; entries contain only skills found in this observation. Absence means complete. */
   readonly incomplete?: true
-  /** Exactly the entries this message published, in catalog order. */
-  readonly entries: readonly { readonly name: string; readonly description: string }[]
+  /** Complete snapshot of currently visible entries, in catalog order. */
+  readonly entries: readonly CatalogEntry[]
 }
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'skill-catalog': SkillCatalogSource
   }
+}
+
+/** Compute exact added, removed, and description-changed entries between two catalog snapshots. */
+export function diffCatalogEntries(previous: readonly CatalogEntry[], current: readonly CatalogEntry[]): CatalogDiff {
+  const prevMap = new Map<string, string>(previous.map(entry => [entry.name, entry.description]))
+  const currNames = new Set<string>(current.map(entry => entry.name))
+  const added: CatalogEntry[] = []
+  const updated: CatalogEntry[] = []
+  for (const entry of current) {
+    const prior = prevMap.get(entry.name)
+    if (prior === undefined) added.push(entry)
+    else if (prior !== entry.description) updated.push(entry)
+  }
+  const removed: string[] = []
+  for (const entry of previous) {
+    if (!currNames.has(entry.name)) removed.push(entry.name)
+  }
+  return { added, removed, updated }
 }
 
 /** Durable entry list mirroring the rendered catalog lines, for non-model consumers. */
@@ -85,9 +121,7 @@ export interface Config {
 
 /**
  * Register the model-facing skill loader and its visibility-matched
- * durable session catalog. The catalog is emitted only when the calling agent
- * resolves this plugin's exact tool registration; a restriction or scoped
- * same-name shadow therefore removes both the schema and its call guidance.
+ * durable session catalog (baseline + incremental delta).
  */
 export function applySkills(ctx: Context, config: Config, policy: SkillVisibilityPolicy): void {
   const catalogDescriptionMaxLength = config.catalogDescriptionMaxLength ?? DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH
@@ -97,10 +131,8 @@ export function applySkills(ctx: Context, config: Config, policy: SkillVisibilit
   assertPositiveInteger('compactDescriptionMaxLength', compactDescriptionMaxLength, 3)
   const descriptionMaxLength = compactCatalog ? compactDescriptionMaxLength : catalogDescriptionMaxLength
 
-  const excluded = (name: string): boolean => policy.excluded(name)
+  const excluded = (agent: Agent | undefined, skillName: string): boolean => policy.excluded(agent, skillName)
 
-  // Project skills come from the checkout the agent's tool calls target. The agent is its own scope
-  // key, so the lookup resolves the layered registry exactly as this agent's composition sees it.
   const lookupFor = async (agent: Agent, signal: AbortSignal): Promise<SkillViewOptions> => {
     const host = ctx.workingDirectory.host(agent.session)
     return host === undefined
@@ -108,15 +140,12 @@ export function applySkills(ctx: Context, config: Config, policy: SkillVisibilit
       : { cwd: host.cwd, host: host.id, signal, scope: agent }
   }
 
-  // While the model cannot switch hosts, the execution host a lookup names is the agent's only machine: a skill
-  // qualifies when its resources are in a directory on that host or at a URL, or when it has no resource base.
   const usable = (lookup: SkillViewOptions, skill: SkillSummary): boolean => {
     if (lookup.host === undefined || (ctx.get('toolExecHosts') as { allowHostSwitch?: boolean } | undefined)?.allowHostSwitch !== false) return true
     const base = skill.resourceBase
     return base === undefined || base.kind === 'url' || (base.kind === 'directory' && base.host === lookup.host)
   }
 
-  // A base directory names its host only while the model can switch hosts; one without a host is on this machine.
   const located = (base: SkillResourceBase | undefined): { resourceBase?: SkillResourceBase } => {
     if (base === undefined) return {}
     if (base.kind !== 'directory') return { resourceBase: { ...base } }
@@ -179,14 +208,14 @@ export function applySkills(ctx: Context, config: Config, policy: SkillVisibilit
       }
       const lookup = exec.agent === undefined ? { signal: exec.signal } : await lookupFor(exec.agent, exec.signal)
       const summary = (await ctx.skills.list(lookup)).find(skill => skill.name === args.name && usable(lookup, skill))
-      if (!summary || excluded(args.name) || (exec.agent !== undefined && !(await policy.visible(exec.agent, summary)))) {
+      if (!summary || excluded(exec.agent, args.name) || (exec.agent !== undefined && !(await policy.visible(exec.agent, summary)))) {
         throw new SkillError(`skill "${args.name}" is unknown or no longer available`, 'SKILL_NOT_FOUND')
       }
       if (!isModelInvocable(summary)) {
         throw new SkillError(`skill "${args.name}" is not available for model invocation`, 'SKILL_NOT_MODEL_INVOCABLE')
       }
       const skill = await ctx.skills.get(args.name, lookup)
-      if (!skill || !usable(lookup, skill) || excluded(args.name) || (exec.agent !== undefined && !(await policy.visible(exec.agent, skill)))) {
+      if (!skill || !usable(lookup, skill) || excluded(exec.agent, args.name) || (exec.agent !== undefined && !(await policy.visible(exec.agent, skill)))) {
         throw new SkillError(`skill "${args.name}" is unknown or no longer available`, 'SKILL_NOT_FOUND')
       }
       if (!isModelInvocable(skill)) {
@@ -205,40 +234,22 @@ export function applySkills(ctx: Context, config: Config, policy: SkillVisibilit
   })
   ctx.tools.register(skillTool)
 
-  // User-explicit skill invocation: a claimed user message whose first line
-  // starts with `/<name>` naming a user-invocable skill is a deterministic
-  // load gesture. The rendered body enters this step as injected
-  // instructions context appended after every other injection — background
-  // first (workspace rules, runtime policy, the catalog), the material the
-  // model must act on last, closest to its answer. Registration order makes
-  // that placement deterministic: this listener registers before the catalog
-  // listener, so the waterfall hands it the catalog-bearing list to extend.
-  // Only `source.kind === 'user'` messages are scanned — external text
-  // cannot forge the gesture — and a token naming no user-invocable skill
-  // stays ordinary prose (the command registry is a different closed
-  // namespace, resolved client-side before a line ever becomes a prompt).
-  // This is the only entry point for `disable-model-invocation` skills; the
-  // catalog and the `skill` tool below never see them.
   ctx.on('agent/pre-step', async (
     { agent, messages, signal },
     next,
   ): Promise<PreStepDecision> => {
     const decision = await next()
     if (decision.kind === 'reject') return decision
-    const names = invokedSkillNames(messages).filter(name => !excluded(name))
+    const names = invokedSkillNames(messages).filter(skillName => !excluded(agent, skillName))
     if (names.length === 0) return decision
     signal.throwIfAborted()
     const lookup = await lookupFor(agent, signal)
     const injections: UserMessage[] = []
-    for (const name of names) {
-      const skill = await ctx.skills.get(name, lookup)
+    for (const skillName of names) {
+      const skill = await ctx.skills.get(skillName, lookup)
       signal.throwIfAborted()
-      // Unknown names and user-disabled skills stay plain prose: the
-      // gesture was never a claim this boundary recognizes. The check sits
-      // on the loaded definition — the single lookup that produces what is
-      // actually injected.
-      if (skill === undefined || excluded(name) || !isUserInvocable(skill) || !usable(lookup, skill)) continue
-      const source: SkillInvocationSource = { kind: 'skill-invocation', name, form: 'instructions' }
+      if (skill === undefined || excluded(agent, skillName) || !isUserInvocable(skill) || !usable(lookup, skill)) continue
+      const source: SkillInvocationSource = { kind: 'skill-invocation', name: skillName, form: 'instructions' }
       injections.push(createUserMessage({
         content: [{ type: 'text', text: renderSkillContent({ ...skill, ...located(skill.resourceBase) }) }],
         source,
@@ -248,9 +259,6 @@ export function applySkills(ctx: Context, config: Config, policy: SkillVisibilit
     return { ...decision, messages: [...decision.messages, ...injections] }
   })
 
-  // Register after the tool so reverse teardown removes guidance first. The listener shares the
-  // tool's registration scope: every Agent under it receives the catalog, including one whose
-  // scope restricts or shadows the tool.
   ctx.on('agent/pre-step', async (
     { agent, signal },
     next,
@@ -258,12 +266,15 @@ export function applySkills(ctx: Context, config: Config, policy: SkillVisibilit
     const decision = await next()
     if (decision.kind === 'reject') return decision
     signal.throwIfAborted()
+    if (policy.beforeCatalog !== undefined) await policy.beforeCatalog(agent)
+    signal.throwIfAborted()
     const lookup = await lookupFor(agent, signal)
     const snapshot = await ctx.skills.snapshot(lookup)
     signal.throwIfAborted()
     const skills: SkillSummary[] = []
     for (const skill of snapshot.skills) {
-      if (!isModelInvocable(skill) || excluded(skill.name) || !usable(lookup, skill)) continue
+      if (!isModelInvocable(skill) || excluded(agent, skill.name) || !usable(lookup, skill)) continue
+      if (policy.inlined?.(agent, skill.name) === true) continue
       if (!(await policy.visible(agent, skill))) continue
       skills.push(skill)
     }
@@ -272,7 +283,8 @@ export function applySkills(ctx: Context, config: Config, policy: SkillVisibilit
     const digest = digestCatalogEntries(entries, incomplete)
     const history = catalogHistory(agent)
     const existing = catalogMessage(decision.messages)
-    if (history.visibleDigest === digest) {
+    // With Layer 0 pinned baseline on surface, unchanged catalogs emit 0 re-injection after compaction.
+    if (history.lastVisible?.digest === digest) {
       return existing === undefined
         ? decision
         : { ...decision, messages: decision.messages.filter(message => message.id !== existing.message.id) }
@@ -283,8 +295,8 @@ export function applySkills(ctx: Context, config: Config, policy: SkillVisibilit
         ? decision
         : { ...decision, messages: decision.messages.filter(message => message.id !== existing.message.id) }
     }
-    const catalog = history.published
-      ? renderCatalogUpdate(entries, incomplete, compactCatalog)
+    const catalog = history.lastVisible !== undefined
+      ? renderCatalogDelta(history.lastVisible.entries, entries, incomplete, compactCatalog)
       : renderCatalogMessage(entries, incomplete, compactCatalog)
     return {
       ...decision,
@@ -295,7 +307,7 @@ export function applySkills(ctx: Context, config: Config, policy: SkillVisibilit
   })
 }
 
-function renderCatalogMessage(
+export function renderCatalogMessage(
   entries: SkillCatalogSource['entries'],
   incomplete: boolean,
   compact = false,
@@ -330,37 +342,52 @@ function renderCatalogMessage(
   })
 }
 
-function renderCatalogUpdate(
-  entries: SkillCatalogSource['entries'],
+/**
+ * Render a compact incremental delta (`+ Added` / `- Removed` / `~ Updated`) against the last visible catalog.
+ * `source.entries` keeps the full current snapshot for UI consumers and subsequent diffs.
+ */
+export function renderCatalogDelta(
+  previous: readonly CatalogEntry[],
+  current: readonly CatalogEntry[],
   incomplete: boolean,
   compact = false,
 ): UserMessage {
-  const availability = entries.length === 0
+  const diff = diffCatalogEntries(previous, current)
+  const deltaLines: string[] = []
+  for (const entry of diff.added) {
+    const desc = escapeText(entry.description)
+    deltaLines.push(compact
+      ? (desc === '' ? `+ ${entry.name}` : `+ ${entry.name}: ${desc}`)
+      : `+ \`${entry.name}\`: ${desc}`)
+  }
+  for (const removedName of diff.removed) {
+    deltaLines.push(compact ? `- ${removedName}` : `- \`${removedName}\``)
+  }
+  for (const entry of diff.updated) {
+    const desc = escapeText(entry.description)
+    deltaLines.push(compact
+      ? (desc === '' ? `~ ${entry.name}` : `~ ${entry.name}: ${desc}`)
+      : `~ \`${entry.name}\`: ${desc}`)
+  }
+  const bodyLines = deltaLines.length > 0
     ? [
-      incomplete
-        ? 'No skills could be confirmed in this discovery attempt. Do not use names from earlier skill catalogs.'
-        : 'No skills are currently available through the `skill` tool. Do not use names from earlier skill catalogs.',
-      'A user may still invoke a skill directly; its <skill_content> block then appears in this conversation. Follow it, and do not call the `skill` tool for it.',
+      'Skill catalog delta (+ Added / - Removed / ~ Updated). Unmentioned skills from the earlier catalog remain unchanged:',
+      '<available_skills_delta>',
+      ...deltaLines,
+      '</available_skills_delta>',
     ]
     : [
-      'Use only names in this replacement catalog. If the user names a listed skill, or the task clearly matches its description, call the `skill` tool with the exact name before acting.',
-      'A user may also invoke a skill directly; its <skill_content> block then appears in this conversation. Follow it, and do not call the `skill` tool again for that skill.',
+      incomplete
+        ? incompleteCatalogNotice()
+        : 'Skill discovery completed; available skills are unchanged from the earlier catalog.',
     ]
   return createUserMessage({
     content: [{
       type: 'text',
       text: [
         '<system-reminder>',
-        incomplete
-          ? 'Skill discovery is incomplete. This catalog of currently available skills replaces every earlier available-skills list in this session:'
-          : 'The available skill catalog changed. This complete catalog replaces every earlier available-skills list in this session:',
-        '',
-        '<available_skills>',
-        ...renderCatalogEntries(entries, compact),
-        '</available_skills>',
-        '',
-        ...incomplete ? [incompleteCatalogNotice(), ''] : [],
-        ...availability,
+        ...bodyLines,
+        ...(deltaLines.length > 0 && incomplete ? ['', incompleteCatalogNotice()] : []),
         '</system-reminder>',
       ].join('\n'),
     }],
@@ -368,22 +395,17 @@ function renderCatalogUpdate(
       kind: 'skill-catalog',
       form: 'catalog',
       update: true,
-      entries,
+      delta: true,
+      entries: current,
       ...incomplete ? { incomplete: true } : {},
     },
   })
 }
 
 function incompleteCatalogNotice(): string {
-  return 'Some skills could not be checked. Only confirmed skills are listed; a lower-priority definition of the same name may be selected when a preferred source is unavailable. Discovery will be retried on the next request.'
+  return 'Some skill sources could not be read, so additional skills may be unavailable. Discovery will be retried on the next request.'
 }
 
-/**
- * Model-facing catalog lines, projected from the same entries the source records.
- * The pseudo-XML escaping belongs to this frame, not to the published fact, so it
- * is applied here and never stored. Names are `isSkillName`-validated and carry
- * no escapable character.
- */
 function renderCatalogEntries(entries: SkillCatalogSource['entries'], compact = false): string[] {
   if (!compact) return entries.map(entry => `- \`${entry.name}\`: ${escapeText(entry.description)}`)
   return entries.map((entry) => {
@@ -392,13 +414,7 @@ function renderCatalogEntries(entries: SkillCatalogSource['entries'], compact = 
   })
 }
 
-/**
- * Catalog identity includes durable entries and completeness so recovery clears
- * a discovery warning even when the entries are unchanged.
- */
-function digestCatalogEntries(entries: SkillCatalogSource['entries'], incomplete = false): string {
-  // JSON per entry rather than a separator character: every separator is itself
-  // a legal description character, so only quoting makes the boundary exact.
+export function digestCatalogEntries(entries: SkillCatalogSource['entries'], incomplete = false): string {
   const canonical = entries.map(entry => JSON.stringify([entry.name, entry.description])).join('\n')
   return createHash('sha256')
     .update(incomplete ? 'incomplete\n' : '')
@@ -406,31 +422,26 @@ function digestCatalogEntries(entries: SkillCatalogSource['entries'], incomplete
     .digest('hex')
 }
 
-/**
- * Entries of one durable catalog message, or undefined when the record is not a
- * usable catalog.
- *
- * `agent.session.snapshotEvents()` may contain a resumed, forked, or externally written seed,
- * and seed validation only guarantees a source object with a non-empty `kind`;
- * no per-kind field is checked there. An unreadable record is therefore treated
- * as "not this plugin's catalog" — the posture the replaced content digest had —
- * rather than throwing inside the step listener, which would fail every
- * subsequent turn of that session.
- */
 function readCatalogEntries(source: unknown): SkillCatalogSource['entries'] | undefined {
   const entries = (source as { entries?: unknown }).entries
   if (!Array.isArray(entries)) return undefined
   const readable: { name: string; description: string }[] = []
   for (const entry of entries as readonly unknown[]) {
     if (typeof entry !== 'object' || entry === null) return undefined
-    const { name, description } = entry as { name?: unknown; description?: unknown }
-    if (typeof name !== 'string' || name === '' || typeof description !== 'string') return undefined
-    readable.push({ name, description })
+    const { name: entryName, description } = entry as { name?: unknown; description?: unknown }
+    if (typeof entryName !== 'string' || entryName === '' || typeof description !== 'string') return undefined
+    readable.push({ name: entryName, description })
   }
   return readable
 }
 
-function catalogHistory(agent: Agent): { visibleDigest?: string; published: boolean } {
+interface VisibleCatalogSnapshot {
+  readonly digest: string
+  readonly entries: SkillCatalogSource['entries']
+  readonly incomplete: boolean
+}
+
+export function catalogHistory(agent: Agent): { lastVisible?: VisibleCatalogSnapshot; published: boolean } {
   const visible = new Set(agent.session.surface.nodes)
   let published = false
   for (let index = agent.session.seq - 1; index >= 0; index -= 1) {
@@ -442,9 +453,12 @@ function catalogHistory(agent: Agent): { visibleDigest?: string; published: bool
     if (event.type !== 'user/message' || event.data.source.kind !== 'skill-catalog') continue
     const entries = readCatalogEntries(event.data.source)
     if (entries === undefined) continue
-    const digest = digestCatalogEntries(entries, event.data.source.incomplete === true)
+    const incomplete = event.data.source.incomplete === true
+    const digest = digestCatalogEntries(entries, incomplete)
     published = true
-    if (visible.has(event.seq)) return { visibleDigest: digest, published }
+    if (visible.has(event.seq)) {
+      return { lastVisible: { digest, entries, incomplete }, published }
+    }
   }
   return { published }
 }
@@ -465,28 +479,14 @@ function catalogDescription(value: string, maxLength: number): string {
   return normalized.length <= maxLength ? normalized : `${normalized.slice(0, maxLength - 3)}...`
 }
 
-function assertPositiveInteger(name: string, value: number, minimum = 1): void {
+function assertPositiveInteger(label: string, value: number, minimum = 1): void {
   if (!Number.isInteger(value) || value < minimum) {
-    throw new Error(`tool-skill: ${name} must be an integer greater than or equal to ${minimum}`)
+    throw new Error(`tool-skill: ${label} must be an integer greater than or equal to ${minimum}`)
   }
 }
 
-/**
- * A whitespace-bounded `/name` token (the public skill-name grammar) anywhere
- * in the text — the same word-boundary shape the transcript chip decoration
- * uses, so a gesture reads as one wherever it sits in the sentence. A second
- * `/` or any non-boundary character breaks the match, which keeps file paths
- * (`/usr/bin`) and fractions (`5/8`) out.
- */
 const SKILL_GESTURE = /(^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g
 
-/**
- * `/name` gesture tokens from the claimed user messages, deduplicated in
- * first-seen order. Every text block of direct user input is scanned; no
- * other source can forge a gesture.
- * @param messages - the step's claimed batch.
- * @returns candidate skill names, unvalidated against the registry.
- */
 function invokedSkillNames(messages: readonly UserMessage[]): string[] {
   const names: string[] = []
   for (const message of messages) {
@@ -494,8 +494,8 @@ function invokedSkillNames(messages: readonly UserMessage[]): string[] {
     for (const block of message.content) {
       if (block.type !== 'text') continue
       for (const match of block.text.matchAll(SKILL_GESTURE)) {
-        const name = match[2]
-        if (name !== undefined && !names.includes(name)) names.push(name)
+        const matchedName = match[2]
+        if (matchedName !== undefined && !names.includes(matchedName)) names.push(matchedName)
       }
     }
   }

@@ -5,7 +5,7 @@ import os from 'node:os'
 import { readJson, writeJsonAtomic, writeTextAtomic, ensureDir, nowIso, addTask, updateTask, addOutput } from './state.mjs'
 import { runPool } from './llm.mjs'
 
-export const DRAWING_PARALLEL = 10
+export const DRAWING_PARALLEL = 2
 export const DRAWING_ASPECTS = [
   { id: 'prompt', name: '提示词与构图', focus: '提示词结构、风格关键词、负面约束、构图/镜头/光照描述里可复用的写法' },
   { id: 'params', name: '模型与参数', focus: '模型/尺寸/种子/步数/参考图等参数选择与组合' },
@@ -176,8 +176,9 @@ function slug(s) { return String(s || '').trim().toLowerCase().replace(/[^a-z0-9
 export async function runDrawingLine({ store, llm, config = {}, stateDir, runDir, signal = null, log = () => {}, now = new Date() }) {
   const home = config.home || os.homedir()
   const line = store.data.lines.drawing
-  line.status = 'running'; line.startedAt = nowIso(); line.poolSize = DRAWING_PARALLEL; line.message = '扫描今日绘图…'; store.touch()
-  const stats = { discovered: 0, eligible: 0, gateSkipped: 0, workers: 0, callsPlanned: DRAWING_PARALLEL, callsDone: 0, callsFailed: 0, skillsCreated: 0, skillsStaged: 0, skillsDuplicate: 0, skillsInvalid: 0, toolchainIdeas: 0, dshBugs: 0, otherIssues: 0 }
+  const parallel = Math.max(1, Number(config.drawingParallel ?? DRAWING_PARALLEL))
+  line.status = 'running'; line.startedAt = nowIso(); line.poolSize = parallel; line.message = '扫描今日绘图…'; store.touch()
+  const stats = { discovered: 0, eligible: 0, gateSkipped: 0, workers: 0, callsPlanned: DRAWING_ASPECTS.length, callsDone: 0, callsFailed: 0, skillsCreated: 0, skillsStaged: 0, skillsDuplicate: 0, skillsInvalid: 0, toolchainIdeas: 0, dshBugs: 0, otherIssues: 0 }
   try {
     const found = discoverDrawings({ config, home, now })
     stats.discovered = found.items.length
@@ -200,12 +201,12 @@ export async function runDrawingLine({ store, llm, config = {}, stateDir, runDir
     }
     const poolItems = assessed.requireMeta ? assessed.eligible : found.items
     const tasks = DRAWING_ASPECTS.map((a, i) => addTask(store, { id: 'draw-' + String(i + 1).padStart(2, '0'), line: 'drawing', kind: 'drawing-analyze', title: '绘图分析·' + a.name, status: 'queued', detail: poolItems.length + ' 个产物 · ' + a.id }))
-    line.message = '今日绘图 ' + found.items.length + ' 个（带元数据 ' + stats.eligible + ' 个）；10 路并行分析中'
+    line.message = '今日绘图 ' + found.items.length + ' 个（带元数据 ' + stats.eligible + ' 个）；' + parallel + ' 路并行分析中'
     store.touch()
-    // 恰好 10 个 worker：每个视角一个，不多不少；并发上限 10。
+    // 10 个分析视角，并发上限受 config.drawingParallel 约束（默认 ≤2，走 auto-bg）。
     const results = await runPool({
       items: DRAWING_ASPECTS,
-      concurrency: DRAWING_PARALLEL,
+      concurrency: parallel,
       signal,
       worker: async (aspect, i) => {
         const task = tasks[i]

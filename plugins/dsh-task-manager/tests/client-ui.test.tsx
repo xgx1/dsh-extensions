@@ -2054,3 +2054,197 @@ describe('Task attachment picker document-level paste', () => {
     expect(xhr.requests).toHaveLength(1)
   })
 })
+
+describe('Schema v3 unified 3-view UI, mode capsule, pending decisions & acceptance workbench', () => {
+  it('renders master bar, cycles 3-state mode capsule, switches scoped reader font, resolves pending decisions, and runs 4-slot acceptance + worktree merge', async () => {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = []
+    let curMode = {
+      mode: 'auto_by_time',
+      effectiveMode: 'manual',
+      label: '自动时段(人工)',
+      workStartHour: 8,
+      workEndHour: 20,
+      acceptanceSlots: [7, 11, 14, 19],
+      autoTsEnabled: false,
+      nextScheduleChangeHour: 20,
+      nextAcceptanceSlot: 11,
+      updatedAt: 100,
+      updatedBy: 'system',
+    }
+    const baseState = {
+      schemaVersion: 3,
+      systemMode: curMode,
+      pendingDecisions: [
+        {
+          id: 'pd-1',
+          project: '/p/demo',
+          taskId: 't-1',
+          question: '缓存过期用 5 分钟还是 15 分钟？',
+          purpose: '平衡接口新鲜度与命中率',
+          recommendedDefault: '5 分钟',
+          riskLevel: 'low',
+          status: 'auto_applied',
+          autoApplied: true,
+          createdAt: 100,
+        },
+      ],
+      acceptanceBatches: [],
+      ownerSessions: [
+        {
+          project: '/p/demo',
+          sessionId: 'owner-1',
+          cwd: '/p/demo',
+          rolloverCount: 1,
+          contextTokens: 1000,
+          inFlightSubagents: 0,
+          updatedAt: 100,
+        },
+      ],
+      tasks: [
+        {
+          id: 't-1',
+          displayCode: 'TASK-001',
+          requirementId: 'req-001',
+          title: '实现三视图任务台',
+          content: '详细说明',
+          status: 'paused',
+          workflowStage: 'paused',
+          project: '/p/demo',
+          directory: '/p/demo',
+          runMode: 'cwd',
+          pauseSource: 'engine',
+          pauseReason: '需要确认安全门',
+          stuckAlert: {
+            id: 'stk-1',
+            whyStuck: '缺少远端 API 凭据',
+            problemPurpose: '拉取生产监控指标',
+            decisionOptions: ['等待填入 Token', '降级使用本地模拟数据'],
+            recommendedChoice: '等待填入 Token',
+            createdAt: 100,
+            resolved: false,
+          },
+          needsReview: false,
+          acknowledged: false,
+          autoRetries: 0,
+          questions: [],
+          createdAt: 100,
+          updatedAt: 200,
+        },
+        {
+          id: 't-wt',
+          displayCode: 'TASK-002',
+          requirementId: 'req-001',
+          title: '并发隔离分支任务',
+          content: 'worktree 开发',
+          status: 'done',
+          workflowStage: 'verified_unmerged',
+          project: '/p/demo',
+          directory: '/p/demo',
+          runMode: 'worktree',
+          worktreeBranch: 'task/demo2',
+          verifiedUnmerged: true,
+          needsReview: false,
+          acknowledged: false,
+          autoRetries: 0,
+          questions: [],
+          createdAt: 100,
+          updatedAt: 200,
+        },
+      ],
+      projects: [{ project: '/p/demo', total: 2, running: 0, waiting: 0, unreadDone: 1 }],
+      console: { projects: {} },
+      graphs: [],
+      timeline: {},
+      routing: { aiAutoSelect: true, escalationLadder: [] },
+      availableModels: [],
+      routingWarnings: [],
+    }
+
+    const savedFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : undefined
+      calls.push({ url, method, body: parsedBody })
+      if (url.endsWith('/state')) {
+        return new Response(JSON.stringify({ ...baseState, systemMode: curMode }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/context')) {
+        return new Response(JSON.stringify({ defaultDirectory: '/p/demo', workspaces: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/mode') && method === 'POST') {
+        curMode = { ...curMode, mode: 'locked_manual', effectiveMode: 'manual', label: '锁定人工' }
+        return new Response(JSON.stringify(curMode), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/decisions') && method === 'POST') {
+        return new Response(JSON.stringify({ ok: true, resolved: [], wokenProjects: ['/p/demo'] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/worktree/merge-preview')) {
+        return new Response(JSON.stringify({
+          taskId: 't-wt', project: '/p/demo', branch: 'task/demo2', targetBranch: 'main',
+          canMergeCleanly: true, conflicts: [], diffStat: ' 1 file changed, 10 insertions(+)', commits: ['abc feat'],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/worktree/merge')) {
+        return new Response(JSON.stringify({
+          ok: true, taskId: 't-wt', branch: 'task/demo2', targetBranch: 'main',
+          mergeCommit: 'deadbeef', worktreeRemoved: true, branchDeleted: true, message: '已合入并清理',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/acceptance/batch')) {
+        return new Response(JSON.stringify({ ok: true, batches: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+
+    const env = installDomEnv()
+    cleanups.push(env.restore)
+    try {
+      const container = env.doc.createElement('div')
+      env.doc.body.appendChild(container)
+      const root = createRoot(container as unknown as HTMLElement)
+      await act(async () => { root.render(<TaskPanel localeId="zh" />) })
+      await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+
+      // 1. Master bar + mode capsule + stuck alert + pause source banner + pending decisions table
+      const capsule = container.querySelector('button[data-mode-capsule]')!
+      expect(capsule).not.toBeNull()
+      expect(container.querySelector('[data-pending-decisions-table]')).not.toBeNull()
+      expect(container.querySelector('[data-stuck-alert]')).not.toBeNull()
+      expect(container.querySelector('[data-pause-audit-banner]')).not.toBeNull()
+
+      // Cycle mode via capsule click
+      await clickNode(capsule)
+      expect(calls.some((c) => c.url.endsWith('/mode') && (c.body as { action?: string })?.action === 'cycle')).toBe(true)
+
+      // Scoped reader font size switch to 20px (t-ui-font20)
+      await clickNode(container.querySelector('button[data-reader-font-size="20"]')!)
+      expect(container.querySelector('.dsh-taskm-root')!.getAttribute('data-reader-font')).toBe('20')
+
+      // Confirm all pending decisions -> POST /decisions
+      await clickNode(container.querySelector('button[data-decisions-confirm-all]')!)
+      expect(calls.some((c) => c.url.endsWith('/decisions') && c.method === 'POST')).toBe(true)
+
+      // 2. Switch to 3rd view: Acceptance & Worktree Merge Workbench
+      await clickNode(container.querySelector('button[data-view-switch="acceptance"]')!)
+      expect(container.querySelector('[data-acceptance-workbench]')).not.toBeNull()
+      expect(container.querySelector('[data-worktree-merge-section]')).not.toBeNull()
+
+      // Trigger batch acceptance
+      await clickNode(container.querySelector('button[data-trigger-batch-acceptance]')!)
+      expect(calls.some((c) => c.url.endsWith('/acceptance/batch'))).toBe(true)
+
+      // Preview worktree merge conflicts & diff
+      await clickNode(container.querySelector('button[data-wt-preview="t-wt"]')!)
+      expect(container.querySelector('[data-wt-preview-result="t-wt"]')).not.toBeNull()
+
+      // Human one-click merge & cleanup
+      await clickNode(container.querySelector('button[data-wt-merge="t-wt"]')!)
+      expect(calls.some((c) => c.url.endsWith('/worktree/merge'))).toBe(true)
+
+      await act(async () => { root.unmount() })
+    } finally {
+      globalThis.fetch = savedFetch
+    }
+  })
+})

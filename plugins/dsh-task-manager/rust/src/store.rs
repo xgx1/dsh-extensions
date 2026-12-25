@@ -12,11 +12,13 @@
 //! (`docs`) are dropped cleanly so old tasks are wiped per ADR-0017.
 
 use crate::models::{
-    ConsoleState, ErrorCode, ManagerEntry, ModelRoutingConfig, OrchestratorError, ProjectGraph,
-    Result, SidebarDoneState, TaskRecord, now_ms,
+    AcceptanceBatchRecord, AutoDecision, ConsoleState, DocFingerprint, ErrorCode, ManagerEntry,
+    ModelRoutingConfig, OrchestratorError, OwnerSessionRecord, PendingDecision, ProjectGraph,
+    RequirementGroup, Result, SidebarDoneState, Status, SystemModeKind, SystemModeState,
+    TaskEvidence, TaskRecord, TaskWorkflowStage, now_ms,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::collections::BTreeMap;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
@@ -27,6 +29,9 @@ const DB_FILE: &str = "task-manager.db";
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 const MODEL_ROUTING_KEY: &str = "model_routing";
 const SCHEMA_VERSION_V2: &str = "2";
+const SCHEMA_VERSION_V3: &str = "3";
+pub const LEGACY_REQUIREMENT_ID: &str = "req-000";
+pub const LEGACY_REQUIREMENT_CODE: &str = "REQ-000";
 
 const PRAGMAS: &str = "\
 PRAGMA journal_mode = WAL;
@@ -75,6 +80,113 @@ CREATE TABLE IF NOT EXISTS project_graphs (
 ) STRICT;
 ";
 
+const DDL_V3_EXTENSIONS: &str = "CREATE TABLE IF NOT EXISTS requirements (
+  id TEXT NOT NULL,
+  project TEXT NOT NULL,
+  display_code TEXT NOT NULL,
+  title TEXT NOT NULL,
+  collapsed INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  PRIMARY KEY (project, id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_requirements_project_code ON requirements(project, display_code);
+
+CREATE TABLE IF NOT EXISTS task_evidence (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  project TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  exit_code INTEGER,
+  created_at INTEGER NOT NULL,
+  body TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_task_evidence_task ON task_evidence(task_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS doc_fingerprints (
+  id TEXT PRIMARY KEY,
+  project TEXT NOT NULL,
+  doc_path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  locked_by_task_id TEXT,
+  UNIQUE(project, doc_path)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS pending_decisions (
+  id TEXT PRIMARY KEY,
+  project TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  risk_level TEXT NOT NULL,
+  status TEXT NOT NULL,
+  auto_applied INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER,
+  body TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_pending_decisions_project_status ON pending_decisions(project, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS system_mode (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  mode TEXT NOT NULL,
+  work_start_hour INTEGER NOT NULL,
+  work_end_hour INTEGER NOT NULL,
+  acceptance_slots TEXT NOT NULL,
+  auto_ts_enabled INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS decisions_audit (
+  id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  project TEXT,
+  task_id TEXT,
+  gate_id TEXT,
+  action TEXT NOT NULL,
+  source TEXT NOT NULL,
+  safety_level TEXT NOT NULL,
+  body TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_decisions_audit_at ON decisions_audit(at DESC);
+CREATE INDEX IF NOT EXISTS idx_decisions_audit_task ON decisions_audit(task_id);
+
+CREATE TABLE IF NOT EXISTS acceptance_batches (
+  id TEXT PRIMARY KEY,
+  slot_hour INTEGER NOT NULL,
+  project TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  status TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  body TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_acceptance_batches_started ON acceptance_batches(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS owner_sessions (
+  project TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  rollover_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  body TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS trg_tasks_locked_done_immutable
+BEFORE UPDATE ON tasks
+WHEN OLD.locked_done = 1 AND (NEW.status != 'done' OR NEW.locked_done != 1)
+BEGIN
+  SELECT RAISE(ABORT, 'task is locked_done and immutable; create a rework_of task instead');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_task_evidence_no_update
+BEFORE UPDATE ON task_evidence
+BEGIN
+  SELECT RAISE(ABORT, 'task_evidence is append-only and immutable');
+END;
+";
+
 pub struct Store {
     state_dir: PathBuf,
     conn: Mutex<Connection>,
@@ -102,7 +214,7 @@ impl Store {
         })?;
         conn.execute_batch(PRAGMAS)
             .map_err(|e| db_err("apply pragmas", e))?;
-        init_v2_schema(&mut conn)?;
+        init_v3_schema(&mut conn, &db_path)?;
         Ok(Self {
             state_dir: canonical_dir,
             conn: Mutex::new(conn),
@@ -162,26 +274,63 @@ impl Store {
     }
 
     pub fn upsert_task(&self, task: &TaskRecord) -> Result<()> {
-        let body = serde_json::to_string(task).map_err(|e| {
-            OrchestratorError::new(ErrorCode::InternalError, format!("serialize task: {e}"))
-        })?;
+        let mut task_to_save = task.clone();
+        if task_to_save.legacy_id.is_none() {
+            task_to_save.legacy_id = Some(task_to_save.id.clone());
+        }
         let mut conn = self.lock_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| db_err("begin upsert_task", e))?;
+        if task_to_save.display_code.is_none() {
+            let existing_code: Option<String> = tx
+                .query_row(
+                    "SELECT display_code FROM tasks WHERE id = ?1",
+                    params![task_to_save.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| db_err("read existing display_code", e))?
+                .flatten();
+            task_to_save.display_code = Some(match existing_code {
+                Some(c) if !c.is_empty() => c,
+                _ => alloc_display_code_tx(&tx, "TASK")?,
+            });
+        }
+        let body = serde_json::to_string(&task_to_save).map_err(|e| {
+            OrchestratorError::new(ErrorCode::InternalError, format!("serialize task: {e}"))
+        })?;
         tx.execute(
-            "INSERT INTO tasks (id, project, status, updated_at, body) VALUES (?1, ?2, ?3, ?4, ?5) \
+            "INSERT INTO tasks (id, project, status, updated_at, body, display_code, legacy_id, requirement_id, locked_done) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
              ON CONFLICT(id) DO UPDATE SET project = excluded.project, status = excluded.status, \
-             updated_at = excluded.updated_at, body = excluded.body",
+             updated_at = excluded.updated_at, body = excluded.body, \
+             display_code = COALESCE(excluded.display_code, tasks.display_code), \
+             legacy_id = COALESCE(excluded.legacy_id, tasks.legacy_id), \
+             requirement_id = excluded.requirement_id, \
+             locked_done = excluded.locked_done",
             params![
-                task.id,
-                task.project,
-                task.status.as_str(),
-                task.updated_at,
-                body
+                task_to_save.id,
+                task_to_save.project,
+                task_to_save.status.as_str(),
+                task_to_save.updated_at,
+                body,
+                task_to_save.display_code,
+                task_to_save.legacy_id,
+                task_to_save.requirement_id,
+                i64::from(task_to_save.locked_done),
             ],
         )
-        .map_err(|e| db_err("upsert_task", e))?;
+        .map_err(|e| {
+            if e.to_string().contains("locked_done") {
+                OrchestratorError::new(
+                    ErrorCode::LockedDone,
+                    "task is locked_done and immutable; create a rework_of task instead",
+                )
+            } else {
+                db_err("upsert_task", e)
+            }
+        })?;
         tx.commit().map_err(|e| db_err("commit upsert_task", e))
     }
 
@@ -210,22 +359,46 @@ impl Store {
         let mut task: TaskRecord = serde_json::from_str(&raw).map_err(|e| {
             OrchestratorError::new(ErrorCode::InternalError, format!("corrupt task row: {e}"))
         })?;
+        let was_locked_done = task.locked_done;
         f(&mut task)?;
+        if was_locked_done && (!task.locked_done || task.status != Status::Done) {
+            return Err(OrchestratorError::new(
+                ErrorCode::LockedDone,
+                format!(
+                    "task {} is locked_done after human approval and cannot be reopened; create a rework_of task instead",
+                    task.display_code.as_deref().unwrap_or(&task.id)
+                ),
+            ));
+        }
         task.updated_at = now_ms();
         let body = serde_json::to_string(&task).map_err(|e| {
             OrchestratorError::new(ErrorCode::InternalError, format!("serialize task: {e}"))
         })?;
         tx.execute(
-            "UPDATE tasks SET project = ?2, status = ?3, updated_at = ?4, body = ?5 WHERE id = ?1",
+            "UPDATE tasks SET project = ?2, status = ?3, updated_at = ?4, body = ?5, \
+             display_code = ?6, legacy_id = ?7, requirement_id = ?8, locked_done = ?9 WHERE id = ?1",
             params![
                 task.id,
                 task.project,
                 task.status.as_str(),
                 task.updated_at,
-                body
+                body,
+                task.display_code,
+                task.legacy_id,
+                task.requirement_id,
+                i64::from(task.locked_done),
             ],
         )
-        .map_err(|e| db_err("update mutate_task", e))?;
+        .map_err(|e| {
+            if e.to_string().contains("locked_done") {
+                OrchestratorError::new(
+                    ErrorCode::LockedDone,
+                    "task is locked_done and immutable; create a rework_of task instead",
+                )
+            } else {
+                db_err("update mutate_task", e)
+            }
+        })?;
         tx.commit().map_err(|e| db_err("commit mutate_task", e))?;
         Ok(task)
     }
@@ -520,13 +693,710 @@ impl Store {
             .map_err(|e| db_err("mark_trigger_seen", e))?;
         Ok(n > 0)
     }
+
+    // --- Schema v3: Display Codes, Requirements, Evidence, Doc Fingerprints, Pending Decisions, System Mode, Audits, Batches, Owner Sessions ---
+
+    pub fn schema_version(&self) -> Result<String> {
+        let conn = self.lock_conn();
+        let v: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![SCHEMA_VERSION_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| db_err("read schema_version", e))?;
+        Ok(v.unwrap_or_else(|| SCHEMA_VERSION_V3.into()))
+    }
+
+    pub fn next_display_code(&self, prefix: &str) -> Result<String> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err("begin next_display_code", e))?;
+        let code = alloc_display_code_tx(&tx, prefix)?;
+        tx.commit()
+            .map_err(|e| db_err("commit next_display_code", e))?;
+        Ok(code)
+    }
+
+    pub fn upsert_requirement(&self, req: &RequirementGroup) -> Result<()> {
+        let body = serde_json::to_string(req).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize requirement: {e}"),
+            )
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO requirements (id, project, display_code, title, collapsed, archived, updated_at, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(project, id) DO UPDATE SET display_code = excluded.display_code, title = excluded.title, \
+             collapsed = excluded.collapsed, archived = excluded.archived, updated_at = excluded.updated_at, body = excluded.body",
+            params![
+                req.id,
+                req.project,
+                req.display_code,
+                req.title,
+                i64::from(req.collapsed),
+                i64::from(req.archived),
+                req.updated_at,
+                body,
+            ],
+        )
+        .map_err(|e| db_err("upsert_requirement", e))?;
+        Ok(())
+    }
+
+    pub fn list_requirements(&self, project: Option<&str>) -> Result<Vec<RequirementGroup>> {
+        let conn = self.lock_conn();
+        let mut out = Vec::new();
+        if let Some(proj) = project {
+            let mut stmt = conn
+                .prepare("SELECT body FROM requirements WHERE project = ?1 ORDER BY display_code ASC, id ASC")
+                .map_err(|e| db_err("prepare list_requirements", e))?;
+            let rows = stmt
+                .query_map(params![proj], |r| r.get::<_, String>(0))
+                .map_err(|e| db_err("query list_requirements", e))?;
+            for row in rows {
+                let raw = row.map_err(|e| db_err("read requirement", e))?;
+                let item: RequirementGroup = serde_json::from_str(&raw).map_err(|e| {
+                    OrchestratorError::new(
+                        ErrorCode::InternalError,
+                        format!("corrupt requirement: {e}"),
+                    )
+                })?;
+                out.push(item);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT body FROM requirements ORDER BY project ASC, display_code ASC, id ASC",
+                )
+                .map_err(|e| db_err("prepare list_requirements_all", e))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| db_err("query list_requirements_all", e))?;
+            for row in rows {
+                let raw = row.map_err(|e| db_err("read requirement", e))?;
+                let item: RequirementGroup = serde_json::from_str(&raw).map_err(|e| {
+                    OrchestratorError::new(
+                        ErrorCode::InternalError,
+                        format!("corrupt requirement: {e}"),
+                    )
+                })?;
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn append_evidence(&self, ev: &TaskEvidence) -> Result<()> {
+        let body = serde_json::to_string(ev).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize task_evidence: {e}"),
+            )
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO task_evidence (id, task_id, project, kind, exit_code, created_at, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                ev.id,
+                ev.task_id,
+                ev.project,
+                ev.kind,
+                ev.exit_code,
+                ev.created_at,
+                body,
+            ],
+        )
+        .map_err(|e| db_err("append_evidence", e))?;
+        Ok(())
+    }
+
+    pub fn list_evidence(&self, task_id: &str) -> Result<Vec<TaskEvidence>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT body FROM task_evidence WHERE task_id = ?1 ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| db_err("prepare list_evidence", e))?;
+        let rows = stmt
+            .query_map(params![task_id], |r| r.get::<_, String>(0))
+            .map_err(|e| db_err("query list_evidence", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|e| db_err("read evidence", e))?;
+            let item: TaskEvidence = serde_json::from_str(&raw).map_err(|e| {
+                OrchestratorError::new(ErrorCode::InternalError, format!("corrupt evidence: {e}"))
+            })?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_doc_fingerprint(&self, fp: &DocFingerprint) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO doc_fingerprints (id, project, doc_path, sha256, updated_at, locked_by_task_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(project, doc_path) DO UPDATE SET sha256 = excluded.sha256, \
+             updated_at = excluded.updated_at, locked_by_task_id = excluded.locked_by_task_id",
+            params![
+                fp.id,
+                fp.project,
+                fp.doc_path,
+                fp.sha256,
+                fp.updated_at,
+                fp.locked_by_task_id,
+            ],
+        )
+        .map_err(|e| db_err("upsert_doc_fingerprint", e))?;
+        Ok(())
+    }
+
+    pub fn list_doc_fingerprints(&self, project: Option<&str>) -> Result<Vec<DocFingerprint>> {
+        let conn = self.lock_conn();
+        let mut out = Vec::new();
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DocFingerprint> {
+            Ok(DocFingerprint {
+                id: row.get(0)?,
+                project: row.get(1)?,
+                doc_path: row.get(2)?,
+                sha256: row.get(3)?,
+                updated_at: row.get(4)?,
+                locked_by_task_id: row.get(5)?,
+            })
+        };
+        if let Some(proj) = project {
+            let mut stmt = conn
+                .prepare("SELECT id, project, doc_path, sha256, updated_at, locked_by_task_id FROM doc_fingerprints WHERE project = ?1 ORDER BY doc_path ASC")
+                .map_err(|e| db_err("prepare list_doc_fingerprints", e))?;
+            let rows = stmt
+                .query_map(params![proj], map_row)
+                .map_err(|e| db_err("query list_doc_fingerprints", e))?;
+            for r in rows {
+                out.push(r.map_err(|e| db_err("read doc_fingerprint", e))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT id, project, doc_path, sha256, updated_at, locked_by_task_id FROM doc_fingerprints ORDER BY project ASC, doc_path ASC")
+                .map_err(|e| db_err("prepare list_doc_fingerprints_all", e))?;
+            let rows = stmt
+                .query_map([], map_row)
+                .map_err(|e| db_err("query list_doc_fingerprints_all", e))?;
+            for r in rows {
+                out.push(r.map_err(|e| db_err("read doc_fingerprint", e))?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_pending_decision(&self, item: &PendingDecision) -> Result<()> {
+        let body = serde_json::to_string(item).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize pending_decision: {e}"),
+            )
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO pending_decisions (id, project, task_id, risk_level, status, auto_applied, created_at, resolved_at, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT(id) DO UPDATE SET risk_level = excluded.risk_level, status = excluded.status, \
+             auto_applied = excluded.auto_applied, resolved_at = excluded.resolved_at, body = excluded.body",
+            params![
+                item.id,
+                item.project,
+                item.task_id,
+                item.risk_level.as_str(),
+                item.status.as_str(),
+                i64::from(item.auto_applied),
+                item.created_at,
+                item.resolved_at,
+                body,
+            ],
+        )
+        .map_err(|e| db_err("upsert_pending_decision", e))?;
+        Ok(())
+    }
+
+    pub fn get_pending_decision(&self, id: &str) -> Result<Option<PendingDecision>> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT body FROM pending_decisions WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| db_err("get_pending_decision", e))?;
+        match raw {
+            Some(s) => serde_json::from_str(&s).map(Some).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt pending_decision: {e}"),
+                )
+            }),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_pending_decisions(
+        &self,
+        project: Option<&str>,
+        only_unresolved: bool,
+    ) -> Result<Vec<PendingDecision>> {
+        let conn = self.lock_conn();
+        let mut out = Vec::new();
+        let sql = match (project.is_some(), only_unresolved) {
+            (true, true) => {
+                "SELECT body FROM pending_decisions WHERE project = ?1 AND status IN ('pending', 'auto_applied') ORDER BY created_at DESC"
+            }
+            (true, false) => {
+                "SELECT body FROM pending_decisions WHERE project = ?1 ORDER BY created_at DESC"
+            }
+            (false, true) => {
+                "SELECT body FROM pending_decisions WHERE status IN ('pending', 'auto_applied') ORDER BY created_at DESC"
+            }
+            (false, false) => "SELECT body FROM pending_decisions ORDER BY created_at DESC",
+        };
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| db_err("prepare list_pending_decisions", e))?;
+        let mut parse_push = |raw: String| -> Result<()> {
+            let item: PendingDecision = serde_json::from_str(&raw).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt pending_decision: {e}"),
+                )
+            })?;
+            out.push(item);
+            Ok(())
+        };
+        if let Some(proj) = project {
+            let rows = stmt
+                .query_map(params![proj], |r| r.get::<_, String>(0))
+                .map_err(|e| db_err("query list_pending_decisions", e))?;
+            for r in rows {
+                parse_push(r.map_err(|e| db_err("read pending_decision", e))?)?;
+            }
+        } else {
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| db_err("query list_pending_decisions_all", e))?;
+            for r in rows {
+                parse_push(r.map_err(|e| db_err("read pending_decision", e))?)?;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load_system_mode(&self) -> Result<SystemModeState> {
+        let conn = self.lock_conn();
+        let row: Option<(String, i64, i64, String, i64, i64, String)> = conn
+            .query_row(
+                "SELECT mode, work_start_hour, work_end_hour, acceptance_slots, auto_ts_enabled, updated_at, updated_by FROM system_mode WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| db_err("load_system_mode", e))?;
+        let Some((mode_str, start_h, end_h, slots_json, auto_ts, updated_at, updated_by)) = row
+        else {
+            return Ok(SystemModeState::default());
+        };
+        let slots: Vec<u8> =
+            serde_json::from_str(&slots_json).unwrap_or_else(|_| vec![7, 11, 14, 19]);
+        Ok(SystemModeState {
+            mode: SystemModeKind::parse(&mode_str).unwrap_or(SystemModeKind::AutoByTime),
+            work_start_hour: start_h.clamp(0, 23) as u8,
+            work_end_hour: end_h.clamp(0, 23) as u8,
+            acceptance_slots: if slots.is_empty() {
+                vec![7, 11, 14, 19]
+            } else {
+                slots
+            },
+            auto_ts_enabled: auto_ts != 0,
+            updated_at,
+            updated_by,
+        })
+    }
+
+    pub fn save_system_mode(&self, state: &SystemModeState) -> Result<()> {
+        let slots_json = serde_json::to_string(&state.acceptance_slots).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize acceptance_slots: {e}"),
+            )
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO system_mode (id, mode, work_start_hour, work_end_hour, acceptance_slots, auto_ts_enabled, updated_at, updated_by) \
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(id) DO UPDATE SET mode = excluded.mode, work_start_hour = excluded.work_start_hour, \
+             work_end_hour = excluded.work_end_hour, acceptance_slots = excluded.acceptance_slots, \
+             auto_ts_enabled = excluded.auto_ts_enabled, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+            params![
+                state.mode.as_str(),
+                i64::from(state.work_start_hour),
+                i64::from(state.work_end_hour),
+                slots_json,
+                i64::from(state.auto_ts_enabled),
+                state.updated_at,
+                state.updated_by,
+            ],
+        )
+        .map_err(|e| db_err("save_system_mode", e))?;
+        Ok(())
+    }
+
+    pub fn append_decision_audit(&self, decision: &AutoDecision) -> Result<()> {
+        let body = serde_json::to_string(decision).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize decision audit: {e}"),
+            )
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO decisions_audit (id, at, project, task_id, gate_id, action, source, safety_level, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                decision.id,
+                decision.at,
+                decision.project,
+                decision.task_id,
+                decision.gate_id,
+                decision.action,
+                decision.source,
+                decision.safety_level.as_str(),
+                body,
+            ],
+        )
+        .map_err(|e| db_err("append_decision_audit", e))?;
+        Ok(())
+    }
+
+    pub fn list_decision_audits(&self, limit: usize) -> Result<Vec<AutoDecision>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT body FROM decisions_audit ORDER BY at DESC LIMIT ?1")
+            .map_err(|e| db_err("prepare list_decision_audits", e))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 500) as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| db_err("query list_decision_audits", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw = r.map_err(|e| db_err("read decision audit", e))?;
+            let item: AutoDecision = serde_json::from_str(&raw).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt decision audit: {e}"),
+                )
+            })?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_acceptance_batch(&self, batch: &AcceptanceBatchRecord) -> Result<()> {
+        let body = serde_json::to_string(batch).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize acceptance_batch: {e}"),
+            )
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO acceptance_batches (id, slot_hour, project, trigger, status, started_at, completed_at, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(id) DO UPDATE SET status = excluded.status, completed_at = excluded.completed_at, body = excluded.body",
+            params![
+                batch.id,
+                i64::from(batch.slot_hour),
+                batch.project,
+                batch.trigger,
+                batch.status,
+                batch.started_at,
+                batch.completed_at,
+                body,
+            ],
+        )
+        .map_err(|e| db_err("upsert_acceptance_batch", e))?;
+        Ok(())
+    }
+
+    pub fn get_acceptance_batch(&self, batch_id: &str) -> Result<Option<AcceptanceBatchRecord>> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT body FROM acceptance_batches WHERE id = ?1",
+                params![batch_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| db_err("get_acceptance_batch", e))?;
+        match raw {
+            Some(s) => serde_json::from_str(&s).map(Some).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt acceptance_batch: {e}"),
+                )
+            }),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_acceptance_batches(&self, limit: usize) -> Result<Vec<AcceptanceBatchRecord>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT body FROM acceptance_batches ORDER BY started_at DESC LIMIT ?1")
+            .map_err(|e| db_err("prepare list_acceptance_batches", e))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| db_err("query list_acceptance_batches", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw = r.map_err(|e| db_err("read acceptance_batch", e))?;
+            let item: AcceptanceBatchRecord = serde_json::from_str(&raw).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt acceptance_batch: {e}"),
+                )
+            })?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_owner_session(&self, owner: &OwnerSessionRecord) -> Result<()> {
+        let body = serde_json::to_string(owner).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize owner_session: {e}"),
+            )
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO owner_sessions (project, session_id, cwd, rollover_count, updated_at, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(project) DO UPDATE SET session_id = excluded.session_id, cwd = excluded.cwd, \
+             rollover_count = excluded.rollover_count, updated_at = excluded.updated_at, body = excluded.body",
+            params![
+                owner.project,
+                owner.session_id,
+                owner.cwd,
+                i64::from(owner.rollover_count),
+                owner.updated_at,
+                body,
+            ],
+        )
+        .map_err(|e| db_err("upsert_owner_session", e))?;
+        Ok(())
+    }
+
+    pub fn get_owner_session(&self, project: &str) -> Result<Option<OwnerSessionRecord>> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT body FROM owner_sessions WHERE project = ?1",
+                params![project],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| db_err("get_owner_session", e))?;
+        match raw {
+            Some(s) => serde_json::from_str(&s).map(Some).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt owner_session: {e}"),
+                )
+            }),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_owner_sessions(&self) -> Result<Vec<OwnerSessionRecord>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT body FROM owner_sessions ORDER BY updated_at DESC, project ASC")
+            .map_err(|e| db_err("prepare list_owner_sessions", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| db_err("query list_owner_sessions", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw = r.map_err(|e| db_err("read owner_session", e))?;
+            let item: OwnerSessionRecord = serde_json::from_str(&raw).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt owner_session: {e}"),
+                )
+            })?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn();
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| db_err("get_meta", e))
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| db_err("set_meta", e))?;
+        Ok(())
+    }
+
+    /// Resolve a task by either canonical id, display_code (e.g. TASK-001), or legacy_id.
+    pub fn find_task_any_id(&self, id_or_code: &str) -> Result<Option<TaskRecord>> {
+        let trimmed = id_or_code.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(direct) = self.get_task(trimmed)? {
+            return Ok(Some(direct));
+        }
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT body FROM tasks WHERE display_code = ?1 OR legacy_id = ?1 LIMIT 1",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| db_err("find_task_any_id", e))?;
+        match raw {
+            Some(s) => serde_json::from_str(&s).map(Some).map_err(|e| {
+                OrchestratorError::new(ErrorCode::InternalError, format!("corrupt task row: {e}"))
+            }),
+            None => Ok(None),
+        }
+    }
+
+    /// Delete all pending_decisions for a given status helper (unused outside tests).
+    pub fn count_pending_decisions(&self) -> Result<usize> {
+        let conn = self.lock_conn();
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pending_decisions WHERE status IN ('pending', 'auto_applied')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| db_err("count_pending_decisions", e))?;
+        Ok(cnt.max(0) as usize)
+    }
 }
 
-fn init_v2_schema(conn: &mut Connection) -> Result<()> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| db_err("begin schema init", e))?;
-    let has_meta: bool = tx
+fn alloc_display_code_tx(tx: &Transaction<'_>, prefix: &str) -> Result<String> {
+    let key = format!("display_seq_{}", prefix.to_ascii_lowercase());
+    let cur: u64 = tx
+        .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(|e| db_err("read display_seq", e))?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let next = cur + 1;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, next.to_string()],
+    )
+    .map_err(|e| db_err("write display_seq", e))?;
+    Ok(format!("{}-{:03}", prefix.to_ascii_uppercase(), next))
+}
+
+fn ensure_v3_task_columns(tx: &Transaction<'_>) -> Result<()> {
+    let mut existing = BTreeSet::new();
+    {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(tasks)")
+            .map_err(|e| db_err("pragma table_info(tasks)", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| db_err("query table_info(tasks)", e))?;
+        for r in rows {
+            existing.insert(r.map_err(|e| db_err("read col name", e))?);
+        }
+    }
+    if !existing.contains("display_code") {
+        tx.execute("ALTER TABLE tasks ADD COLUMN display_code TEXT", [])
+            .map_err(|e| db_err("add tasks.display_code", e))?;
+    }
+    if !existing.contains("legacy_id") {
+        tx.execute("ALTER TABLE tasks ADD COLUMN legacy_id TEXT", [])
+            .map_err(|e| db_err("add tasks.legacy_id", e))?;
+    }
+    if !existing.contains("requirement_id") {
+        tx.execute("ALTER TABLE tasks ADD COLUMN requirement_id TEXT", [])
+            .map_err(|e| db_err("add tasks.requirement_id", e))?;
+    }
+    if !existing.contains("locked_done") {
+        tx.execute(
+            "ALTER TABLE tasks ADD COLUMN locked_done INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| db_err("add tasks.locked_done", e))?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_display_code ON tasks(display_code);\
+         CREATE INDEX IF NOT EXISTS idx_tasks_requirement ON tasks(project, requirement_id);",
+    )
+    .map_err(|e| db_err("create v3 task indexes", e))?;
+    Ok(())
+}
+
+fn seed_default_system_mode(tx: &Transaction<'_>) -> Result<()> {
+    let default_mode = SystemModeState::default();
+    let slots_json = serde_json::to_string(&default_mode.acceptance_slots)
+        .unwrap_or_else(|_| "[7,11,14,19]".into());
+    tx.execute(
+        "INSERT OR IGNORE INTO system_mode (id, mode, work_start_hour, work_end_hour, acceptance_slots, auto_ts_enabled, updated_at, updated_by) \
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            default_mode.mode.as_str(),
+            i64::from(default_mode.work_start_hour),
+            i64::from(default_mode.work_end_hour),
+            slots_json,
+            i64::from(default_mode.auto_ts_enabled),
+            default_mode.updated_at,
+            default_mode.updated_by,
+        ],
+    )
+    .map_err(|e| db_err("seed system_mode", e))?;
+    Ok(())
+}
+
+fn init_v3_schema(conn: &mut Connection, db_path: &Path) -> Result<()> {
+    // Detect current schema version first (outside write tx so we can safely back up v2 file before migrating).
+    let has_meta: bool = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
             [],
@@ -536,7 +1406,7 @@ fn init_v2_schema(conn: &mut Connection) -> Result<()> {
         .map_err(|e| db_err("check meta table", e))?
         .unwrap_or(false);
     let version: Option<String> = if has_meta {
-        tx.query_row(
+        conn.query_row(
             "SELECT value FROM meta WHERE key = ?1",
             params![SCHEMA_VERSION_KEY],
             |r| r.get(0),
@@ -546,31 +1416,351 @@ fn init_v2_schema(conn: &mut Connection) -> Result<()> {
     } else {
         None
     };
-    if version.as_deref() != Some(SCHEMA_VERSION_V2) {
-        // Wipe legacy v0.7 docs table and any stale tables per ADR-0017.
-        tx.execute_batch(
-            "DROP TABLE IF EXISTS docs;\
-             DROP TABLE IF EXISTS tasks;\
-             DROP TABLE IF EXISTS console_managers;\
-             DROP TABLE IF EXISTS sidebar_done;\
-             DROP TABLE IF EXISTS active_turns;\
-             DROP TABLE IF EXISTS processed_triggers;\
-             DROP TABLE IF EXISTS project_graphs;\
-             DROP TABLE IF EXISTS meta;",
-        )
-        .map_err(|e| db_err("drop legacy schema", e))?;
-        tx.execute_batch(DDL_V2)
-            .map_err(|e| db_err("create v2 schema", e))?;
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
-            params![SCHEMA_VERSION_KEY, SCHEMA_VERSION_V2],
-        )
-        .map_err(|e| db_err("write schema_version", e))?;
-    } else {
-        tx.execute_batch(DDL_V2)
-            .map_err(|e| db_err("ensure v2 schema", e))?;
+
+    if version.as_deref() == Some(SCHEMA_VERSION_V2) {
+        // Auto-backup v2 database file once before lossless migration.
+        let backup_path = db_path.with_extension("db.v2.bak");
+        if db_path.is_file() && !backup_path.exists() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = fs::copy(db_path, &backup_path);
+        }
     }
-    tx.commit().map_err(|e| db_err("commit schema init", e))
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| db_err("begin schema v3 init", e))?;
+
+    match version.as_deref() {
+        Some(SCHEMA_VERSION_V3) => {
+            tx.execute_batch(DDL_V2)
+                .map_err(|e| db_err("ensure v2 base tables", e))?;
+            ensure_v3_task_columns(&tx)?;
+            tx.execute_batch(DDL_V3_EXTENSIONS)
+                .map_err(|e| db_err("ensure v3 tables", e))?;
+            seed_default_system_mode(&tx)?;
+        }
+        Some(SCHEMA_VERSION_V2) => {
+            migrate_v2_to_v3_tx(&tx)?;
+        }
+        _ => {
+            // Fresh DB or legacy v0.7 docs table: clean v3 init.
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS docs;\
+                 DROP TABLE IF EXISTS tasks;\
+                 DROP TABLE IF EXISTS console_managers;\
+                 DROP TABLE IF EXISTS sidebar_done;\
+                 DROP TABLE IF EXISTS active_turns;\
+                 DROP TABLE IF EXISTS processed_triggers;\
+                 DROP TABLE IF EXISTS project_graphs;\
+                 DROP TABLE IF EXISTS requirements;\
+                 DROP TABLE IF EXISTS task_evidence;\
+                 DROP TABLE IF EXISTS doc_fingerprints;\
+                 DROP TABLE IF EXISTS pending_decisions;\
+                 DROP TABLE IF EXISTS system_mode;\
+                 DROP TABLE IF EXISTS decisions_audit;\
+                 DROP TABLE IF EXISTS acceptance_batches;\
+                 DROP TABLE IF EXISTS owner_sessions;\
+                 DROP TABLE IF EXISTS meta;",
+            )
+            .map_err(|e| db_err("drop legacy schema", e))?;
+            tx.execute_batch(DDL_V2)
+                .map_err(|e| db_err("create v2 base tables", e))?;
+            ensure_v3_task_columns(&tx)?;
+            tx.execute_batch(DDL_V3_EXTENSIONS)
+                .map_err(|e| db_err("create v3 tables", e))?;
+            seed_default_system_mode(&tx)?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION_KEY, SCHEMA_VERSION_V3],
+            )
+            .map_err(|e| db_err("write schema_version v3", e))?;
+        }
+    }
+
+    tx.commit().map_err(|e| db_err("commit schema v3 init", e))
+}
+
+/// Lossless v2 -> v3 migration:
+/// - Preserves 100% of tasks, project_graphs, sidebar_done (500 rows), console_managers, active_turns, meta.
+/// - Wraps all existing projects & tasks into collapsible REQ-000.
+/// - Assigns monotonic TASK-001..TASK-N and GOAL-001..GOAL-M display codes while preserving legacy_id.
+/// - Migrates historical task.reports into append-only task_evidence table.
+fn migrate_v2_to_v3_tx(tx: &Transaction<'_>) -> Result<()> {
+    let stamp = now_ms();
+    tx.execute_batch(DDL_V2)
+        .map_err(|e| db_err("ensure v2 tables before v3 migrate", e))?;
+    ensure_v3_task_columns(tx)?;
+    tx.execute_batch(DDL_V3_EXTENSIONS)
+        .map_err(|e| db_err("create v3 tables during migrate", e))?;
+    seed_default_system_mode(tx)?;
+
+    // 1. Load all existing tasks and graphs without dropping a single row.
+    let mut all_tasks: Vec<TaskRecord> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT body FROM tasks ORDER BY updated_at ASC, id ASC")
+            .map_err(|e| db_err("migrate read tasks", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| db_err("migrate query tasks", e))?;
+        for r in rows {
+            let raw = r.map_err(|e| db_err("migrate task row", e))?;
+            let task: TaskRecord = serde_json::from_str(&raw).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt v2 task row: {e}"),
+                )
+            })?;
+            all_tasks.push(task);
+        }
+    }
+    all_tasks.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut all_graphs: Vec<ProjectGraph> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT body FROM project_graphs ORDER BY project ASC")
+            .map_err(|e| db_err("migrate read graphs", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| db_err("migrate query graphs", e))?;
+        for r in rows {
+            let raw = r.map_err(|e| db_err("migrate graph row", e))?;
+            let graph: ProjectGraph = serde_json::from_str(&raw).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt v2 graph row: {e}"),
+                )
+            })?;
+            all_graphs.push(graph);
+        }
+    }
+
+    let mut projects: BTreeSet<String> = BTreeSet::new();
+    for g in &all_graphs {
+        projects.insert(g.project.clone());
+    }
+    for t in &all_tasks {
+        projects.insert(t.project.clone());
+    }
+
+    // 2. Create collapsible REQ-000 for every historical project and wrap goals.
+    let mut graph_map: BTreeMap<String, ProjectGraph> = all_graphs
+        .into_iter()
+        .map(|g| (g.project.clone(), g))
+        .collect();
+
+    let mut goal_seq: u64 = 0;
+    for proj in &projects {
+        let req = RequirementGroup {
+            id: LEGACY_REQUIREMENT_ID.into(),
+            display_code: LEGACY_REQUIREMENT_CODE.into(),
+            project: proj.clone(),
+            title: "历史需求归档 (REQ-000)".into(),
+            description: Some("Schema v2 无损迁移自动归档的历史目标与任务".into()),
+            doc_path: None,
+            doc_fingerprint: None,
+            collapsed: true,
+            archived: false,
+            order: 0,
+            created_at: stamp,
+            updated_at: stamp,
+        };
+        let req_body = serde_json::to_string(&req).map_err(|e| {
+            OrchestratorError::new(ErrorCode::InternalError, format!("serialize REQ-000: {e}"))
+        })?;
+        tx.execute(
+            "INSERT INTO requirements (id, project, display_code, title, collapsed, archived, updated_at, body) \
+             VALUES (?1, ?2, ?3, ?4, 1, 0, ?5, ?6) \
+             ON CONFLICT(project, id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
+            params![req.id, req.project, req.display_code, req.title, stamp, req_body],
+        )
+        .map_err(|e| db_err("migrate insert REQ-000", e))?;
+
+        let graph = graph_map
+            .entry(proj.clone())
+            .or_insert_with(|| ProjectGraph {
+                project: proj.clone(),
+                requirements: Vec::new(),
+                goals: Vec::new(),
+                gates: Vec::new(),
+                updated_at: stamp,
+            });
+        if !graph
+            .requirements
+            .iter()
+            .any(|r| r.id == LEGACY_REQUIREMENT_ID)
+        {
+            graph.requirements.insert(0, req);
+        }
+        for goal in &mut graph.goals {
+            if goal.requirement_id.is_none() {
+                goal.requirement_id = Some(LEGACY_REQUIREMENT_ID.into());
+            }
+            if goal.display_code.is_none() {
+                goal_seq += 1;
+                goal.display_code = Some(format!("GOAL-{goal_seq:03}"));
+            }
+        }
+        let g_body = serde_json::to_string(graph).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize migrated graph: {e}"),
+            )
+        })?;
+        tx.execute(
+            "INSERT INTO project_graphs (project, body, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(project) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
+            params![graph.project, g_body, graph.updated_at],
+        )
+        .map_err(|e| db_err("migrate update project_graph", e))?;
+    }
+
+    // 3. Migrate all tasks with monotonic TASK-NNN, legacy_id, REQ-000, locked_done, and backfill task_evidence.
+    let mut task_seq: u64 = 0;
+    for mut task in all_tasks {
+        task_seq += 1;
+        if task.legacy_id.is_none() {
+            task.legacy_id = Some(task.id.clone());
+        }
+        if task.display_code.is_none() {
+            task.display_code = Some(format!("TASK-{task_seq:03}"));
+        }
+        if task.requirement_id.is_none() {
+            task.requirement_id = Some(LEGACY_REQUIREMENT_ID.into());
+        }
+        let is_locked = task.status == Status::Done && task.acknowledged;
+        task.locked_done = is_locked;
+        if task.workflow_stage.is_none() {
+            task.workflow_stage = Some(match task.status {
+                Status::Queued => TaskWorkflowStage::Queued,
+                Status::Running => TaskWorkflowStage::Running,
+                Status::Waiting => TaskWorkflowStage::Running,
+                Status::Paused => TaskWorkflowStage::Paused,
+                Status::Failed => TaskWorkflowStage::Failed,
+                Status::Done => {
+                    if is_locked {
+                        TaskWorkflowStage::LockedDone
+                    } else {
+                        TaskWorkflowStage::WaitingHumanAcceptance
+                    }
+                }
+            });
+        }
+        let t_body = serde_json::to_string(&task).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize migrated task: {e}"),
+            )
+        })?;
+        tx.execute(
+            "UPDATE tasks SET body = ?2, display_code = ?3, legacy_id = ?4, requirement_id = ?5, locked_done = ?6 WHERE id = ?1",
+            params![
+                task.id,
+                t_body,
+                task.display_code,
+                task.legacy_id,
+                task.requirement_id,
+                i64::from(task.locked_done),
+            ],
+        )
+        .map_err(|e| db_err("migrate update task", e))?;
+
+        // Backfill reports into append-only task_evidence table.
+        let mut hist = task.reports.clone();
+        if hist.is_empty()
+            && let Some(r) = task.report.clone()
+        {
+            hist.push(r);
+        }
+        for (idx, rep) in hist.into_iter().enumerate() {
+            let ev = TaskEvidence {
+                id: format!("ev-mig-{}-{idx}", task.id),
+                task_id: task.id.clone(),
+                project: task.project.clone(),
+                kind: "report".into(),
+                summary: rep.text,
+                exit_code: None,
+                commands: Vec::new(),
+                evidence: rep.evidence.unwrap_or_default(),
+                created_at: rep.at,
+            };
+            let ev_body = serde_json::to_string(&ev).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("serialize migrated evidence: {e}"),
+                )
+            })?;
+            tx.execute(
+                "INSERT OR IGNORE INTO task_evidence (id, task_id, project, kind, exit_code, created_at, body) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![ev.id, ev.task_id, ev.project, ev.kind, ev.exit_code, ev.created_at, ev_body],
+            )
+            .map_err(|e| db_err("migrate insert task_evidence", e))?;
+        }
+    }
+
+    // 4. Mirror per-project console_managers into owner_sessions.
+    let mut managers: Vec<(String, String, String, i64)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT scope, session_id, cwd, updated_at FROM console_managers")
+            .map_err(|e| db_err("migrate read console_managers", e))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| db_err("migrate query console_managers", e))?;
+        for r in rows {
+            managers.push(r.map_err(|e| db_err("migrate read manager row", e))?);
+        }
+    }
+    for (scope, session_id, cwd, updated_at) in managers {
+        if scope != "global" {
+            let proj = scope.strip_prefix("project:").unwrap_or(&scope);
+            let owner = OwnerSessionRecord {
+                project: proj.to_string(),
+                session_id,
+                cwd,
+                rollover_count: 0,
+                context_tokens: 0,
+                in_flight_subagents: 0,
+                last_fingerprint: None,
+                rollover_brief_path: None,
+                updated_at,
+            };
+            let o_body = serde_json::to_string(&owner).map_err(|e| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("serialize owner_session: {e}"),
+                )
+            })?;
+            tx.execute(
+                "INSERT OR IGNORE INTO owner_sessions (project, session_id, cwd, rollover_count, updated_at, body) \
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+                params![owner.project, owner.session_id, owner.cwd, owner.updated_at, o_body],
+            )
+            .map_err(|e| db_err("migrate insert owner_session", e))?;
+        }
+    }
+
+    // 5. Persist monotonic counters & bump schema_version to 3.
+    for (k, v) in [
+        ("display_seq_req", "0".to_string()),
+        ("display_seq_goal", goal_seq.to_string()),
+        ("display_seq_task", task_seq.to_string()),
+        (SCHEMA_VERSION_KEY, SCHEMA_VERSION_V3.to_string()),
+    ] {
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![k, v],
+        )
+        .map_err(|e| db_err("migrate update meta", e))?;
+    }
+
+    Ok(())
 }
 
 fn create_state_dir(path: &Path) -> Result<()> {
@@ -638,6 +1828,7 @@ mod tests {
             reports: Vec::new(),
             created_at: now,
             updated_at: now,
+            ..Default::default()
         }
     }
 

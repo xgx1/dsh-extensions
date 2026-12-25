@@ -6,7 +6,7 @@ import os from 'node:os'
 export const HOME = os.homedir()
 export function nowIso() { return new Date().toISOString() }
 export function resolveStateDir() {
-  return process.env.DSH_AUTO_EVOLUTION_DIR || path.join(HOME, '.dsh', 'auto-evolution')
+  return process.env.DSH_AUTO_EVOLUTION_DIR || process.env.DSH_SKILL_EVO_STATE_DIR || path.join(HOME, '.local', 'state', 'dsh-skill-evolution')
 }
 export function ensureDir(dir) { fs.mkdirSync(dir, { recursive: true }) }
 export function readJson(file, fallback = null) {
@@ -25,11 +25,14 @@ export function writeTextAtomic(file, text) {
   fs.renameSync(tmp, file)
 }
 
-// 夜间窗口默认 22:00–05:00（本地时间）。支持跨午夜。
+// 夜间窗口默认 21:00–06:45（本地时间），并发默认 ≤2（全链路走 auto-bg）。支持跨午夜。
 export function parseWindow(config = {}) {
-  const start = String(config.nightStart || process.env.DSH_AUTO_EVOLUTION_START || '22:00')
-  const end = String(config.nightEnd || process.env.DSH_AUTO_EVOLUTION_END || '05:00')
-  return { start, end, aiParallel: 10, drawingParallel: 10 }
+  const start = String(config.nightStart || process.env.DSH_AUTO_EVOLUTION_START || '21:00')
+  const end = String(config.nightEnd || process.env.DSH_AUTO_EVOLUTION_END || '06:45')
+  const envPar = process.env.DSH_AUTO_EVOLUTION_PARALLEL
+  const aiParallel = Math.max(1, Number(config.aiParallel ?? envPar ?? 2))
+  const drawingParallel = Math.max(1, Number(config.drawingParallel ?? envPar ?? 2))
+  return { start, end, aiParallel, drawingParallel }
 }
 export function hmToMinutes(hm) {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(hm).trim())

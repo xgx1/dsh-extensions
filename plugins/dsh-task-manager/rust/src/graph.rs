@@ -3,7 +3,7 @@
 
 use crate::models::{
     AcceptanceGate, AcceptanceState, ErrorCode, GateVerdict, GoalNode, OrchestratorError,
-    ProjectGraph, Result, Status, TaskRecord,
+    ProjectGraph, Result, Status, StructureReviewReport, TaskRecord, TaskWorkflowStage, now_ms,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -43,6 +43,7 @@ pub fn sync_graph_with_tasks(
     let mut graph_changed = existing.is_none();
     let mut graph = existing.unwrap_or_else(|| ProjectGraph {
         project: project.to_string(),
+        requirements: Vec::new(),
         goals: Vec::new(),
         gates: Vec::new(),
         updated_at: now,
@@ -118,6 +119,8 @@ pub fn sync_graph_with_tasks(
         next_order += 10;
         graph.goals.push(GoalNode {
             id: gid.clone(),
+            display_code: None,
+            requirement_id: t.requirement_id.clone(),
             title: t.title.clone(),
             description: None,
             batch: t.batch.clone(),
@@ -670,6 +673,158 @@ pub fn select_ready_empty_goals<'a>(
     ready
 }
 
+/// Collect all unfinished downstream task IDs that transitively depend on `failed_task_id`.
+pub fn find_downstream_task_ids(project_tasks: &[TaskRecord], failed_task_id: &str) -> Vec<String> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<String> = vec![failed_task_id.to_string()];
+    let mut downstream: Vec<String> = Vec::new();
+    while let Some(cur) = frontier.pop() {
+        for task in project_tasks {
+            if task.id == failed_task_id || task.locked_done || task.status == Status::Done {
+                continue;
+            }
+            if task.depends_on.iter().any(|d| d == &cur) && visited.insert(task.id.clone()) {
+                downstream.push(task.id.clone());
+                frontier.push(task.id.clone());
+            }
+        }
+    }
+    downstream
+}
+
+fn normalize_scope(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// True if two declared write_scopes sets overlap (prefix containment or equality).
+/// Empty write_scopes on a concurrent task is treated conservatively as overlapping.
+pub fn write_scopes_overlap(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    for raw_a in a {
+        let sa = normalize_scope(raw_a);
+        if sa.is_empty() || sa == "." || sa == "*" {
+            return true;
+        }
+        for raw_b in b {
+            let sb = normalize_scope(raw_b);
+            if sb.is_empty() || sb == "." || sb == "*" {
+                return true;
+            }
+            if sa == sb || sa.starts_with(&format!("{sb}/")) || sb.starts_with(&format!("{sa}/")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Hybrid isolation decision: single task or disjoint non-empty write_scopes stay in shared cwd;
+/// concurrent overlapping/undeclared write tasks escalate automatically to Git worktree.
+pub fn needs_worktree_isolation(
+    is_git: bool,
+    candidate: &TaskRecord,
+    concurrent_peers: &[&TaskRecord],
+) -> bool {
+    if !is_git || concurrent_peers.is_empty() {
+        return false;
+    }
+    concurrent_peers.iter().any(|peer| {
+        peer.id != candidate.id && write_scopes_overlap(&candidate.write_scopes, &peer.write_scopes)
+    })
+}
+
+/// Structure-review analysis for a project's graph and tasks.
+pub fn analyze_structure_review(
+    project: &str,
+    graph: Option<&ProjectGraph>,
+    tasks: &[TaskRecord],
+) -> StructureReviewReport {
+    let total_tasks = tasks.len();
+    let ungrouped_tasks = tasks
+        .iter()
+        .filter(|t| t.requirement_id.is_none() || t.goal_id.is_none())
+        .count();
+    let stale_paused_tasks = tasks.iter().filter(|t| t.status == Status::Paused).count();
+    let verified_unmerged_tasks = tasks
+        .iter()
+        .filter(|t| {
+            t.verified_unmerged || t.workflow_stage == Some(TaskWorkflowStage::VerifiedUnmerged)
+        })
+        .count();
+
+    let by_id: HashMap<&str, &TaskRecord> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let mut max_chain_depth = 0usize;
+    for t in tasks {
+        let mut depth = 1usize;
+        let mut seen = HashSet::new();
+        let mut stack: Vec<(&str, usize)> = t.depends_on.iter().map(|d| (d.as_str(), 2)).collect();
+        while let Some((dep, d)) = stack.pop() {
+            if !seen.insert(dep) {
+                continue;
+            }
+            if d > depth {
+                depth = d;
+            }
+            if let Some(up) = by_id.get(dep) {
+                for next in &up.depends_on {
+                    stack.push((next.as_str(), d + 1));
+                }
+            }
+        }
+        if depth > max_chain_depth {
+            max_chain_depth = depth;
+        }
+    }
+
+    let mut recommendations = Vec::new();
+    if ungrouped_tasks > 0 {
+        recommendations.push(format!(
+            "有 {ungrouped_tasks} 张任务未绑定需求组(REQ)或目标(GOAL)，建议归并到对应 REQ-001 需求组下。"
+        ));
+    }
+    if max_chain_depth >= 5 {
+        recommendations.push(format!(
+            "当前最长串行依赖链达 {max_chain_depth} 层，建议拆解中间接口契约以释放并行度。"
+        ));
+    }
+    if verified_unmerged_tasks > 0 {
+        recommendations.push(format!(
+            "有 {verified_unmerged_tasks} 张 worktree 任务已验收但未合入主干（verified_unmerged），请在验收台一键预览并合入清理。"
+        ));
+    }
+    if stale_paused_tasks > 0 {
+        recommendations.push(format!(
+            "有 {stale_paused_tasks} 张暂停任务待确认或清理，建议在任务台统一审视恢复或归档。"
+        ));
+    }
+    if let Some(g) = graph
+        && g.requirements.is_empty()
+        && !g.goals.is_empty()
+    {
+        recommendations
+            .push("项目编排图尚无 REQ 顶层需求组，建议建立 REQ-001 统一包裹目标。".into());
+    }
+    if recommendations.is_empty() {
+        recommendations.push("结构健康：需求组、依赖深度与分支收口均处于良好状态。".into());
+    }
+
+    StructureReviewReport {
+        project: project.to_string(),
+        total_tasks,
+        ungrouped_tasks,
+        max_chain_depth,
+        stale_paused_tasks,
+        verified_unmerged_tasks,
+        recommendations,
+        generated_at: now_ms(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,6 +843,7 @@ mod tests {
             order,
             created_at: 1,
             updated_at: 1,
+            ..Default::default()
         }
     }
 
@@ -701,34 +857,12 @@ mod tests {
             project: "/p".into(),
             directory: "/p".into(),
             run_mode: RunMode::Cwd,
-            worktree_branch: None,
-            worktree_path: None,
-            global_session_id: None,
-            project_session_id: None,
-            exec_session_id: None,
-            phase: crate::models::TaskPhase::Dev,
-            test_session_id: None,
-            test_model: None,
-            test_round: 0,
-            test_nudge_count: 0,
-            skip_test: false,
-            pending_acceptance_feedback: None,
-            source: None,
             goal_id: goal_id.map(ToString::to_string),
             batch: Some("B1".into()),
             depends_on: deps.iter().map(|s| (*s).to_string()).collect(),
-            pause_reason: None,
-            model: None,
-            escalation_index: 0,
-            model_history: Vec::new(),
-            needs_review: false,
-            acknowledged: false,
-            auto_retries: 0,
-            questions: Vec::new(),
-            report: None,
-            reports: Vec::new(),
             created_at: 1,
             updated_at: 1,
+            ..Default::default()
         }
     }
 
@@ -736,6 +870,7 @@ mod tests {
     fn validate_graph_rejects_cycles_and_dangling_refs() {
         let cyc = ProjectGraph {
             project: "/p".into(),
+            requirements: Vec::new(),
             goals: vec![
                 mk_goal("g1", &["g2"], true, 1),
                 mk_goal("g2", &["g1"], true, 2),
@@ -750,6 +885,7 @@ mod tests {
 
         let gate_cyc = ProjectGraph {
             project: "/p".into(),
+            requirements: Vec::new(),
             goals: vec![mk_goal("g1", &["gate-1"], true, 1)],
             gates: vec![AcceptanceGate {
                 id: "gate-1".into(),
@@ -779,6 +915,7 @@ mod tests {
 
         let dangling = ProjectGraph {
             project: "/p".into(),
+            requirements: Vec::new(),
             goals: vec![mk_goal("g1", &["missing"], true, 1)],
             gates: vec![],
             updated_at: 1,
@@ -797,6 +934,7 @@ mod tests {
         let g3 = mk_goal("g3", &[], true, 3);
         let graph = ProjectGraph {
             project: "/p".into(),
+            requirements: Vec::new(),
             goals: vec![g1, g2, g3],
             gates: vec![],
             updated_at: 1,
@@ -850,6 +988,7 @@ mod tests {
         // Hard gate blocks g2 until explicitly accepted.
         let hard = ProjectGraph {
             project: "/p".into(),
+            requirements: Vec::new(),
             goals: vec![g1.clone(), g2.clone()],
             gates: vec![gate.clone()],
             updated_at: 1,
@@ -867,6 +1006,7 @@ mod tests {
         );
         let accepted = ProjectGraph {
             project: "/p".into(),
+            requirements: Vec::new(),
             goals: vec![g1.clone(), g2.clone()],
             gates: vec![gate.clone()],
             updated_at: 2,
@@ -878,6 +1018,7 @@ mod tests {
         gate.blocking = false;
         let soft = ProjectGraph {
             project: "/p".into(),
+            requirements: Vec::new(),
             goals: vec![g1, g2],
             gates: vec![gate],
             updated_at: 3,
@@ -935,6 +1076,7 @@ mod tests {
         let g_blocked = mk_goal("g-blocked", &["g-ready"], true, 5);
         let graph = ProjectGraph {
             project: "/p".into(),
+            requirements: Vec::new(),
             goals: vec![g_done, g_empty_ready, g_draft, g_paused, g_blocked],
             gates: vec![],
             updated_at: 1,

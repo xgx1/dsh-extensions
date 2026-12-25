@@ -798,3 +798,107 @@ export function collectStatus(options = {}) {
     tools,
   }
 }
+
+// ── 统一 10030 视图补齐：dsh-darwin & dsh-auto-evolution + 夜间流水线状态 ────────
+function collectDarwin(env) {
+  const stateDir = env.stateDir || path.join(env.home, '.local', 'state', 'dsh-skill-evolution')
+  const scriptCandidates = [
+    path.join(env.workspaceRoot, 'dsh-extensions', 'plugins', 'dsh-darwin', 'skills', 'darwin-skill', 'scripts', 'darwin.py'),
+    '/mnt/Storage/projects/MyAI/dsh-extensions/plugins/dsh-darwin/skills/darwin-skill/scripts/darwin.py',
+  ]
+  const scriptPath = scriptCandidates.find((p) => safeExists(p)) || scriptCandidates[0]
+  const exists = safeExists(scriptPath)
+  const darwinDir = path.join(stateDir, 'darwin')
+  const runs = safeReaddir(darwinDir)
+  const runCount = runs ? runs.filter((d) => d.isDirectory()).length : 0
+  const facts = [
+    fact('脚本入口', exists ? scriptPath + ' · 存在' : scriptPath + ' · 缺失', exists ? undefined : 'err'),
+    fact('运行模式', 'Phase 5 盲评棘轮（check / pair / tally）· 0 自动发布'),
+    fact('盲评记录', runCount > 0 ? darwinDir + ' · ' + runCount + ' 个批次' : darwinDir + ' · 尚无夜间批次'),
+  ]
+  return {
+    id: 'dsh-darwin',
+    title: 'Darwin Skill',
+    kind: 'Phase 5 盲评棘轮（darwin_* × 3）',
+    status: exists ? 'ok' : 'off',
+    facts,
+    sources: [scriptPath, darwinDir],
+  }
+}
+
+function collectAutoEvolution(env) {
+  const stateDir = env.stateDir || path.join(env.home, '.local', 'state', 'dsh-skill-evolution')
+  const overnightFile = path.join(stateDir, 'overnight-state.json')
+  const stateFile = path.join(stateDir, 'state.json')
+  const ov = safeJson(overnightFile)
+  const st = safeJson(stateFile)
+  const stagedFile = path.join(stateDir, 'staged-skills.json')
+  const staged = safeJson(stagedFile)
+  const manifest = safeJson(path.join(stateDir, 'staging', 'manifest.json'))
+  const pendingCount = Object.keys(staged.value?.items || {}).length + (Array.isArray(manifest.value?.items) ? manifest.value.items.filter((x) => !staged.value?.items?.[x.name]).length : 0)
+  const lastRun = ov.value?.run || st.value?.run || null
+  const runText = lastRun?.id ? (lastRun.status + ' · ' + lastRun.id + (lastRun.endedAt ? ' (' + lastRun.endedAt.slice(0, 16) + ')' : '')) : '尚无运行记录'
+  const facts = [
+    fact('状态落点', stateDir),
+    fact('最近运行', runText),
+    fact('待审候选', pendingCount + ' 个（0 自动发布，人工一键入库一等公民）', pendingCount > 0 ? 'warn' : undefined),
+    fact('路由策略', 'auto-bg · 并发 ≤ 2 · 窗口 21:00–06:45'),
+  ]
+  const status = (ov.exists || st.exists) ? (lastRun?.status === 'failed' ? 'warn' : 'ok') : 'ok'
+  return {
+    id: 'dsh-auto-evolution',
+    title: 'Auto Evolution & 夜间总控',
+    kind: 'Phase 2 记忆/绘图发现 + 10030 统一审批台',
+    status,
+    facts,
+    sources: [overnightFile, stateFile, stagedFile],
+  }
+}
+
+export function collectUnifiedEngineStatus(options = {}) {
+  const base = collectStatus(options)
+  const home = options.home || os.homedir()
+  const stateDir = options.stateDir || path.join(home, '.local', 'state', 'dsh-skill-evolution')
+  const env = {
+    home,
+    stateDir,
+    env: options.env || process.env,
+    workspaceRoot: options.workspaceRoot || WORKSPACE_ROOT,
+    pluginDir: options.pluginDir || PLUGIN_DIR,
+  }
+  const extra = [collectAutoEvolution(env), collectDarwin(env)]
+  const overnight = safeJson(path.join(stateDir, 'overnight-state.json')).value || null
+  const feedbackPath = path.join(stateDir, 'evalopt', 'approval-feedback.jsonl')
+  const pairsPath = path.join(stateDir, 'evalopt', 'pairs.jsonl')
+  const countLines = (p) => { const s = safeReadFile(p); return s ? s.split('\n').filter((l) => l.trim()).length : 0 }
+  const humanFeedbackCount = countLines(feedbackPath)
+  const pairsCount = countLines(pairsPath)
+  const coreIds = ['dsh-auto-evolution', 'skilllens', 'skillevaluator', 'skillopt', 'evalopt', 'dsh-darwin', 'hermes-evolve']
+  const byId = new Map([...extra, ...base.tools].map((t) => [t.id, t]))
+  // 补充 EvalOpt 样本门禁进度到 evalopt 卡片
+  const eo = byId.get('evalopt')
+  if (eo && Array.isArray(eo.facts)) {
+    const sampleFact = fact('样本门禁', '人工反馈 ' + humanFeedbackCount + ' 条 / 偏好对 ' + pairsCount + ' 对（≥60 对且周末才解锁 evolve）', pairsCount >= 60 ? undefined : 'warn')
+    eo.facts = [...eo.facts.slice(0, 4), sampleFact]
+  }
+  const coreEngines = coreIds.map((id) => byId.get(id)).filter(Boolean)
+  const auxTools = base.tools.filter((t) => !coreIds.includes(t.id))
+  const all = [...coreEngines, ...auxTools]
+  const summary = { total: all.length, coreTotal: coreEngines.length, ok: 0, warn: 0, off: 0, error: 0 }
+  for (const t of all) summary[t.status] = (summary[t.status] || 0) + 1
+  return {
+    ok: true,
+    name: 'dsh-evolution-unified',
+    mergedFrom: 'dsh-evolution-status:10012',
+    generatedAt: base.generatedAt,
+    at: base.at,
+    stateDir,
+    evaloptGate: { humanFeedbackCount, pairsCount, requiredPairs: 60, evolveUnlocked: pairsCount >= 60 },
+    overnightSummary: overnight ? { run: overnight.run, phases: overnight.phases, updatedAt: overnight.updatedAt } : null,
+    summary,
+    engines: coreEngines,
+    auxTools,
+    tools: all,
+  }
+}
+

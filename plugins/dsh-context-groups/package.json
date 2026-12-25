@@ -1,7 +1,7 @@
 {
   "name": "dsh-context-groups",
-  "version": "0.1.0",
-  "description": "Group-scoped context loading for DSH: hide grouped skills and MCP servers until load_group, with a read-only sidebar inventory",
+  "version": "0.2.0",
+  "description": "Group-scoped context loading for DSH: global + project-level groups, on-demand tool gating, inline skills, session-persistent loaded groups, delta skill catalog, and read-only sidebar inventory",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
@@ -56,6 +56,7 @@
     "@deepseek-ai/dsh-session": "link:../../../deepseek-harness/packages/core/session",
     "@deepseek-ai/dsh-scope": "link:../../../deepseek-harness/packages/core/scope",
     "@deepseek-ai/dsh-skill": "link:../../../deepseek-harness/packages/skill/skill",
+    "@deepseek-ai/dsh-system-prompt": "link:../../../deepseek-harness/packages/core/system-prompt",
     "@deepseek-ai/dsh-tools": "link:../../../deepseek-harness/packages/core/tools",
     "@deepseek-ai/dsh-working-directory": "link:../../../deepseek-harness/packages/session/working-directory",
     "@types/node": "22.20.7",

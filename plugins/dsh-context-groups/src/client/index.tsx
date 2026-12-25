@@ -166,7 +166,8 @@ function GroupCard({ group }: { group: GroupView }) {
           <code className="cg-id">{group.id}</code>
         </div>
         <div className="cg-badges">
-          {group.pinned && <span className="cg-badge cg-badge-pinned">常驻自动加载</span>}
+          {group.scope === 'project' && <span className="cg-badge cg-badge-pinned">项目组</span>}
+          {group.pinned && <span className="cg-badge cg-badge-pinned">{group.pinnedByProject ? '项目自动激活' : '常驻自动加载'}</span>}
           <span className={`cg-badge ${loaded ? 'cg-badge-loaded' : 'cg-badge-idle'}`}>
             {loaded ? '本会话已加载' : '未加载'}
           </span>
@@ -190,6 +191,13 @@ function GroupCard({ group }: { group: GroupView }) {
           </details>
         )}
       </div>
+
+      {(group.toolPatterns?.length ?? 0) > 0 && (
+        <div className="cg-section">
+          <div className="cg-section-title">门控工具 <span className="cg-count">{group.toolPatterns!.length}</span></div>
+          <div className="cg-chips">{group.toolPatterns!.map(pattern => <span className="cg-skill" key={pattern}>{pattern}</span>)}</div>
+        </div>
+      )}
 
       {group.mcp.length > 0 && (
         <div className="cg-section">
@@ -243,6 +251,7 @@ function ContextGroupsPanel({ current }: { current?: Observable<SessionBinding> 
         )}
 
         {error !== undefined && <div className="cg-notice cg-notice-error">读取分组状态失败：{error}</div>}
+        {data?.projectError !== undefined && <div className="cg-notice cg-notice-error">项目级分组配置告警：{data.projectError}</div>}
         {data !== undefined && data.sessionId !== undefined && !data.sessionFound && (
           <div className="cg-notice">当前会话尚未在宿主插件中建立分组状态；已加载状态可能显示为未加载。</div>
         )}
