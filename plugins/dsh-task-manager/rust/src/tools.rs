@@ -150,7 +150,34 @@ fn all_specs() -> Vec<ToolSpec> {
                                 "goalIds": { "type": "array", "items": { "type": "string" } },
                                 "blocking": { "type": "boolean" },
                                 "skipAcceptance": { "type": "boolean", "description": "为 true 时该验收圈不自动起验收会话（仅用于免人工验收场景）" },
-                                "order": { "type": "integer" }
+                                "order": { "type": "integer" },
+                                "reviewBrief": {
+                                    "type": "object",
+                                    "description": "该验收圈的人工评审指南（阅读清单 + 通过标准，两项都必填）",
+                                    "properties": {
+                                        "readingList": {
+                                            "type": "array",
+                                            "description": "要阅读哪些内容（验收前先读的材料，至少 1 项）",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "title": { "type": "string", "description": "材料名称" },
+                                                    "location": { "type": "string", "description": "在哪读：项目相对/绝对路径+行号或小节、URL、任务卡片或汇报标题" },
+                                                    "focus": { "type": "string", "description": "重点看什么/读完要核对哪些信息" }
+                                                },
+                                                "required": ["title", "location", "focus"],
+                                                "additionalProperties": false
+                                            }
+                                        },
+                                        "passCriteria": {
+                                            "type": "array",
+                                            "description": "验收通过标准：逐条可核对的判定条件，全部满足才算通过",
+                                            "items": { "type": "string" }
+                                        }
+                                    },
+                                    "required": ["readingList", "passCriteria"],
+                                    "additionalProperties": false
+                                }
                             },
                             "required": ["id", "title"],
                             "additionalProperties": false
@@ -331,10 +358,29 @@ fn all_specs() -> Vec<ToolSpec> {
                                     "additionalProperties": false
                                 }
                             },
+                            "readingList": {
+                                "type": "array",
+                                "description": "要阅读哪些内容（验收前先读的材料，至少 1 项）",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "title": { "type": "string", "description": "材料名称" },
+                                        "location": { "type": "string", "description": "在哪读：项目相对/绝对路径+行号或小节、URL、任务卡片或汇报标题" },
+                                        "focus": { "type": "string", "description": "重点看什么/读完要核对哪些信息" }
+                                    },
+                                    "required": ["title", "location", "focus"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            "passCriteria": {
+                                "type": "array",
+                                "description": "验收通过标准：逐条可核对的判定条件，全部满足才算通过",
+                                "items": { "type": "string" }
+                            },
                             "changedFiles": { "type": "string", "description": "本次改动的文件清单" },
                             "notDone": { "type": "string", "description": "本次未做项或遗留项清单（无则明确写「无」）" }
                         },
-                        "required": ["launch", "features", "changedFiles", "notDone"],
+                        "required": ["launch", "features", "readingList", "passCriteria", "changedFiles", "notDone"],
                         "additionalProperties": false
                     }
                 },
@@ -1016,6 +1062,53 @@ mod tests {
             let req = spec.output_schema["required"].as_array().unwrap();
             assert!(req.iter().any(|v| v == "text"));
         }
+    }
+
+    /// 人工测试文档的 `manualGuide` 字段必须和后端 `ManualAcceptanceGuide::validate()`
+    /// 要求的 readingList / passCriteria 一致（schema 带 additionalProperties:false 时缺声明会被宿主直接拒收）。
+    #[test]
+    fn acceptance_manual_guide_schema_matches_required_fields() {
+        let spec = specs(ToolRole::General)
+            .into_iter()
+            .find(|s| s.name == "task_acceptance_submit")
+            .expect("task_acceptance_submit spec");
+        let guide = &spec.parameters["properties"]["manualGuide"];
+        let props = guide["properties"].as_object().unwrap();
+        for key in ["readingList", "passCriteria"] {
+            assert!(props.contains_key(key), "manualGuide schema missing {key}");
+            let req = guide["required"].as_array().unwrap();
+            assert!(
+                req.iter().any(|v| v == key),
+                "manualGuide.required missing {key}"
+            );
+        }
+        let item = &props["readingList"]["items"];
+        assert_eq!(item["additionalProperties"], false);
+        let item_req: Vec<&str> = item["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(item_req, vec!["title", "location", "focus"]);
+        assert_eq!(props["passCriteria"]["items"]["type"], "string");
+    }
+
+    #[test]
+    fn refactor_gate_upsert_schema_declares_review_brief() {
+        let spec = specs(ToolRole::Project)
+            .into_iter()
+            .find(|s| s.name == "task_refactor")
+            .expect("task_refactor spec");
+        let gate = &spec.parameters["properties"]["upsertGates"]["items"];
+        let brief = &gate["properties"]["reviewBrief"];
+        let req: Vec<&str> = brief["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(req, vec!["readingList", "passCriteria"]);
     }
 
     #[tokio::test]
