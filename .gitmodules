@@ -46,12 +46,6 @@
 [submodule "skills/dsh-skill-blender-modeling"]
 	path = skills/dsh-skill-blender-modeling
 	url = https://github.com/xgx1/dsh-skill-blender-modeling.git
-[submodule "vendor/dsh-our-free-model"]
-	path = vendor/dsh-our-free-model
-	url = https://github.com/xgx1/dsh-our-free-model.git
-[submodule "vendor/opencode2dsh"]
-	path = vendor/opencode2dsh
-	url = https://github.com/FishBottle7/opencode2dsh.git
 [submodule "skills/ui-ux-pro-max-skill"]
 	path = skills/ui-ux-pro-max-skill
 	url = https://github.com/xgx1/ui-ux-pro-max-skill.git
