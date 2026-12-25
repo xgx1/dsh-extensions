@@ -567,7 +567,7 @@ function OutputsSection({ summary, filter, onFilterChange, sectionRef }) {
   const totalVisible = visible.reduce((n, e) => n + e.items.length, 0)
   return h('section', { className: 'ao-sec', ref: sectionRef },
     h('h2', { className: 'ao-sec-title' }, '本轮优化产出', h('span', { className: 'ao-sec-count' }, summary.total + ' 项' + (q ? ' · 匹配 ' + totalVisible + ' 项' : ''))),
-    summary.total === 0 ? h('div', { className: 'ao-empty' }, '本轮暂无产出（等待夜间 22:00–05:00 运行或手动强制运行）。')
+    summary.total === 0 ? h('div', { className: 'ao-empty' }, '本轮暂无产出（等待夜间 21:00–07:00 运行或手动强制运行）。')
       : h('div', null,
         h('div', { className: 'ao-toolbar' },
           h('div', { className: 'ao-filters', role: 'group', 'aria-label': '按类型筛选产出' },
@@ -811,7 +811,7 @@ function ObservatoryPanel() {
     h('header', { className: 'ao-head' },
       h('div', { className: 'ao-head-main' },
         h('div', { className: 'ao-title-row' }, h('h1', { className: 'ao-title' }, '自动化观察台'), h('span', { className: 'ao-updated' }, '更新于 ' + fmtTime(snap.generatedAt))),
-        h('div', { className: 'ao-sub' }, h('span', null, 'DSH 夜间自进化'), h('span', { className: 'ao-sep' }, '·'), h('span', null, '每日 22:00–05:00 自动运行'), h('span', { className: 'ao-sep' }, '·'), h('span', null, '每 ' + (POLL_MS / 1000) + ' 秒自动刷新'))),
+        h('div', { className: 'ao-sub' }, h('span', null, 'DSH 夜间自进化'), h('span', { className: 'ao-sep' }, '·'), h('span', null, '每日 ' + (win.start || '21:00') + '–' + (win.end || '06:45') + ' 自动运行'), h('span', { className: 'ao-sep' }, '·'), h('span', null, '每 ' + (POLL_MS / 1000) + ' 秒自动刷新'))),
       h('div', { className: 'ao-head-actions' }, h('button', { className: 'ao-btn', type: 'button', onClick: () => load(true), disabled: busy }, busy ? '刷新中…' : '手动刷新'))),
     err !== null ? h('div', { className: 'ao-banner' }, h('b', null, '连接中断'), h('span', null, BASE + ' · ' + err + ' · 当前显示上次快照'), h('button', { className: 'ao-btn ao-btn-sm', type: 'button', onClick: () => load(true), disabled: busy }, '重试')) : null,
     h('section', { className: 'ao-overview', 'aria-label': '运行摘要' },
@@ -851,7 +851,7 @@ function ObservatoryPanel() {
         'aria-pressed': ((!reportSel && r.date === latestDate) || reportSel === r.date) ? 'true' : 'false',
         onClick: () => setReportSel(r.date === latestDate ? null : r.date),
       }, r.date, r.date === latestDate ? h('span', { className: 'ao-filter-n' }, '最新') : null))) : null,
-      reportLoading ? h('div', { className: 'ao-empty' }, '正在读取 ' + reportSel + ' 的日报…') : (shownReport ? h(ReportView, { markdown: shownReport, raw: showRaw }) : h('div', { className: 'ao-empty' }, '还没有日报。夜间 22:00–05:00 运行结束后会写入 reports/<日期>.md。'))),
+      reportLoading ? h('div', { className: 'ao-empty' }, '正在读取 ' + reportSel + ' 的日报…') : (shownReport ? h(ReportView, { markdown: shownReport, raw: showRaw }) : h('div', { className: 'ao-empty' }, '还没有日报。夜间 ' + (win.start || '21:00') + '–' + (win.end || '06:45') + ' 运行结束后会写入 reports/<日期>.md。'))),
     h('details', { className: 'ao-sec ao-ref' },
       h('summary', null, '两条线功能清单', h('span', { className: 'ao-sec-count' }, (features.memory || []).length + ' + ' + (features.drawing || []).length + ' 项')),
       h('div', { className: 'ao-ref-body' }, h('div', { className: 'ao-feats' },

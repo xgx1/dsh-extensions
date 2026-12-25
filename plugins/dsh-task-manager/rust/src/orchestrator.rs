@@ -7473,8 +7473,8 @@ mod tests {
             .unwrap();
         let view = engine.get_routing_view().await.unwrap();
         assert!(
-            view.warnings.iter().any(|w| w.contains("只有 1 档")),
-            "{:?}",
+            !view.warnings.iter().any(|w| w.contains("只有 1 档")),
+            "v3 single-tier ladder should not emit stale warning: {:?}",
             view.warnings
         );
     }

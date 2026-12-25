@@ -1074,11 +1074,21 @@ impl TaskManagerEngine {
             };
             let _ = self.store.upsert_doc_fingerprint(&fp);
         }
-        if let Ok(Some(mut g)) = self.store.get_graph(proj) {
+        let mut g = self
+            .store
+            .get_graph(proj)?
+            .unwrap_or_else(|| crate::models::ProjectGraph {
+                project: proj.to_string(),
+                requirements: Vec::new(),
+                goals: Vec::new(),
+                gates: Vec::new(),
+                updated_at: stamp,
+            });
+        if !g.requirements.iter().any(|existing| existing.id == req.id) {
             g.requirements.push(req.clone());
-            g.updated_at = stamp;
-            let _ = self.store.upsert_graph(&g);
         }
+        g.updated_at = stamp;
+        let _ = self.store.upsert_graph(&g);
         Ok(req)
     }
 

@@ -455,6 +455,7 @@ export const CLIENT_CSS = [
   '.dsh-taskm-decisions{margin:8px 10px;padding:10px;}',
   '.dsh-taskm-workbench{padding:10px;}',
   '.dsh-taskm-check-actions{flex-direction:column;align-items:stretch;}',
+  '.dsh-taskm-check-actions .dsh-taskm-input{flex:0 0 auto;min-width:0;}',
   '.dsh-taskm-split{grid-template-columns:minmax(0,1fr);}',
   '.dsh-taskm-list-pane{border-right:none;}',
   '.dsh-taskm-root[data-detail-open="false"] .dsh-taskm-detail-pane{display:none;}',
