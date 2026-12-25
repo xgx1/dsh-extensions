@@ -2,17 +2,17 @@
 
 use crate::graph;
 use crate::models::{
-    ErrorCode, GateVerdict, OrchestratorError, ProjectGraph, Result, RunMode, Status,
-    TaskRecord, ToolRole, summarize_projects,
+    ErrorCode, GateVerdict, OrchestratorError, ProjectGraph, Result, RunMode, Status, TaskRecord,
+    ToolRole, summarize_projects,
 };
 use crate::orchestrator::RoutingView;
-use std::fmt::Write;
 use crate::orchestrator::{
     AcceptanceSubmitInput, CreateTaskInput, DispatchProjectInput, RefactorPlanInput,
     TaskManagerEngine,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fmt::Write;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,7 +29,6 @@ pub struct ToolSpec {
 pub struct ToolOutput {
     pub data: Value,
 }
-
 
 fn text_output_schema(extra: Value) -> Value {
     let mut props = serde_json::Map::new();
@@ -404,10 +403,20 @@ fn allowed_roles(name: &str) -> Option<&'static [ToolRole]> {
         "task_create" => Some(&[ToolRole::Project, ToolRole::General]),
         "task_refactor" => Some(&[ToolRole::Project, ToolRole::General]),
         "task_start" => Some(&[ToolRole::Project, ToolRole::General]),
-        "task_question" => Some(&[ToolRole::Project, ToolRole::Exec, ToolRole::Global, ToolRole::General]),
+        "task_question" => Some(&[
+            ToolRole::Project,
+            ToolRole::Exec,
+            ToolRole::Global,
+            ToolRole::General,
+        ]),
         "task_report" => Some(&[ToolRole::Exec, ToolRole::Project, ToolRole::General]),
         "task_acceptance_submit" => Some(&[ToolRole::Exec, ToolRole::Project, ToolRole::General]),
-        "task_list" => Some(&[ToolRole::Global, ToolRole::Project, ToolRole::Exec, ToolRole::General]),
+        "task_list" => Some(&[
+            ToolRole::Global,
+            ToolRole::Project,
+            ToolRole::Exec,
+            ToolRole::General,
+        ]),
         _ => None,
     }
 }
@@ -457,7 +466,6 @@ struct StartArgs {
     #[serde(default)]
     run_mode: Option<RunMode>,
 }
-
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -547,10 +555,18 @@ pub async fn call(
                     caller_session_id,
                 )
                 .await?;
-            let action = if res.reused { "已复用并提醒" } else { "已派发" };
+            let action = if res.reused {
+                "已复用并提醒"
+            } else {
+                "已派发"
+            };
             let text = format!(
                 "{action}任务 {}（{}）到项目 {}（项目管理器 {}，{}）。",
-                res.task.id, res.task.title, res.task.project, res.manager_session_id, res.delivered.as_str()
+                res.task.id,
+                res.task.title,
+                res.task.project,
+                res.manager_session_id,
+                res.delivered.as_str()
             );
             Ok(ToolOutput {
                 data: json!({
@@ -610,7 +626,11 @@ pub async fn call(
                 res.auto_started.len()
             );
             if !res.pruned_empty_goal_ids.is_empty() {
-                let _ = write!(text, "\n已自动清理因任务清空而孤立的目标：{}", res.pruned_empty_goal_ids.join(", "));
+                let _ = write!(
+                    text,
+                    "\n已自动清理因任务清空而孤立的目标：{}",
+                    res.pruned_empty_goal_ids.join(", ")
+                );
             }
             if !res.empty_goal_ids.is_empty() {
                 let _ = write!(
@@ -635,10 +655,17 @@ pub async fn call(
         "task_start" => {
             let a: StartArgs = parse_args(tool_name, args)?;
             let res = engine.start_execution(&a.task_id, a.run_mode).await?;
-            let verb = if res.reused { "已唤醒复用" } else { "已启动" };
+            let verb = if res.reused {
+                "已唤醒复用"
+            } else {
+                "已启动"
+            };
             let text = format!(
                 "{verb}任务 {} 的执行会话 {}（目录 {}，{}）。",
-                res.task.id, res.session_id, res.task.directory, res.delivered.as_str()
+                res.task.id,
+                res.session_id,
+                res.task.directory,
+                res.delivered.as_str()
             );
             Ok(ToolOutput {
                 data: json!({
@@ -712,7 +739,9 @@ pub async fn call(
         }
         "task_acceptance_submit" => {
             let input: AcceptanceSubmitInput = parse_args(tool_name, args)?;
-            let res = engine.submit_acceptance(input, caller_session_id, role).await?;
+            let res = engine
+                .submit_acceptance(input, caller_session_id, role)
+                .await?;
             Ok(ToolOutput {
                 data: json!({
                     "text": res.summary,
@@ -776,7 +805,11 @@ fn format_task_list_text(
             .as_deref()
             .map(|g| format!(" [goal:{g}]"))
             .unwrap_or_default();
-        let _ = write!(out, "\n- [{}] {} ({}){} — {}", t.status, t.title, t.id, goal_tag, t.project);
+        let _ = write!(
+            out,
+            "\n- [{}] {} ({}){} — {}",
+            t.status, t.title, t.id, goal_tag, t.project
+        );
     }
     for g in graphs {
         let proj_tasks: Vec<TaskRecord> = all_tasks
@@ -797,7 +830,11 @@ fn format_task_list_text(
             let linked = graph::goal_tasks(&goal.id, &proj_tasks);
             let done = linked.iter().filter(|t| t.status == Status::Done).count();
             let total = linked.len();
-            let mut flags = vec![if goal.finalized { "已定型" } else { "草案" }];
+            let mut flags = vec![if goal.finalized {
+                "已定型"
+            } else {
+                "草案"
+            }];
             if goal.paused {
                 flags.push("已暂停");
             }
@@ -826,7 +863,11 @@ fn format_task_list_text(
         let mut gates: Vec<_> = g.gates.iter().collect();
         gates.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
         for gate in gates {
-            let kind = if gate.blocking { "硬门控" } else { "中途软验收" };
+            let kind = if gate.blocking {
+                "硬门控"
+            } else {
+                "中途软验收"
+            };
             let items: Vec<String> = gate
                 .goal_ids
                 .iter()
@@ -881,7 +922,11 @@ fn format_task_list_text(
             .collect();
         if !routes.is_empty() {
             let shown = routes.len().min(20);
-            let extra = if routes.len() > shown { format!(" (+{})", routes.len() - shown) } else { String::new() };
+            let extra = if routes.len() > shown {
+                format!(" (+{})", routes.len() - shown)
+            } else {
+                String::new()
+            };
             let _ = write!(
                 out,
                 "\n宿主可用模型（仅配置参考，不等同允许集合）：[{}]{}",
@@ -912,22 +957,40 @@ mod tests {
     struct DummyBridge(AtomicUsize);
 
     impl HostBridge for DummyBridge {
-        fn create_session(&self, _req: CreateSessionRequest) -> BoxFuture<'_, Result<CreateSessionResponse>> {
+        fn create_session(
+            &self,
+            _req: CreateSessionRequest,
+        ) -> BoxFuture<'_, Result<CreateSessionResponse>> {
             Box::pin(async move {
                 let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
-                Ok(CreateSessionResponse { session_id: format!("s-{n}") })
+                Ok(CreateSessionResponse {
+                    session_id: format!("s-{n}"),
+                })
             })
         }
-        fn deliver_message(&self, _req: DeliverMessageRequest) -> BoxFuture<'_, Result<DeliverMessageResponse>> {
-            Box::pin(async move { Ok(DeliverMessageResponse { transport: DeliveryTransport::Live }) })
+        fn deliver_message(
+            &self,
+            _req: DeliverMessageRequest,
+        ) -> BoxFuture<'_, Result<DeliverMessageResponse>> {
+            Box::pin(async move {
+                Ok(DeliverMessageResponse {
+                    transport: DeliveryTransport::Live,
+                })
+            })
         }
-        fn probe_session(&self, _session_id: String) -> BoxFuture<'_, Result<ProbeSessionResponse>> {
+        fn probe_session(
+            &self,
+            _session_id: String,
+        ) -> BoxFuture<'_, Result<ProbeSessionResponse>> {
             Box::pin(async move { Ok(ProbeSessionResponse::default()) })
         }
         fn list_workspaces(&self) -> BoxFuture<'_, Result<Vec<RawWorkspace>>> {
             Box::pin(async move { Ok(Vec::new()) })
         }
-        fn ensure_workspace_seat(&self, _req: EnsureWorkspaceSeatRequest) -> BoxFuture<'_, Result<()>> {
+        fn ensure_workspace_seat(
+            &self,
+            _req: EnsureWorkspaceSeatRequest,
+        ) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move { Ok(()) })
         }
         fn list_stored_sessions(&self) -> BoxFuture<'_, Result<Vec<StoredHeader>>> {
@@ -943,12 +1006,33 @@ mod tests {
 
     #[test]
     fn specs_filter_exact_roles_and_valid_schemas() {
-        let names = |role: ToolRole| -> Vec<String> {
-            specs(role).into_iter().map(|s| s.name).collect()
-        };
-        assert_eq!(names(ToolRole::Global), vec!["task_dispatch", "task_question", "task_list"]);
-        assert_eq!(names(ToolRole::Project), vec!["task_create", "task_refactor", "task_start", "task_question", "task_report", "task_acceptance_submit", "task_list"]);
-        assert_eq!(names(ToolRole::Exec), vec!["task_question", "task_report", "task_acceptance_submit", "task_list"]);
+        let names =
+            |role: ToolRole| -> Vec<String> { specs(role).into_iter().map(|s| s.name).collect() };
+        assert_eq!(
+            names(ToolRole::Global),
+            vec!["task_dispatch", "task_question", "task_list"]
+        );
+        assert_eq!(
+            names(ToolRole::Project),
+            vec![
+                "task_create",
+                "task_refactor",
+                "task_start",
+                "task_question",
+                "task_report",
+                "task_acceptance_submit",
+                "task_list"
+            ]
+        );
+        assert_eq!(
+            names(ToolRole::Exec),
+            vec![
+                "task_question",
+                "task_report",
+                "task_acceptance_submit",
+                "task_list"
+            ]
+        );
         assert_eq!(names(ToolRole::General).len(), 8);
 
         for spec in specs(ToolRole::General) {
@@ -1008,10 +1092,15 @@ mod tests {
         .unwrap();
         let tid = d.data["taskId"].as_str().unwrap().to_string();
 
-
-        let st = call(&engine, "task_start", json!({ "taskId": tid }), None, ToolRole::Project)
-            .await
-            .unwrap();
+        let st = call(
+            &engine,
+            "task_start",
+            json!({ "taskId": tid }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
         let exec_sid = st.data["sessionId"].as_str().unwrap().to_string();
 
         call(
@@ -1036,7 +1125,10 @@ mod tests {
         .unwrap();
         assert_eq!(dev_rep.data["status"], "running");
         assert_eq!(dev_rep.data["phase"], "testing");
-        let test_sid = dev_rep.data["task"]["testSessionId"].as_str().unwrap().to_string();
+        let test_sid = dev_rep.data["task"]["testSessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // Test submits pass verdict -> task finishes Done and notifies PM.
         let rep = call(
@@ -1051,9 +1143,15 @@ mod tests {
         assert_eq!(rep.data["status"], "done");
         assert_eq!(rep.data["notifiedProjectManager"], true);
 
-        let listed = call(&engine, "task_list", json!({ "status": "done" }), None, ToolRole::General)
-            .await
-            .unwrap();
+        let listed = call(
+            &engine,
+            "task_list",
+            json!({ "status": "done" }),
+            None,
+            ToolRole::General,
+        )
+        .await
+        .unwrap();
         assert_eq!(listed.data["count"], 1);
     }
 
@@ -1093,15 +1191,36 @@ mod tests {
         .await
         .unwrap();
         let ref_text = ref_out.data["text"].as_str().unwrap();
-        assert!(ref_text.contains("g-present"), "task_refactor text must warn about empty goal g-present: {ref_text}");
+        assert!(
+            ref_text.contains("g-present"),
+            "task_refactor text must warn about empty goal g-present: {ref_text}"
+        );
 
-        let listed = call(&engine, "task_list", json!({ "project": proj }), None, ToolRole::Project)
-            .await
-            .unwrap();
+        let listed = call(
+            &engine,
+            "task_list",
+            json!({ "project": proj }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
         let list_text = listed.data["text"].as_str().unwrap();
-        assert!(list_text.contains("g-flow"), "task_list text must include goals: {list_text}");
-        assert!(list_text.contains("g-present"), "task_list text must include empty goal g-present: {list_text}");
-        assert!(list_text.contains("0/0"), "task_list text must include 0/0 count for empty goal: {list_text}");
-        assert!(list_text.contains("gate-final"), "task_list text must include acceptance gates: {list_text}");
+        assert!(
+            list_text.contains("g-flow"),
+            "task_list text must include goals: {list_text}"
+        );
+        assert!(
+            list_text.contains("g-present"),
+            "task_list text must include empty goal g-present: {list_text}"
+        );
+        assert!(
+            list_text.contains("0/0"),
+            "task_list text must include 0/0 count for empty goal: {list_text}"
+        );
+        assert!(
+            list_text.contains("gate-final"),
+            "task_list text must include acceptance gates: {list_text}"
+        );
     }
 }

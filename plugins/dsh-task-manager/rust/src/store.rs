@@ -87,7 +87,10 @@ impl Store {
         let canonical_dir = fs::canonicalize(raw_dir).map_err(|e| {
             OrchestratorError::new(
                 ErrorCode::InternalError,
-                format!("failed to canonicalize state dir {}: {e}", raw_dir.display()),
+                format!(
+                    "failed to canonicalize state dir {}: {e}",
+                    raw_dir.display()
+                ),
             )
         })?;
         let db_path = canonical_dir.join(DB_FILE);
@@ -97,7 +100,8 @@ impl Store {
                 format!("failed to open database {}: {e}", db_path.display()),
             )
         })?;
-        conn.execute_batch(PRAGMAS).map_err(|e| db_err("apply pragmas", e))?;
+        conn.execute_batch(PRAGMAS)
+            .map_err(|e| db_err("apply pragmas", e))?;
         init_v2_schema(&mut conn)?;
         Ok(Self {
             state_dir: canonical_dir,
@@ -142,7 +146,11 @@ impl Store {
     pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>> {
         let conn = self.lock_conn();
         let body: Option<String> = conn
-            .query_row("SELECT body FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
+            .query_row(
+                "SELECT body FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| db_err("get_task", e))?;
         match body {
@@ -165,7 +173,13 @@ impl Store {
             "INSERT INTO tasks (id, project, status, updated_at, body) VALUES (?1, ?2, ?3, ?4, ?5) \
              ON CONFLICT(id) DO UPDATE SET project = excluded.project, status = excluded.status, \
              updated_at = excluded.updated_at, body = excluded.body",
-            params![task.id, task.project, task.status.as_str(), task.updated_at, body],
+            params![
+                task.id,
+                task.project,
+                task.status.as_str(),
+                task.updated_at,
+                body
+            ],
         )
         .map_err(|e| db_err("upsert_task", e))?;
         tx.commit().map_err(|e| db_err("commit upsert_task", e))
@@ -180,7 +194,11 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| db_err("begin mutate_task", e))?;
         let raw: Option<String> = tx
-            .query_row("SELECT body FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
+            .query_row(
+                "SELECT body FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| db_err("read mutate_task", e))?;
         let Some(raw) = raw else {
@@ -199,7 +217,13 @@ impl Store {
         })?;
         tx.execute(
             "UPDATE tasks SET project = ?2, status = ?3, updated_at = ?4, body = ?5 WHERE id = ?1",
-            params![task.id, task.project, task.status.as_str(), task.updated_at, body],
+            params![
+                task.id,
+                task.project,
+                task.status.as_str(),
+                task.updated_at,
+                body
+            ],
         )
         .map_err(|e| db_err("update mutate_task", e))?;
         tx.commit().map_err(|e| db_err("commit mutate_task", e))?;
@@ -279,7 +303,11 @@ impl Store {
             .map_err(|e| db_err("prepare load_sidebar_done", e))?;
         let rows = stmt
             .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })
             .map_err(|e| db_err("query load_sidebar_done", e))?;
         let mut shown = Vec::new();
@@ -319,7 +347,8 @@ impl Store {
                     .map_err(|e| db_err("insert sidebar_done", e))?;
             }
         }
-        tx.commit().map_err(|e| db_err("commit save_sidebar_done", e))
+        tx.commit()
+            .map_err(|e| db_err("commit save_sidebar_done", e))
     }
 
     // --- Active Turns (replaces resume.db) ---
@@ -348,8 +377,11 @@ impl Store {
 
     pub fn drop_turn(&self, session_id: &str) -> Result<()> {
         let conn = self.lock_conn();
-        conn.execute("DELETE FROM active_turns WHERE session_id = ?1", params![session_id])
-            .map_err(|e| db_err("drop_turn", e))?;
+        conn.execute(
+            "DELETE FROM active_turns WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(|e| db_err("drop_turn", e))?;
         Ok(())
     }
 
@@ -402,7 +434,10 @@ impl Store {
         match body {
             Some(raw) => {
                 let graph: ProjectGraph = serde_json::from_str(&raw).map_err(|e| {
-                    OrchestratorError::new(ErrorCode::InternalError, format!("corrupt graph row: {e}"))
+                    OrchestratorError::new(
+                        ErrorCode::InternalError,
+                        format!("corrupt graph row: {e}"),
+                    )
                 })?;
                 Ok(Some(graph))
             }
@@ -426,8 +461,11 @@ impl Store {
 
     pub fn delete_graph(&self, project: &str) -> Result<()> {
         let conn = self.lock_conn();
-        conn.execute("DELETE FROM project_graphs WHERE project = ?1", params![project])
-            .map_err(|e| db_err("delete_graph", e))?;
+        conn.execute(
+            "DELETE FROM project_graphs WHERE project = ?1",
+            params![project],
+        )
+        .map_err(|e| db_err("delete_graph", e))?;
         Ok(())
     }
 
@@ -445,7 +483,10 @@ impl Store {
             .map_err(|e| db_err("load_routing", e))?;
         match raw {
             Some(json_str) => serde_json::from_str(&json_str).map_err(|e| {
-                OrchestratorError::new(ErrorCode::InternalError, format!("corrupt model_routing: {e}"))
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt model_routing: {e}"),
+                )
             }),
             None => Ok(ModelRoutingConfig::default()),
         }
@@ -453,7 +494,10 @@ impl Store {
 
     pub fn save_routing(&self, cfg: &ModelRoutingConfig) -> Result<()> {
         let body = serde_json::to_string(cfg).map_err(|e| {
-            OrchestratorError::new(ErrorCode::InternalError, format!("serialize model_routing: {e}"))
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize model_routing: {e}"),
+            )
         })?;
         let conn = self.lock_conn();
         conn.execute(
@@ -515,14 +559,16 @@ fn init_v2_schema(conn: &mut Connection) -> Result<()> {
              DROP TABLE IF EXISTS meta;",
         )
         .map_err(|e| db_err("drop legacy schema", e))?;
-        tx.execute_batch(DDL_V2).map_err(|e| db_err("create v2 schema", e))?;
+        tx.execute_batch(DDL_V2)
+            .map_err(|e| db_err("create v2 schema", e))?;
         tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)",
             params![SCHEMA_VERSION_KEY, SCHEMA_VERSION_V2],
         )
         .map_err(|e| db_err("write schema_version", e))?;
     } else {
-        tx.execute_batch(DDL_V2).map_err(|e| db_err("ensure v2 schema", e))?;
+        tx.execute_batch(DDL_V2)
+            .map_err(|e| db_err("ensure v2 schema", e))?;
     }
     tx.commit().map_err(|e| db_err("commit schema init", e))
 }
@@ -541,7 +587,10 @@ fn create_state_dir(path: &Path) -> Result<()> {
 }
 
 fn db_err(action: &str, err: rusqlite::Error) -> OrchestratorError {
-    OrchestratorError::new(ErrorCode::InternalError, format!("sqlite {action} failed: {err}"))
+    OrchestratorError::new(
+        ErrorCode::InternalError,
+        format!("sqlite {action} failed: {err}"),
+    )
 }
 
 #[cfg(test)]

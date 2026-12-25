@@ -85,7 +85,6 @@ impl RunMode {
     }
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolRole {
@@ -107,7 +106,6 @@ impl ToolRole {
         }
     }
 }
-
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -222,7 +220,9 @@ impl TaskRecord {
     }
 
     pub fn has_open_blocking_questions(&self) -> bool {
-        self.questions.iter().any(|q| q.answer.is_none() && q.blocking)
+        self.questions
+            .iter()
+            .any(|q| q.answer.is_none() && q.blocking)
     }
 
     pub fn is_waiting_reply(&self) -> bool {
@@ -364,7 +364,11 @@ pub fn review_brief_missing(reading_list: &[ReadingItem], pass_criteria: &[Strin
         missing.push("readingList（要阅读哪些内容）".into());
     }
     for (i, item) in reading_list.iter().enumerate() {
-        for (name, val) in [("title", &item.title), ("location", &item.location), ("focus", &item.focus)] {
+        for (name, val) in [
+            ("title", &item.title),
+            ("location", &item.location),
+            ("focus", &item.focus),
+        ] {
             if val.trim().is_empty() {
                 missing.push(format!("readingList[{i}].{name}"));
             }
@@ -391,13 +395,20 @@ impl ManualAcceptanceGuide {
             missing.push("features（功能点清单）".into());
         }
         for (i, f) in self.features.iter().enumerate() {
-            for (name, val) in [("name", &f.name), ("howToTest", &f.how_to_test), ("expected", &f.expected)] {
+            for (name, val) in [
+                ("name", &f.name),
+                ("howToTest", &f.how_to_test),
+                ("expected", &f.expected),
+            ] {
                 if val.trim().is_empty() {
                     missing.push(format!("features[{i}].{name}"));
                 }
             }
         }
-        missing.extend(review_brief_missing(&self.reading_list, &self.pass_criteria));
+        missing.extend(review_brief_missing(
+            &self.reading_list,
+            &self.pass_criteria,
+        ));
         for (name, val) in [
             ("changedFiles（改动的文件清单）", &self.changed_files),
             ("notDone（未做项清单）", &self.not_done),
@@ -560,7 +571,12 @@ pub fn split_model_route(route: &str) -> Option<(&str, &str)> {
 
 /// Normalize and validate a `ModelRoutingConfig`.
 pub fn normalize_routing_config(raw: ModelRoutingConfig) -> Result<ModelRoutingConfig> {
-    let manager_model = match raw.manager_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let manager_model = match raw
+        .manager_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(route) => {
             let (p, m) = split_model_route(route).ok_or_else(|| {
                 OrchestratorError::new(
@@ -590,7 +606,12 @@ pub fn normalize_routing_config(raw: ModelRoutingConfig) -> Result<ModelRoutingC
             ladder.push(canonical);
         }
     }
-    let acceptance_model = match raw.acceptance_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let acceptance_model = match raw
+        .acceptance_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(route) => {
             let (p, m) = split_model_route(route).ok_or_else(|| {
                 OrchestratorError::new(
@@ -877,7 +898,14 @@ mod tests {
 
     #[test]
     fn status_roundtrip_and_rejects_unknown() {
-        for status in [Status::Queued, Status::Running, Status::Waiting, Status::Paused, Status::Done, Status::Failed] {
+        for status in [
+            Status::Queued,
+            Status::Running,
+            Status::Waiting,
+            Status::Paused,
+            Status::Done,
+            Status::Failed,
+        ] {
             assert_eq!(Status::parse(status.as_str()), Some(status));
         }
         assert_eq!(Status::parse("waiting-check"), None);

@@ -14,7 +14,10 @@ pub const AUTO_GATE_ID: &str = "gate-auto-accept";
 
 /// Return true when a graph contains only automatically materialized nodes.
 pub fn is_auto_only_graph(graph: &ProjectGraph) -> bool {
-    graph.goals.iter().all(|g| g.id.starts_with(AUTO_GOAL_PREFIX))
+    graph
+        .goals
+        .iter()
+        .all(|g| g.id.starts_with(AUTO_GOAL_PREFIX))
         && graph.gates.iter().all(|g| g.id == AUTO_GATE_ID)
 }
 
@@ -46,10 +49,8 @@ pub fn sync_graph_with_tasks(
     });
 
     // 1. Prune orphaned auto-goals (e.g. after task deletion).
-    let referenced_goals: HashSet<&str> = tasks
-        .iter()
-        .filter_map(|t| t.goal_id.as_deref())
-        .collect();
+    let referenced_goals: HashSet<&str> =
+        tasks.iter().filter_map(|t| t.goal_id.as_deref()).collect();
     let orphan_auto: HashSet<String> = graph
         .goals
         .iter()
@@ -72,7 +73,11 @@ pub fn sync_graph_with_tasks(
 
     // 2. Ensure every task belongs to a valid goal node (stable order by created_at).
     let mut ordered: Vec<&TaskRecord> = tasks.iter().collect();
-    ordered.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    ordered.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let mut known_goals: HashSet<String> = graph.goals.iter().map(|g| g.id.clone()).collect();
     let mut task_to_goal: HashMap<String, String> = HashMap::new();
@@ -133,7 +138,8 @@ pub fn sync_graph_with_tasks(
 
     // 3. Project task-level depends_on onto newly created auto-goals (acyclic only).
     if !new_auto_pairs.is_empty() {
-        let task_by_id: HashMap<&str, &TaskRecord> = ordered.iter().map(|t| (t.id.as_str(), *t)).collect();
+        let task_by_id: HashMap<&str, &TaskRecord> =
+            ordered.iter().map(|t| (t.id.as_str(), *t)).collect();
         for (tid, gid) in &new_auto_pairs {
             let Some(t) = task_by_id.get(tid.as_str()) else {
                 continue;
@@ -221,7 +227,10 @@ pub fn validate_graph(graph: &ProjectGraph) -> Result<()> {
     for goal in &graph.goals {
         let id = goal.id.trim();
         if id.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "goal id is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "goal id is required",
+            ));
         }
         if goal.title.trim().is_empty() {
             return Err(OrchestratorError::new(
@@ -240,7 +249,10 @@ pub fn validate_graph(graph: &ProjectGraph) -> Result<()> {
     for gate in &graph.gates {
         let id = gate.id.trim();
         if id.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "gate id is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "gate id is required",
+            ));
         }
         if gate.title.trim().is_empty() {
             return Err(OrchestratorError::new(
@@ -629,7 +641,11 @@ pub fn select_ready_tasks(
         candidates.push((order, task.created_at, task.id.as_str()));
     }
 
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
     candidates
         .into_iter()
         .take(available)
@@ -719,11 +735,17 @@ mod tests {
     fn validate_graph_rejects_cycles_and_dangling_refs() {
         let cyc = ProjectGraph {
             project: "/p".into(),
-            goals: vec![mk_goal("g1", &["g2"], true, 1), mk_goal("g2", &["g1"], true, 2)],
+            goals: vec![
+                mk_goal("g1", &["g2"], true, 1),
+                mk_goal("g2", &["g1"], true, 2),
+            ],
             gates: vec![],
             updated_at: 1,
         };
-        assert_eq!(validate_graph(&cyc).unwrap_err().code, ErrorCode::InvalidInput);
+        assert_eq!(
+            validate_graph(&cyc).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
 
         let gate_cyc = ProjectGraph {
             project: "/p".into(),
@@ -749,7 +771,10 @@ mod tests {
             }],
             updated_at: 1,
         };
-        assert_eq!(validate_graph(&gate_cyc).unwrap_err().code, ErrorCode::InvalidInput);
+        assert_eq!(
+            validate_graph(&gate_cyc).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
 
         let dangling = ProjectGraph {
             project: "/p".into(),
@@ -757,7 +782,10 @@ mod tests {
             gates: vec![],
             updated_at: 1,
         };
-        assert_eq!(validate_graph(&dangling).unwrap_err().code, ErrorCode::InvalidInput);
+        assert_eq!(
+            validate_graph(&dangling).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
     }
 
     #[test]
@@ -866,7 +894,8 @@ mod tests {
         t3.created_at = 30;
         let mut tasks = vec![t1, t2, t3];
 
-        let (graph, updates) = sync_graph_with_tasks("/p", None, &tasks, 100).expect("must generate");
+        let (graph, updates) =
+            sync_graph_with_tasks("/p", None, &tasks, 100).expect("must generate");
         assert!(is_auto_only_graph(&graph));
         assert_eq!(graph.goals.len(), 3);
         assert_eq!(graph.gates.len(), 1);
@@ -888,7 +917,8 @@ mod tests {
 
         // Deleting t3 prunes its auto-goal and removes it from the auto-gate
         tasks.retain(|t| t.id != "cccccccc-3333");
-        let (pruned, updates2) = sync_graph_with_tasks("/p", Some(graph), &tasks, 300).expect("must prune");
+        let (pruned, updates2) =
+            sync_graph_with_tasks("/p", Some(graph), &tasks, 300).expect("must prune");
         assert!(updates2.is_empty());
         assert_eq!(pruned.goals.len(), 2);
         assert_eq!(pruned.gates[0].goal_ids.len(), 2);

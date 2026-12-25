@@ -104,11 +104,7 @@ pub fn live_agent_needs_resume(status: Option<&str>) -> bool {
 }
 
 /// Whether a `resolveAgent` failure means another writer owns the session lock.
-pub fn is_writer_held_error(
-    code: Option<&str>,
-    name: Option<&str>,
-    message: Option<&str>,
-) -> bool {
+pub fn is_writer_held_error(code: Option<&str>, name: Option<&str>, message: Option<&str>) -> bool {
     if code == Some("session/writer-held") || name == Some("SessionAlreadyOwnedError") {
         return true;
     }
@@ -150,9 +146,8 @@ pub fn partition_resumes_with_agents(
     live_ids: &[String],
     live_agents: &[LiveAgent],
 ) -> ResumeSelection {
-    let header_map: Option<HashMap<&str, &StoredHeader>> = headers.map(|list| {
-        list.iter().map(|h| (h.id.as_str(), h)).collect()
-    });
+    let header_map: Option<HashMap<&str, &StoredHeader>> =
+        headers.map(|list| list.iter().map(|h| (h.id.as_str(), h)).collect());
     let archived: HashSet<&str> = archived_ids.iter().map(String::as_str).collect();
     let mut live_running: HashSet<&str> = live_ids.iter().map(String::as_str).collect();
     for agent in live_agents {
@@ -189,9 +184,15 @@ pub fn partition_resumes_with_agents(
 fn root_id<'a>(id: &'a str, map: &HashMap<&'a str, &'a StoredHeader>) -> &'a str {
     let mut current = id;
     for _ in 0..64 {
-        let Some(header) = map.get(current) else { break };
-        let Some(parent) = header.parent_session.as_deref() else { break };
-        if !map.contains_key(parent) { break }
+        let Some(header) = map.get(current) else {
+            break;
+        };
+        let Some(parent) = header.parent_session.as_deref() else {
+            break;
+        };
+        if !map.contains_key(parent) {
+            break;
+        }
         current = parent;
     }
     current
@@ -229,9 +230,15 @@ mod tests {
             }),
         })));
 
-        assert!(interrupted_by_shutdown_value(Some(&json!({"kind": "aborted", "reason": {"kind": "disposed"}}))));
-        assert!(!interrupted_by_shutdown_value(Some(&json!({"kind": "completed"}))));
-        assert!(!interrupted_by_shutdown_value(Some(&json!({"kind": "aborted", "reason": {"kind": "cancelled"}}))));
+        assert!(interrupted_by_shutdown_value(Some(
+            &json!({"kind": "aborted", "reason": {"kind": "disposed"}})
+        )));
+        assert!(!interrupted_by_shutdown_value(Some(
+            &json!({"kind": "completed"})
+        )));
+        assert!(!interrupted_by_shutdown_value(Some(
+            &json!({"kind": "aborted", "reason": {"kind": "cancelled"}})
+        )));
         assert!(!interrupted_by_shutdown_value(None));
     }
 
@@ -247,39 +254,90 @@ mod tests {
         assert!(live_agent_needs_resume(Some("idle")));
         assert!(live_agent_needs_resume(None));
 
-        assert!(is_writer_held_error(Some("session/writer-held"), None, None));
-        assert!(is_writer_held_error(None, Some("SessionAlreadyOwnedError"), None));
-        assert!(is_writer_held_error(None, None, Some("wrapped session/writer-held failure")));
-        assert!(!is_writer_held_error(Some("OTHER"), Some("Error"), Some("network timeout")));
+        assert!(is_writer_held_error(
+            Some("session/writer-held"),
+            None,
+            None
+        ));
+        assert!(is_writer_held_error(
+            None,
+            Some("SessionAlreadyOwnedError"),
+            None
+        ));
+        assert!(is_writer_held_error(
+            None,
+            None,
+            Some("wrapped session/writer-held failure")
+        ));
+        assert!(!is_writer_held_error(
+            Some("OTHER"),
+            Some("Error"),
+            Some("network timeout")
+        ));
     }
 
     #[test]
     fn decide_session_event_tracks_subagent_children_and_keeps_shutdown_turns() {
-        assert_eq!(decide_session_event(Some("subagent"), "turn/start", None), EventDecision::Kept);
-        assert_eq!(decide_session_event(Some("side"), "turn/start", None), EventDecision::Kept);
-        assert_eq!(decide_session_event(None, "turn/start", None), EventDecision::Kept);
-        assert_eq!(decide_session_event(None, "turn/end", Some(&json!({"kind": "completed"}))), EventDecision::Dropped);
         assert_eq!(
-            decide_session_event(None, "turn/end", Some(&json!({"kind": "aborted", "reason": {"kind": "disposed"}}))),
+            decide_session_event(Some("subagent"), "turn/start", None),
             EventDecision::Kept
         );
         assert_eq!(
-            decide_session_event(Some("subagent"), "turn/end", Some(&json!({"kind": "aborted", "reason": {"kind": "parent"}}))),
+            decide_session_event(Some("side"), "turn/start", None),
             EventDecision::Kept
         );
         assert_eq!(
-            decide_session_event(None, "turn/end", Some(&json!({"kind": "aborted", "reason": {"kind": "parent"}}))),
+            decide_session_event(None, "turn/start", None),
+            EventDecision::Kept
+        );
+        assert_eq!(
+            decide_session_event(None, "turn/end", Some(&json!({"kind": "completed"}))),
             EventDecision::Dropped
         );
         assert_eq!(
-            decide_session_event(Some("subagent"), "turn/end", Some(&json!({"kind": "aborted", "reason": {"kind": "user"}}))),
+            decide_session_event(
+                None,
+                "turn/end",
+                Some(&json!({"kind": "aborted", "reason": {"kind": "disposed"}}))
+            ),
+            EventDecision::Kept
+        );
+        assert_eq!(
+            decide_session_event(
+                Some("subagent"),
+                "turn/end",
+                Some(&json!({"kind": "aborted", "reason": {"kind": "parent"}}))
+            ),
+            EventDecision::Kept
+        );
+        assert_eq!(
+            decide_session_event(
+                None,
+                "turn/end",
+                Some(&json!({"kind": "aborted", "reason": {"kind": "parent"}}))
+            ),
             EventDecision::Dropped
         );
         assert_eq!(
-            decide_session_event(Some("subagent"), "turn/end", Some(&json!({"kind": "completed"}))),
+            decide_session_event(
+                Some("subagent"),
+                "turn/end",
+                Some(&json!({"kind": "aborted", "reason": {"kind": "user"}}))
+            ),
             EventDecision::Dropped
         );
-        assert_eq!(decide_session_event(None, "message/delta", None), EventDecision::Ignored);
+        assert_eq!(
+            decide_session_event(
+                Some("subagent"),
+                "turn/end",
+                Some(&json!({"kind": "completed"}))
+            ),
+            EventDecision::Dropped
+        );
+        assert_eq!(
+            decide_session_event(None, "message/delta", None),
+            EventDecision::Ignored
+        );
     }
 
     #[test]
@@ -294,22 +352,56 @@ mod tests {
             "s-vanished".into(),
         ];
         let headers = vec![
-            StoredHeader { id: "s-resume".into(), origin: None, parent_session: None },
-            StoredHeader { id: "s-idle-agent".into(), origin: None, parent_session: None },
-            StoredHeader { id: "s-running".into(), origin: None, parent_session: None },
-            StoredHeader { id: "s-archived".into(), origin: None, parent_session: None },
-            StoredHeader { id: "s-subagent".into(), origin: Some("subagent".into()), parent_session: Some("s-resume".into()) },
-            StoredHeader { id: "s-archived-child".into(), origin: Some("subagent".into()), parent_session: Some("s-archived".into()) },
+            StoredHeader {
+                id: "s-resume".into(),
+                origin: None,
+                parent_session: None,
+            },
+            StoredHeader {
+                id: "s-idle-agent".into(),
+                origin: None,
+                parent_session: None,
+            },
+            StoredHeader {
+                id: "s-running".into(),
+                origin: None,
+                parent_session: None,
+            },
+            StoredHeader {
+                id: "s-archived".into(),
+                origin: None,
+                parent_session: None,
+            },
+            StoredHeader {
+                id: "s-subagent".into(),
+                origin: Some("subagent".into()),
+                parent_session: Some("s-resume".into()),
+            },
+            StoredHeader {
+                id: "s-archived-child".into(),
+                origin: Some("subagent".into()),
+                parent_session: Some("s-archived".into()),
+            },
         ];
         let archived = vec!["s-archived".to_string()];
         let live_agents = vec![
-            LiveAgent { id: "s-idle-agent".into(), status: Some("idle".into()) },
-            LiveAgent { id: "s-running".into(), status: Some("running".into()) },
+            LiveAgent {
+                id: "s-idle-agent".into(),
+                status: Some("idle".into()),
+            },
+            LiveAgent {
+                id: "s-running".into(),
+                status: Some("running".into()),
+            },
         ];
-        let sel = partition_resumes_with_agents(&tracked, Some(&headers), &archived, &[], &live_agents);
+        let sel =
+            partition_resumes_with_agents(&tracked, Some(&headers), &archived, &[], &live_agents);
         assert_eq!(sel.resume, vec!["s-resume", "s-idle-agent", "s-subagent"]);
         assert_eq!(sel.live, vec!["s-running"]);
-        assert_eq!(sel.drop, vec!["s-archived", "s-archived-child", "s-vanished"]);
+        assert_eq!(
+            sel.drop,
+            vec!["s-archived", "s-archived-child", "s-vanished"]
+        );
 
         let plain = partition_resumes(&["a".into(), "b".into()], None, &[], &["b".into()]);
         assert_eq!(plain.resume, vec!["a"]);

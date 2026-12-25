@@ -1,6 +1,8 @@
 //! Async DSH host boundary: exact 8 callbacks defined in contracts.md Section 6.
 
-use crate::models::{ErrorCode, ModelCatalogEntry, OrchestratorError, Result, TimelineSessionSummary};
+use crate::models::{
+    ErrorCode, ModelCatalogEntry, OrchestratorError, Result, TimelineSessionSummary,
+};
 use crate::resume::StoredHeader;
 use crate::workspaces::RawWorkspace;
 use serde::{Deserialize, Serialize};
@@ -83,8 +85,14 @@ pub struct EnsureWorkspaceSeatRequest {
 
 /// Minimal 8-callback DSH host boundary.
 pub trait HostBridge: Send + Sync {
-    fn create_session(&self, req: CreateSessionRequest) -> BoxFuture<'_, Result<CreateSessionResponse>>;
-    fn deliver_message(&self, req: DeliverMessageRequest) -> BoxFuture<'_, Result<DeliverMessageResponse>>;
+    fn create_session(
+        &self,
+        req: CreateSessionRequest,
+    ) -> BoxFuture<'_, Result<CreateSessionResponse>>;
+    fn deliver_message(
+        &self,
+        req: DeliverMessageRequest,
+    ) -> BoxFuture<'_, Result<DeliverMessageResponse>>;
     fn probe_session(&self, session_id: String) -> BoxFuture<'_, Result<ProbeSessionResponse>>;
     fn list_workspaces(&self) -> BoxFuture<'_, Result<Vec<RawWorkspace>>>;
     fn ensure_workspace_seat(&self, req: EnsureWorkspaceSeatRequest) -> BoxFuture<'_, Result<()>>;

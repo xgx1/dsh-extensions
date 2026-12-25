@@ -123,7 +123,11 @@ pub fn execution_brief(task: &TaskRecord, is_retry: bool) -> String {
 }
 
 /// Handoff message sent when the user answers an open question on a task card.
-pub fn question_answer_brief(task: &TaskRecord, question: &TaskQuestion, answer_text: &str) -> String {
+pub fn question_answer_brief(
+    task: &TaskRecord,
+    question: &TaskQuestion,
+    answer_text: &str,
+) -> String {
     format!(
         "# 用户已回复任务问题\n\n\
         - 任务 ID：`{}`\n\
@@ -144,7 +148,10 @@ pub fn report_notification_brief(task: &TaskRecord, report: &TaskReport) -> Stri
         - 标题：{}\n\
         - 状态：`{}`\n\n\
         ## 汇报摘要\n{}\n",
-        task.id, task.title, task.status.as_str(), report.text
+        task.id,
+        task.title,
+        task.status.as_str(),
+        report.text
     );
     if let Some(evidence) = &report.evidence
         && !evidence.is_empty()
@@ -192,11 +199,21 @@ pub fn empty_goal_attention_brief(
     } else {
         "# 编排图存在已就绪的空目标（项目已无运行中会话）"
     };
-    let mut out = format!("{heading}\n\n- 项目目录：`{project}`\n\n## 待处理空目标（0 张关联任务）\n");
+    let mut out =
+        format!("{heading}\n\n- 项目目录：`{project}`\n\n## 待处理空目标（0 张关联任务）\n");
     for g in goals {
-        let batch = g.batch.as_deref().map(|b| format!(" [{b}]")).unwrap_or_default();
+        let batch = g
+            .batch
+            .as_deref()
+            .map(|b| format!(" [{b}]"))
+            .unwrap_or_default();
         let _ = writeln!(out, "- `{}` · {}{}", g.id, g.title, batch);
-        if let Some(desc) = g.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(desc) = g
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let _ = writeln!(out, "  说明：{desc}");
         }
     }
@@ -243,7 +260,11 @@ pub fn test_session_brief(
     let _ = writeln!(out, "- 任务 ID：`{}`", task.id);
     let _ = writeln!(out, "- 标题：{}", task.title);
     let _ = writeln!(out, "- 项目目录：`{}`", task.project);
-    let _ = writeln!(out, "- 工作目录：`{}`（与开发会话共享同一工作树，请直接在此目录跑测与补测）", task.directory);
+    let _ = writeln!(
+        out,
+        "- 工作目录：`{}`（与开发会话共享同一工作树，请直接在此目录跑测与补测）",
+        task.directory
+    );
     if let Some(branch) = task.worktree_branch.as_deref() {
         let _ = writeln!(out, "- 隔离分支：`{branch}`（严禁自动 `git merge`）");
     }
@@ -370,7 +391,11 @@ pub fn acceptance_session_brief(
 
     out.push_str("\n## 本次待验收的功能目标与已完成改动\n");
     for g in goals {
-        let _ = writeln!(out, "### 目标 `{}` · {}\n{}", g.goal_id, g.goal_title, g.tasks_summary);
+        let _ = writeln!(
+            out,
+            "### 目标 `{}` · {}\n{}",
+            g.goal_id, g.goal_title, g.tasks_summary
+        );
     }
 
     if !diff_summaries.is_empty() {
@@ -438,9 +463,24 @@ pub fn acceptance_ready_pm_brief(
         ## 未做项\n{}\n",
         gate.id,
         gate.title,
-        guide.reading_list.iter().map(|r| format!("- {}（{}）：{}", r.title, r.location, r.focus)).collect::<Vec<_>>().join("\n"),
-        guide.pass_criteria.iter().map(|c| format!("- {}", c)).collect::<Vec<_>>().join("\n"),
-        guide.features.iter().map(|f| format!("- {}", f.name)).collect::<Vec<_>>().join("\n"),
+        guide
+            .reading_list
+            .iter()
+            .map(|r| format!("- {}（{}）：{}", r.title, r.location, r.focus))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        guide
+            .pass_criteria
+            .iter()
+            .map(|c| format!("- {}", c))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        guide
+            .features
+            .iter()
+            .map(|f| format!("- {}", f.name))
+            .collect::<Vec<_>>()
+            .join("\n"),
         guide.not_done
     )
 }
@@ -506,7 +546,12 @@ mod tests {
             title: "MyAI".into(),
             path: "/mnt/Storage/projects-legacy/MyAI".into(),
         }];
-        let brief = global_manager_brief("修一下登录页", Some("/mnt/Storage/projects-legacy/MyAI"), Some("webhook"), &ws);
+        let brief = global_manager_brief(
+            "修一下登录页",
+            Some("/mnt/Storage/projects-legacy/MyAI"),
+            Some("webhook"),
+            &ws,
+        );
         assert!(brief.contains("MyAI"));
         assert!(brief.contains("/mnt/Storage/projects-legacy/MyAI"));
         assert!(brief.contains("webhook"));

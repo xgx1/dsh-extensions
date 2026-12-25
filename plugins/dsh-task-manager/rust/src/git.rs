@@ -26,7 +26,11 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     }
 }
 
-pub async fn git_output(cwd: &Path, args: &[&str], timeout_secs: u64) -> std::result::Result<String, String> {
+pub async fn git_output(
+    cwd: &Path,
+    args: &[&str],
+    timeout_secs: u64,
+) -> std::result::Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd).args(args);
     let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
@@ -48,14 +52,19 @@ pub async fn git_root_of(dir: &Path) -> String {
         return norm.to_string_lossy().to_string();
     }
     match git_output(&norm, &["rev-parse", "--show-toplevel"], 10).await {
-        Ok(root) if !root.is_empty() => normalize_lexical(Path::new(&root)).to_string_lossy().to_string(),
+        Ok(root) if !root.is_empty() => normalize_lexical(Path::new(&root))
+            .to_string_lossy()
+            .to_string(),
         _ => norm.to_string_lossy().to_string(),
     }
 }
 
 /// Check whether `dir` is inside a git repository.
 pub async fn is_git_repo(dir: &Path) -> bool {
-    dir.is_dir() && git_output(dir, &["rev-parse", "--show-toplevel"], 10).await.is_ok()
+    dir.is_dir()
+        && git_output(dir, &["rev-parse", "--show-toplevel"], 10)
+            .await
+            .is_ok()
 }
 
 /// Ensure a directory exists (creates it if missing, rejects existing regular files).
@@ -91,19 +100,20 @@ pub async fn validate_branch_name(repo_root: &Path, branch: &str) -> Result<()> 
     git_output(repo_root, &["check-ref-format", "--branch", trimmed], 10)
         .await
         .map(|_| ())
-        .map_err(|e| OrchestratorError::new(ErrorCode::InvalidInput, format!("invalid branch name: {e}")))
+        .map_err(|e| {
+            OrchestratorError::new(ErrorCode::InvalidInput, format!("invalid branch name: {e}"))
+        })
 }
 
 /// Create an isolated git worktree + new branch under `<state_dir>/worktrees/<task_short>`.
-pub async fn create_worktree(
-    repo_root: &Path,
-    worktree_dir: &Path,
-    branch: &str,
-) -> Result<()> {
+pub async fn create_worktree(repo_root: &Path, worktree_dir: &Path, branch: &str) -> Result<()> {
     if !is_git_repo(repo_root).await {
         return Err(OrchestratorError::new(
             ErrorCode::NotGitRepo,
-            format!("{} is not a git repository; use cwd mode instead", repo_root.display()),
+            format!(
+                "{} is not a git repository; use cwd mode instead",
+                repo_root.display()
+            ),
         ));
     }
     validate_branch_name(repo_root, branch).await?;
@@ -111,7 +121,10 @@ pub async fn create_worktree(
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
             OrchestratorError::new(
                 ErrorCode::WorktreeFailed,
-                format!("failed to prepare worktree parent {}: {e}", parent.display()),
+                format!(
+                    "failed to prepare worktree parent {}: {e}",
+                    parent.display()
+                ),
             )
         })?;
     }
@@ -119,7 +132,12 @@ pub async fn create_worktree(
     git_output(repo_root, &["worktree", "add", "-b", branch, &target], 30)
         .await
         .map(|_| ())
-        .map_err(|e| OrchestratorError::new(ErrorCode::WorktreeFailed, format!("git worktree add failed: {e}")))
+        .map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::WorktreeFailed,
+                format!("git worktree add failed: {e}"),
+            )
+        })
 }
 
 /// Best-effort rollback / cleanup of a worktree and its branch.
@@ -137,30 +155,44 @@ pub async fn diff_summary(dir: &Path) -> Option<String> {
     if !is_git_repo(dir).await {
         return None;
     }
-    let status = git_output(dir, &["status", "--short"], 10).await.unwrap_or_default();
+    let status = git_output(dir, &["status", "--short"], 10)
+        .await
+        .unwrap_or_default();
     let diff = match git_output(dir, &["diff", "--stat", "HEAD"], 10).await {
         Ok(s) => s,
-        Err(_) => git_output(dir, &["diff", "--stat"], 10).await.unwrap_or_default(),
+        Err(_) => git_output(dir, &["diff", "--stat"], 10)
+            .await
+            .unwrap_or_default(),
     };
     let mut parts = Vec::new();
     if !status.trim().is_empty() {
-        let capped: String = status.lines().take(40).collect::<Vec<_>>().join("
-");
-        parts.push(format!("git status:
-{capped}"));
+        let capped: String = status.lines().take(40).collect::<Vec<_>>().join(
+            "
+",
+        );
+        parts.push(format!(
+            "git status:
+{capped}"
+        ));
     }
     if !diff.trim().is_empty() {
-        let capped: String = diff.lines().take(40).collect::<Vec<_>>().join("
-");
-        parts.push(format!("git diff --stat:
-{capped}"));
+        let capped: String = diff.lines().take(40).collect::<Vec<_>>().join(
+            "
+",
+        );
+        parts.push(format!(
+            "git diff --stat:
+{capped}"
+        ));
     }
     if parts.is_empty() {
         return None;
     }
-    let joined = parts.join("
+    let joined = parts.join(
+        "
 
-");
+",
+    );
     Some(joined.chars().take(3500).collect())
 }
 
@@ -171,11 +203,19 @@ mod tests {
 
     async fn init_repo(dir: &Path) {
         git_output(dir, &["init", "-b", "main"], 15).await.unwrap();
-        git_output(dir, &["config", "user.email", "test@example.com"], 10).await.unwrap();
-        git_output(dir, &["config", "user.name", "Test"], 10).await.unwrap();
-        tokio::fs::write(dir.join("README.md"), "hi\n").await.unwrap();
+        git_output(dir, &["config", "user.email", "test@example.com"], 10)
+            .await
+            .unwrap();
+        git_output(dir, &["config", "user.name", "Test"], 10)
+            .await
+            .unwrap();
+        tokio::fs::write(dir.join("README.md"), "hi\n")
+            .await
+            .unwrap();
         git_output(dir, &["add", "README.md"], 10).await.unwrap();
-        git_output(dir, &["commit", "-m", "init"], 15).await.unwrap();
+        git_output(dir, &["commit", "-m", "init"], 15)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -189,10 +229,15 @@ mod tests {
 
         let repo = TempDir::new().unwrap();
         init_repo(repo.path()).await;
-        assert_eq!(git_root_of(repo.path()).await, repo.path().canonicalize().unwrap().to_string_lossy());
+        assert_eq!(
+            git_root_of(repo.path()).await,
+            repo.path().canonicalize().unwrap().to_string_lossy()
+        );
 
         let wt = wt_parent.path().join("wt-ok");
-        create_worktree(repo.path(), &wt, "task/demo").await.unwrap();
+        create_worktree(repo.path(), &wt, "task/demo")
+            .await
+            .unwrap();
         assert!(wt.join("README.md").is_file());
 
         remove_worktree(repo.path(), &wt, Some("task/demo")).await;

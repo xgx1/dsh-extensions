@@ -56,14 +56,18 @@ pub struct HttpResponse {
 
 fn base_headers() -> BTreeMap<String, String> {
     let mut h = BTreeMap::new();
-    h.insert("content-type".into(), "application/json; charset=utf-8".into());
+    h.insert(
+        "content-type".into(),
+        "application/json; charset=utf-8".into(),
+    );
     h.insert("cache-control".into(), "no-store".into());
     h
 }
 
 fn json_response(status: u16, payload: &impl Serialize) -> HttpResponse {
     let body = serde_json::to_string(payload).unwrap_or_else(|e| {
-        json!({ "error": format!("serialization error: {e}"), "code": "INTERNAL_ERROR" }).to_string()
+        json!({ "error": format!("serialization error: {e}"), "code": "INTERNAL_ERROR" })
+            .to_string()
     });
     HttpResponse {
         status,
@@ -73,10 +77,7 @@ fn json_response(status: u16, payload: &impl Serialize) -> HttpResponse {
 }
 
 fn error_response(status: u16, code: &str, message: impl Into<String>) -> HttpResponse {
-    json_response(
-        status,
-        &json!({ "error": message.into(), "code": code }),
-    )
+    json_response(status, &json!({ "error": message.into(), "code": code }))
 }
 
 fn orch_error_response(err: OrchestratorError) -> HttpResponse {
@@ -84,7 +85,11 @@ fn orch_error_response(err: OrchestratorError) -> HttpResponse {
 }
 
 fn method_not_allowed(allow: &str) -> HttpResponse {
-    let mut res = error_response(405, "METHOD_NOT_ALLOWED", format!("method not allowed; allowed: {allow}"));
+    let mut res = error_response(
+        405,
+        "METHOD_NOT_ALLOWED",
+        format!("method not allowed; allowed: {allow}"),
+    );
     res.headers.insert("allow".into(), allow.into());
     res
 }
@@ -111,20 +116,28 @@ fn normalize_path(path: &str) -> &str {
 fn parse_json_body<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T, HttpResponse> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(error_response(400, "INVALID_INPUT", "request body must be a JSON object"));
+        return Err(error_response(
+            400,
+            "INVALID_INPUT",
+            "request body must be a JSON object",
+        ));
     }
-    let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-        error_response(400, "INVALID_INPUT", format!("invalid JSON body: {e}"))
-    })?;
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|e| error_response(400, "INVALID_INPUT", format!("invalid JSON body: {e}")))?;
     if !val.is_object() {
-        return Err(error_response(400, "INVALID_INPUT", "request body must be a JSON object"));
+        return Err(error_response(
+            400,
+            "INVALID_INPUT",
+            "request body must be a JSON object",
+        ));
     }
-    serde_json::from_value(val).map_err(|e| {
-        error_response(400, "INVALID_INPUT", format!("invalid request fields: {e}"))
-    })
+    serde_json::from_value(val)
+        .map_err(|e| error_response(400, "INVALID_INPUT", format!("invalid request fields: {e}")))
 }
 
-fn parse_optional_json_body<T: Default + for<'de> Deserialize<'de>>(raw: &str) -> Result<T, HttpResponse> {
+fn parse_optional_json_body<T: Default + for<'de> Deserialize<'de>>(
+    raw: &str,
+) -> Result<T, HttpResponse> {
     if raw.trim().is_empty() {
         return Ok(T::default());
     }
@@ -240,14 +253,13 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
         | "/plugins/dsh-task-manager/guide/launch"
         | "/plugins/dsh-task-manager/trigger"
         | "/plugins/dsh-task-manager/reconcile" => "POST",
-        "/plugins/dsh-task-manager/sidebar-done" | "/plugins/dsh-task-manager/routing" => "GET, PUT",
+        "/plugins/dsh-task-manager/sidebar-done" | "/plugins/dsh-task-manager/routing" => {
+            "GET, PUT"
+        }
         _ => return error_response(404, "NOT_FOUND", format!("unknown route: {path}")),
     };
 
-    let method_ok = allowed
-        .split(',')
-        .map(str::trim)
-        .any(|m| m == method);
+    let method_ok = allowed.split(',').map(str::trim).any(|m| m == method);
     if !method_ok {
         return method_not_allowed(allowed);
     }
@@ -257,7 +269,11 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
     }
 
     if matches!(method.as_str(), "POST" | "PUT")
-        && let Some(ct) = req.content_type.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(ct) = req
+            .content_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         && !is_json_content_type(ct)
     {
         return error_response(
@@ -453,7 +469,10 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 Ok(b) => b,
                 Err(res) => return res,
             };
-            match engine.launch_acceptance_guide(&body.project, &body.gate_id).await {
+            match engine
+                .launch_acceptance_guide(&body.project, &body.gate_id)
+                .await
+            {
                 Ok(out) => json_response(200, &out),
                 Err(e) => orch_error_response(e),
             }
@@ -485,22 +504,40 @@ mod tests {
     struct StubBridge(AtomicUsize);
 
     impl HostBridge for StubBridge {
-        fn create_session(&self, _req: CreateSessionRequest) -> BoxFuture<'_, OrchResult<CreateSessionResponse>> {
+        fn create_session(
+            &self,
+            _req: CreateSessionRequest,
+        ) -> BoxFuture<'_, OrchResult<CreateSessionResponse>> {
             Box::pin(async move {
                 let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
-                Ok(CreateSessionResponse { session_id: format!("h-{n}") })
+                Ok(CreateSessionResponse {
+                    session_id: format!("h-{n}"),
+                })
             })
         }
-        fn deliver_message(&self, _req: DeliverMessageRequest) -> BoxFuture<'_, OrchResult<DeliverMessageResponse>> {
-            Box::pin(async move { Ok(DeliverMessageResponse { transport: DeliveryTransport::Live }) })
+        fn deliver_message(
+            &self,
+            _req: DeliverMessageRequest,
+        ) -> BoxFuture<'_, OrchResult<DeliverMessageResponse>> {
+            Box::pin(async move {
+                Ok(DeliverMessageResponse {
+                    transport: DeliveryTransport::Live,
+                })
+            })
         }
-        fn probe_session(&self, _session_id: String) -> BoxFuture<'_, OrchResult<ProbeSessionResponse>> {
+        fn probe_session(
+            &self,
+            _session_id: String,
+        ) -> BoxFuture<'_, OrchResult<ProbeSessionResponse>> {
             Box::pin(async move { Ok(ProbeSessionResponse::default()) })
         }
         fn list_workspaces(&self) -> BoxFuture<'_, OrchResult<Vec<RawWorkspace>>> {
             Box::pin(async move { Ok(Vec::new()) })
         }
-        fn ensure_workspace_seat(&self, _req: EnsureWorkspaceSeatRequest) -> BoxFuture<'_, OrchResult<()>> {
+        fn ensure_workspace_seat(
+            &self,
+            _req: EnsureWorkspaceSeatRequest,
+        ) -> BoxFuture<'_, OrchResult<()>> {
             Box::pin(async move { Ok(()) })
         }
         fn list_stored_sessions(&self) -> BoxFuture<'_, OrchResult<Vec<StoredHeader>>> {
@@ -541,22 +578,44 @@ mod tests {
         assert_eq!(route_paths().len(), 15);
 
         // guide/launch on a project without a manual guide -> 404
-        let r_launch = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/guide/launch", r#"{"project":"/nope","gateId":"g"}"#)).await;
+        let r_launch = handle_http(
+            &engine,
+            req(
+                "POST",
+                "/plugins/dsh-task-manager/guide/launch",
+                r#"{"project":"/nope","gateId":"g"}"#,
+            ),
+        )
+        .await;
         assert_eq!(r_launch.status, 404);
 
         // 404 unknown
         let r404 = handle_http(&engine, req("GET", "/plugins/dsh-task-manager/nope", "")).await;
         assert_eq!(r404.status, 404);
-        assert_eq!(r404.headers.get("cache-control").map(String::as_str), Some("no-store"));
+        assert_eq!(
+            r404.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
 
         // 405 + Allow
-        let r405 = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/state", "{}")).await;
+        let r405 = handle_http(
+            &engine,
+            req("POST", "/plugins/dsh-task-manager/state", "{}"),
+        )
+        .await;
         assert_eq!(r405.status, 405);
         assert_eq!(r405.headers.get("allow").map(String::as_str), Some("GET"));
 
-        let r405_sd = handle_http(&engine, req("DELETE", "/plugins/dsh-task-manager/sidebar-done", "")).await;
+        let r405_sd = handle_http(
+            &engine,
+            req("DELETE", "/plugins/dsh-task-manager/sidebar-done", ""),
+        )
+        .await;
         assert_eq!(r405_sd.status, 405);
-        assert_eq!(r405_sd.headers.get("allow").map(String::as_str), Some("GET, PUT"));
+        assert_eq!(
+            r405_sd.headers.get("allow").map(String::as_str),
+            Some("GET, PUT")
+        );
 
         // 413 bodyTooLarge flag and >512 KiB body
         let mut big_flag = req("POST", "/plugins/dsh-task-manager/dispatch", "{}");
@@ -564,15 +623,35 @@ mod tests {
         assert_eq!(handle_http(&engine, big_flag).await.status, 413);
 
         let big_body = "x".repeat(MAX_BODY_BYTES + 1);
-        assert_eq!(handle_http(&engine, req("POST", "/plugins/dsh-task-manager/dispatch", &big_body)).await.status, 413);
+        assert_eq!(
+            handle_http(
+                &engine,
+                req("POST", "/plugins/dsh-task-manager/dispatch", &big_body)
+            )
+            .await
+            .status,
+            413
+        );
 
         // 415 explicit non-JSON Content-Type on POST/PUT
-        let mut bad_ct = req("POST", "/plugins/dsh-task-manager/dispatch", r#"{"text":"hi"}"#);
+        let mut bad_ct = req(
+            "POST",
+            "/plugins/dsh-task-manager/dispatch",
+            r#"{"text":"hi"}"#,
+        );
         bad_ct.content_type = Some("text/plain".into());
         assert_eq!(handle_http(&engine, bad_ct).await.status, 415);
 
         // 400 malformed JSON
-        assert_eq!(handle_http(&engine, req("POST", "/plugins/dsh-task-manager/tasks", "{bad")).await.status, 400);
+        assert_eq!(
+            handle_http(
+                &engine,
+                req("POST", "/plugins/dsh-task-manager/tasks", "{bad")
+            )
+            .await
+            .status,
+            400
+        );
     }
 
     #[tokio::test]
@@ -589,38 +668,123 @@ mod tests {
         );
         let proj = tmp.path().join("proj").to_string_lossy().to_string();
 
-        assert_eq!(handle_http(&engine, req("GET", "/plugins/dsh-task-manager/state", "")).await.status, 200);
-        assert_eq!(handle_http(&engine, req("GET", "/plugins/dsh-task-manager/context", "")).await.status, 200);
-        assert_eq!(handle_http(&engine, req("POST", "/plugins/dsh-task-manager/dispatch", r#"{"text":"派发测试"}"#)).await.status, 200);
-        assert_eq!(handle_http(&engine, req("POST", "/plugins/dsh-task-manager/trigger", r#"{"text":"触发测试","source":"hook"}"#)).await.status, 200);
+        assert_eq!(
+            handle_http(&engine, req("GET", "/plugins/dsh-task-manager/state", ""))
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            handle_http(&engine, req("GET", "/plugins/dsh-task-manager/context", ""))
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            handle_http(
+                &engine,
+                req(
+                    "POST",
+                    "/plugins/dsh-task-manager/dispatch",
+                    r#"{"text":"派发测试"}"#
+                )
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_http(
+                &engine,
+                req(
+                    "POST",
+                    "/plugins/dsh-task-manager/trigger",
+                    r#"{"text":"触发测试","source":"hook"}"#
+                )
+            )
+            .await
+            .status,
+            200
+        );
 
         let create_body = json!({ "content": "做验收", "project": proj }).to_string();
-        let created = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/tasks", &create_body)).await;
+        let created = handle_http(
+            &engine,
+            req("POST", "/plugins/dsh-task-manager/tasks", &create_body),
+        )
+        .await;
         assert_eq!(created.status, 201);
         let created_val: Value = serde_json::from_str(&created.body).unwrap();
         let tid = created_val["id"].as_str().unwrap().to_string();
 
-        let start_res = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/start", &json!({ "taskId": tid }).to_string())).await;
+        let start_res = handle_http(
+            &engine,
+            req(
+                "POST",
+                "/plugins/dsh-task-manager/start",
+                &json!({ "taskId": tid }).to_string(),
+            ),
+        )
+        .await;
         assert_eq!(start_res.status, 200);
 
         // Delete on running returns 409 TASK_RUNNING
-        let del_running = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/status", &json!({ "taskId": tid, "action": "delete" }).to_string())).await;
+        let del_running = handle_http(
+            &engine,
+            req(
+                "POST",
+                "/plugins/dsh-task-manager/status",
+                &json!({ "taskId": tid, "action": "delete" }).to_string(),
+            ),
+        )
+        .await;
         assert_eq!(del_running.status, 409);
 
         // Bulk retry failed accepts an optional project filter
-        let retry_failed = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/retry-failed", r#"{"project":"/nope"}"#)).await;
+        let retry_failed = handle_http(
+            &engine,
+            req(
+                "POST",
+                "/plugins/dsh-task-manager/retry-failed",
+                r#"{"project":"/nope"}"#,
+            ),
+        )
+        .await;
         assert_eq!(retry_failed.status, 200);
         assert!(retry_failed.body.contains("\"retried\":[]"));
 
         // Add question via engine, then answer via HTTP
-        let (_, q) = engine.add_question(&tid, "确认？", None, false).await.unwrap();
-        let ans_res = handle_http(&engine, req("POST", "/plugins/dsh-task-manager/answer", &json!({ "taskId": tid, "questionId": q.id, "text": "确认" }).to_string())).await;
+        let (_, q) = engine
+            .add_question(&tid, "确认？", None, false)
+            .await
+            .unwrap();
+        let ans_res = handle_http(
+            &engine,
+            req(
+                "POST",
+                "/plugins/dsh-task-manager/answer",
+                &json!({ "taskId": tid, "questionId": q.id, "text": "确认" }).to_string(),
+            ),
+        )
+        .await;
         assert_eq!(ans_res.status, 200);
 
         // Sidebar done PUT + GET
-        let put_sd = handle_http(&engine, req("PUT", "/plugins/dsh-task-manager/sidebar-done", r#"{"shown":["s1"],"unread":["s1"]}"#)).await;
+        let put_sd = handle_http(
+            &engine,
+            req(
+                "PUT",
+                "/plugins/dsh-task-manager/sidebar-done",
+                r#"{"shown":["s1"],"unread":["s1"]}"#,
+            ),
+        )
+        .await;
         assert_eq!(put_sd.status, 200);
-        let get_sd = handle_http(&engine, req("GET", "/plugins/dsh-task-manager/sidebar-done", "")).await;
+        let get_sd = handle_http(
+            &engine,
+            req("GET", "/plugins/dsh-task-manager/sidebar-done", ""),
+        )
+        .await;
         assert_eq!(get_sd.status, 200);
         assert!(get_sd.body.contains("s1"));
 

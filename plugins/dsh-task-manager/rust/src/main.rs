@@ -25,7 +25,10 @@ fn resolve_state_dir(
     cli_arg: Option<String>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<PathBuf> {
-    if let Some(dir) = cli_arg.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+    if let Some(dir) = cli_arg
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
         return Ok(PathBuf::from(dir));
     }
     if let Some(dir) = env_var(env, "DSH_TASK_MANAGER_STATE_DIR") {
@@ -58,10 +61,12 @@ fn process_env() -> impl Fn(&str) -> Option<String> {
 }
 
 fn build_handler(engine: Arc<TaskManagerEngine>) -> RequestHandler {
-    Arc::new(move |method: String, params: Value| -> BoxFuture<'static, Result<Value>> {
-        let engine = Arc::clone(&engine);
-        Box::pin(async move { dispatch_rpc(engine.as_ref(), &method, params).await })
-    })
+    Arc::new(
+        move |method: String, params: Value| -> BoxFuture<'static, Result<Value>> {
+            let engine = Arc::clone(&engine);
+            Box::pin(async move { dispatch_rpc(engine.as_ref(), &method, params).await })
+        },
+    )
 }
 
 async fn run() -> std::result::Result<(), String> {
@@ -81,7 +86,10 @@ async fn run() -> std::result::Result<(), String> {
             cfg,
         )))
     };
-    eprintln!("[core] stdio rpc up, state dir {}", store.state_dir().display());
+    eprintln!(
+        "[core] stdio rpc up, state dir {}",
+        store.state_dir().display()
+    );
     let res = serve_stdio(tokio::io::stdin(), tokio::io::stdout(), make).await;
     store.checkpoint_truncate();
     res.map_err(|e| format!("stdio rpc loop failed: {e}"))
@@ -111,10 +119,26 @@ mod tests {
 
     #[test]
     fn resolves_state_dir_precedence() {
-        assert_eq!(resolve_state_dir(Some("/cli".into()), &env(&[("HOME", "/h")])).unwrap(), PathBuf::from("/cli"));
-        assert_eq!(resolve_state_dir(None, &env(&[("HOME", "/h"), ("DSH_TASK_MANAGER_STATE_DIR", "/env")])).unwrap(), PathBuf::from("/env"));
-        assert_eq!(resolve_state_dir(None, &env(&[("HOME", "/h"), ("DSH_HOME", "/dsh")])).unwrap(), PathBuf::from("/dsh/task-manager"));
-        assert_eq!(resolve_state_dir(None, &env(&[("HOME", "/h")])).unwrap(), PathBuf::from("/h/.dsh/task-manager"));
+        assert_eq!(
+            resolve_state_dir(Some("/cli".into()), &env(&[("HOME", "/h")])).unwrap(),
+            PathBuf::from("/cli")
+        );
+        assert_eq!(
+            resolve_state_dir(
+                None,
+                &env(&[("HOME", "/h"), ("DSH_TASK_MANAGER_STATE_DIR", "/env")])
+            )
+            .unwrap(),
+            PathBuf::from("/env")
+        );
+        assert_eq!(
+            resolve_state_dir(None, &env(&[("HOME", "/h"), ("DSH_HOME", "/dsh")])).unwrap(),
+            PathBuf::from("/dsh/task-manager")
+        );
+        assert_eq!(
+            resolve_state_dir(None, &env(&[("HOME", "/h")])).unwrap(),
+            PathBuf::from("/h/.dsh/task-manager")
+        );
         assert!(resolve_state_dir(None, &env(&[])).is_err());
     }
 }

@@ -3,8 +3,7 @@
 
 use crate::bridge::{
     BoxFuture, CreateSessionRequest, CreateSessionResponse, DeliverMessageRequest,
-    DeliverMessageResponse, EnsureWorkspaceSeatRequest, HostBridge, ProbeSessionResponse,
-    host_err,
+    DeliverMessageResponse, EnsureWorkspaceSeatRequest, HostBridge, ProbeSessionResponse, host_err,
 };
 use crate::http::{self, HttpRequest};
 use crate::models::{ErrorCode, OrchestratorError, Result, ToolRole, VERSION};
@@ -389,11 +388,17 @@ struct SelectModelResponse {
 }
 
 impl HostBridge for RpcHostBridge {
-    fn create_session(&self, req: CreateSessionRequest) -> BoxFuture<'_, Result<CreateSessionResponse>> {
+    fn create_session(
+        &self,
+        req: CreateSessionRequest,
+    ) -> BoxFuture<'_, Result<CreateSessionResponse>> {
         Box::pin(async move { self.client.call_host("createSession", &req).await })
     }
 
-    fn deliver_message(&self, req: DeliverMessageRequest) -> BoxFuture<'_, Result<DeliverMessageResponse>> {
+    fn deliver_message(
+        &self,
+        req: DeliverMessageRequest,
+    ) -> BoxFuture<'_, Result<DeliverMessageResponse>> {
         Box::pin(async move { self.client.call_host("deliverMessage", &req).await })
     }
 
@@ -407,7 +412,8 @@ impl HostBridge for RpcHostBridge {
 
     fn list_workspaces(&self) -> BoxFuture<'_, Result<Vec<RawWorkspace>>> {
         Box::pin(async move {
-            let res: WorkspacesResponse = self.client.call_host("listWorkspaces", &json!({})).await?;
+            let res: WorkspacesResponse =
+                self.client.call_host("listWorkspaces", &json!({})).await?;
             Ok(res.workspaces)
         })
     }
@@ -421,14 +427,20 @@ impl HostBridge for RpcHostBridge {
 
     fn list_stored_sessions(&self) -> BoxFuture<'_, Result<Vec<StoredHeader>>> {
         Box::pin(async move {
-            let res: StoredSessionsResponse = self.client.call_host("listStoredSessions", &json!({})).await?;
+            let res: StoredSessionsResponse = self
+                .client
+                .call_host("listStoredSessions", &json!({}))
+                .await?;
             Ok(res.sessions)
         })
     }
 
     fn list_archived_sessions(&self) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async move {
-            let res: ArchivedSessionsResponse = self.client.call_host("listArchivedSessions", &json!({})).await?;
+            let res: ArchivedSessionsResponse = self
+                .client
+                .call_host("listArchivedSessions", &json!({}))
+                .await?;
             Ok(res.ids)
         })
     }
@@ -446,14 +458,20 @@ impl HostBridge for RpcHostBridge {
     fn read_timeline_progress(
         &self,
         session_ids: Vec<String>,
-    ) -> BoxFuture<'_, Result<std::collections::BTreeMap<String, crate::models::TimelineSessionSummary>>> {
+    ) -> BoxFuture<
+        '_,
+        Result<std::collections::BTreeMap<String, crate::models::TimelineSessionSummary>>,
+    > {
         Box::pin(async move {
             if session_ids.is_empty() {
                 return Ok(std::collections::BTreeMap::new());
             }
             let res: TimelineProgressResponse = self
                 .client
-                .call_host("readTimelineProgress", &TimelineProgressParams { session_ids })
+                .call_host(
+                    "readTimelineProgress",
+                    &TimelineProgressParams { session_ids },
+                )
                 .await?;
             Ok(res.summaries)
         })
@@ -480,7 +498,8 @@ impl HostBridge for RpcHostBridge {
             if !res.ok {
                 return Err(OrchestratorError::new(
                     ErrorCode::InternalError,
-                    res.error.unwrap_or_else(|| "the host refused to apply the model".into()),
+                    res.error
+                        .unwrap_or_else(|| "the host refused to apply the model".into()),
                 ));
             }
             Ok(())
@@ -588,7 +607,10 @@ fn parse_role(raw: Option<&str>) -> Result<ToolRole> {
 fn parse_params<T: DeserializeOwned>(method: &str, params: Value) -> Result<T> {
     let normalized = if params.is_null() { json!({}) } else { params };
     serde_json::from_value(normalized).map_err(|e| {
-        OrchestratorError::new(ErrorCode::InvalidInput, format!("invalid params for {method}: {e}"))
+        OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid params for {method}: {e}"),
+        )
     })
 }
 
@@ -598,7 +620,8 @@ pub async fn dispatch_rpc(
     method: &str,
     params: Value,
 ) -> Result<Value> {
-    let internal = |e: serde_json::Error| OrchestratorError::new(ErrorCode::InternalError, e.to_string());
+    let internal =
+        |e: serde_json::Error| OrchestratorError::new(ErrorCode::InternalError, e.to_string());
     match method {
         "engine.ping" => Ok(json!({ "ok": true, "version": VERSION })),
         "tool.specs" => {
@@ -609,7 +632,10 @@ pub async fn dispatch_rpc(
         "tool.call" => {
             let p: ToolCallParams = parse_params(method, params)?;
             if p.name.trim().is_empty() {
-                return Err(OrchestratorError::new(ErrorCode::InvalidInput, "tool.call requires name"));
+                return Err(OrchestratorError::new(
+                    ErrorCode::InvalidInput,
+                    "tool.call requires name",
+                ));
             }
             let role = parse_role(p.role.as_deref())?;
             let caller = p
@@ -657,11 +683,8 @@ pub async fn dispatch_rpc(
         }
         "resume.classify_error" => {
             let p: ResumeClassifyErrorParams = parse_params(method, params)?;
-            let writer_held = engine.classify_error(
-                p.code.as_deref(),
-                p.name.as_deref(),
-                p.message.as_deref(),
-            );
+            let writer_held =
+                engine.classify_error(p.code.as_deref(), p.name.as_deref(), p.message.as_deref());
             Ok(json!({ "writerHeld": writer_held }))
         }
         "resume.check_goal" => {
@@ -774,7 +797,9 @@ async fn drain_in_flight(in_flight: &mut JoinSet<()>, grace: Duration) {
     }
     let wait_all = async {
         while let Some(res) = in_flight.join_next().await {
-            if let Err(err) = res && err.is_panic() {
+            if let Err(err) = res
+                && err.is_panic()
+            {
                 eprintln!("[rpc] handler task panicked: {err}");
             }
         }
@@ -823,7 +848,10 @@ where
         match read_line_bounded(&mut buf_reader, config.max_line_bytes).await {
             Ok(BoundedLine::Eof) => break,
             Ok(BoundedLine::TooLong) => {
-                eprintln!("[rpc] ignoring inbound line exceeding {} bytes", config.max_line_bytes);
+                eprintln!(
+                    "[rpc] ignoring inbound line exceeding {} bytes",
+                    config.max_line_bytes
+                );
                 continue;
             }
             Err(err) => {
@@ -866,18 +894,17 @@ where
                                 result: Some(json!({ "ok": true })),
                                 error: None,
                             }) {
-                                let _ = tokio::time::timeout(
-                                    config.shutdown_grace,
-                                    tx.send(line),
-                                )
-                                .await;
+                                let _ = tokio::time::timeout(config.shutdown_grace, tx.send(line))
+                                    .await;
                             }
                             close_reason = "rpc server shutting down";
                             break;
                         }
 
                         while let Some(res) = in_flight.try_join_next() {
-                            if let Err(err) = res && err.is_panic() {
+                            if let Err(err) = res
+                                && err.is_panic()
+                            {
                                 eprintln!("[rpc] handler task panicked: {err}");
                             }
                         }
@@ -891,9 +918,10 @@ where
                                     self.0.abort();
                                 }
                             }
-                            let mut inner = AbortOnDrop(tokio::spawn(async move {
-                                handler(method, params).await
-                            }));
+                            let mut inner =
+                                AbortOnDrop(tokio::spawn(
+                                    async move { handler(method, params).await },
+                                ));
                             let outcome = match (&mut inner.0).await {
                                 Ok(res) => res,
                                 Err(join_err) => {
@@ -932,7 +960,9 @@ where
                         eprintln!("[rpc] ignoring unexpected inbound res frame id={id}");
                     }
                     RpcFrame::HostReq { id, method, .. } => {
-                        eprintln!("[rpc] ignoring unexpected inbound host_req id={id} method={method}");
+                        eprintln!(
+                            "[rpc] ignoring unexpected inbound host_req id={id} method={method}"
+                        );
                     }
                 }
             }
@@ -1038,21 +1068,50 @@ mod tests {
         }));
 
         // Trigger panic first and verify server stays alive.
-        send_frame(&mut peer_w, &RpcFrame::Req { id: 1, method: "boom".into(), params: json!({}) }).await;
+        send_frame(
+            &mut peer_w,
+            &RpcFrame::Req {
+                id: 1,
+                method: "boom".into(),
+                params: json!({}),
+            },
+        )
+        .await;
         match recv_frame(&mut peer_r).await {
-            RpcFrame::Res { id: 1, error: Some(err), .. } => assert_eq!(err.code.as_deref(), Some("INTERNAL_ERROR")),
+            RpcFrame::Res {
+                id: 1,
+                error: Some(err),
+                ..
+            } => assert_eq!(err.code.as_deref(), Some("INTERNAL_ERROR")),
             other => panic!("expected error res, got {other:?}"),
         }
 
         // Exercise all 8 host callbacks in sequence.
-        send_frame(&mut peer_w, &RpcFrame::Req { id: 2, method: "all8".into(), params: json!({}) }).await;
+        send_frame(
+            &mut peer_w,
+            &RpcFrame::Req {
+                id: 2,
+                method: "all8".into(),
+                params: json!({}),
+            },
+        )
+        .await;
         let expected = [
             ("createSession", json!({ "sessionId": "s-1" })),
             ("deliverMessage", json!({ "transport": "live" })),
-            ("probeSession", json!({ "live": true, "status": "running", "lastActivityMs": 1234 })),
-            ("listWorkspaces", json!({ "workspaces": [{ "path": "/repo", "title": "repo" }] })),
+            (
+                "probeSession",
+                json!({ "live": true, "status": "running", "lastActivityMs": 1234 }),
+            ),
+            (
+                "listWorkspaces",
+                json!({ "workspaces": [{ "path": "/repo", "title": "repo" }] }),
+            ),
             ("ensureWorkspaceSeat", json!({})),
-            ("listStoredSessions", json!({ "sessions": [{ "id": "s-1" }] })),
+            (
+                "listStoredSessions",
+                json!({ "sessions": [{ "id": "s-1" }] }),
+            ),
             ("listArchivedSessions", json!({ "ids": ["old-1"] })),
             ("getGoalPhase", json!({ "phase": "active" })),
         ];
@@ -1060,13 +1119,25 @@ mod tests {
             match recv_frame(&mut peer_r).await {
                 RpcFrame::HostReq { id, method, .. } => {
                     assert_eq!(method, expected_method);
-                    send_frame(&mut peer_w, &RpcFrame::HostRes { id, result: Some(reply), error: None }).await;
+                    send_frame(
+                        &mut peer_w,
+                        &RpcFrame::HostRes {
+                            id,
+                            result: Some(reply),
+                            error: None,
+                        },
+                    )
+                    .await;
                 }
                 other => panic!("expected host_req {expected_method}, got {other:?}"),
             }
         }
         match recv_frame(&mut peer_r).await {
-            RpcFrame::Res { id: 2, result: Some(val), error: None } => {
+            RpcFrame::Res {
+                id: 2,
+                result: Some(val),
+                error: None,
+            } => {
                 assert_eq!(val["sid"], "s-1");
                 assert_eq!(val["transport"], DeliveryTransport::Live.as_str());
                 assert_eq!(val["live"], true);
@@ -1080,8 +1151,23 @@ mod tests {
 
         // Malformed line is ignored, then clean shutdown exits.
         peer_w.write_all(b"not-json\n").await.unwrap();
-        send_frame(&mut peer_w, &RpcFrame::Req { id: 3, method: "shutdown".into(), params: json!({}) }).await;
-        assert!(matches!(recv_frame(&mut peer_r).await, RpcFrame::Res { id: 3, result: Some(_), error: None }));
+        send_frame(
+            &mut peer_w,
+            &RpcFrame::Req {
+                id: 3,
+                method: "shutdown".into(),
+                params: json!({}),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_frame(&mut peer_r).await,
+            RpcFrame::Res {
+                id: 3,
+                result: Some(_),
+                error: None
+            }
+        ));
         server.await.unwrap().unwrap();
     }
 
@@ -1106,10 +1192,25 @@ mod tests {
             })
         }));
 
-        send_frame(&mut peer_w, &RpcFrame::Req { id: 1, method: "slow".into(), params: json!({}) }).await;
-        assert!(matches!(recv_frame(&mut peer_r).await, RpcFrame::HostReq { .. }));
+        send_frame(
+            &mut peer_w,
+            &RpcFrame::Req {
+                id: 1,
+                method: "slow".into(),
+                params: json!({}),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_frame(&mut peer_r).await,
+            RpcFrame::HostReq { .. }
+        ));
         match recv_frame(&mut peer_r).await {
-            RpcFrame::Res { id: 1, error: Some(err), .. } => {
+            RpcFrame::Res {
+                id: 1,
+                error: Some(err),
+                ..
+            } => {
                 assert_eq!(err.code.as_deref(), Some("DELIVERY_UNAVAILABLE"));
             }
             other => panic!("expected timeout error, got {other:?}"),

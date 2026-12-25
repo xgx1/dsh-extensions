@@ -99,7 +99,9 @@ impl Harness {
                 json!({ "sessionId": format!("e2e-sid-{n}") })
             }
             "deliverMessage" => json!({ "transport": "live" }),
-            "probeSession" => json!({ "live": true, "status": "running", "lastActivityMs": 999_999_999_999i64 }),
+            "probeSession" => {
+                json!({ "live": true, "status": "running", "lastActivityMs": 999_999_999_999i64 })
+            }
             "listWorkspaces" => json!({ "workspaces": self.workspaces }),
             "ensureWorkspaceSeat" => json!({}),
             "listStoredSessions" => json!({ "sessions": [] }),
@@ -138,10 +140,42 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
     assert_eq!(ping["version"], "0.8.0");
 
     // 2. tool.specs(role) + hard role enforcement
-    assert_eq!(h.call("tool.specs", json!({ "role": "global" })).await.unwrap().as_array().unwrap().len(), 3);
-    assert_eq!(h.call("tool.specs", json!({ "role": "project" })).await.unwrap().as_array().unwrap().len(), 7);
-    assert_eq!(h.call("tool.specs", json!({ "role": "exec" })).await.unwrap().as_array().unwrap().len(), 4);
-    assert_eq!(h.call("tool.specs", json!({})).await.unwrap().as_array().unwrap().len(), 8);
+    assert_eq!(
+        h.call("tool.specs", json!({ "role": "global" }))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        h.call("tool.specs", json!({ "role": "project" }))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(
+        h.call("tool.specs", json!({ "role": "exec" }))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        h.call("tool.specs", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
 
     let forbidden = h
         .call(
@@ -312,7 +346,10 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
         .unwrap();
     assert_eq!(dev_rep["data"]["status"], "running");
     assert_eq!(dev_rep["data"]["phase"], "testing");
-    let test_sid = dev_rep["data"]["task"]["testSessionId"].as_str().unwrap().to_string();
+    let test_sid = dev_rep["data"]["task"]["testSessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_ne!(test_sid, exec_sid);
 
     // Test session passes -> Done + notifies PM + starts Acceptance Session on auto-gate
@@ -333,17 +370,26 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
 
     // 6. resume.event + resume.sweep_select + helpers
     let ev1 = h
-        .call("resume.event", json!({ "sessionId": "rs-1", "eventType": "turn/start" }))
+        .call(
+            "resume.event",
+            json!({ "sessionId": "rs-1", "eventType": "turn/start" }),
+        )
         .await
         .unwrap();
     assert_eq!(ev1["decision"], "kept");
     let ev2 = h
-        .call("resume.event", json!({ "sessionId": "rs-2", "eventType": "turn/start" }))
+        .call(
+            "resume.event",
+            json!({ "sessionId": "rs-2", "eventType": "turn/start" }),
+        )
         .await
         .unwrap();
     assert_eq!(ev2["decision"], "kept");
     let ev3 = h
-        .call("resume.event", json!({ "sessionId": "rs-sub", "origin": "subagent", "eventType": "turn/start" }))
+        .call(
+            "resume.event",
+            json!({ "sessionId": "rs-sub", "origin": "subagent", "eventType": "turn/start" }),
+        )
         .await
         .unwrap();
     assert_eq!(ev3["decision"], "ignored");
@@ -371,16 +417,40 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
     assert_eq!(sweep["live"], json!(["rs-2"]));
     assert_eq!(sweep["drop"], json!([]));
 
-    assert_eq!(h.call("resume.classify_error", json!({ "code": "session/writer-held" })).await.unwrap()["writerHeld"], true);
-    assert_eq!(h.call("resume.check_goal", json!({ "phase": "paused" })).await.unwrap()["blocks"], true);
-    assert_eq!(h.call("resume.check_live", json!({ "status": "idle" })).await.unwrap()["needsResume"], true);
-    assert_eq!(h.call("resume.drop", json!({ "sessionId": "rs-2" })).await.unwrap()["ok"], true);
+    assert_eq!(
+        h.call(
+            "resume.classify_error",
+            json!({ "code": "session/writer-held" })
+        )
+        .await
+        .unwrap()["writerHeld"],
+        true
+    );
+    assert_eq!(
+        h.call("resume.check_goal", json!({ "phase": "paused" }))
+            .await
+            .unwrap()["blocks"],
+        true
+    );
+    assert_eq!(
+        h.call("resume.check_live", json!({ "status": "idle" }))
+            .await
+            .unwrap()["needsResume"],
+        true
+    );
+    assert_eq!(
+        h.call("resume.drop", json!({ "sessionId": "rs-2" }))
+            .await
+            .unwrap()["ok"],
+        true
+    );
 
     // Verify host callbacks were actually exercised over stdio.
-    let counts: HashMap<String, usize> = h.host_calls.iter().fold(HashMap::new(), |mut acc, (m, _)| {
-        *acc.entry(m.clone()).or_insert(0) += 1;
-        acc
-    });
+    let counts: HashMap<String, usize> =
+        h.host_calls.iter().fold(HashMap::new(), |mut acc, (m, _)| {
+            *acc.entry(m.clone()).or_insert(0) += 1;
+            acc
+        });
     assert!(counts.get("createSession").copied().unwrap_or(0) >= 3);
     assert!(counts.get("deliverMessage").copied().unwrap_or(0) >= 5);
     assert!(counts.get("listWorkspaces").copied().unwrap_or(0) >= 2);
@@ -388,7 +458,10 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
 
     // 7. Clean EOF shutdown + WAL durability check
     let status = h.close_eof().await;
-    assert!(status.success(), "expected clean exit 0 on EOF, got {status}");
+    assert!(
+        status.success(),
+        "expected clean exit 0 on EOF, got {status}"
+    );
 
     let reopened = Store::open(&state_dir).unwrap();
     assert_eq!(reopened.list_tasks().unwrap().len(), 2);

@@ -13,14 +13,14 @@ use crate::briefs;
 use crate::git;
 use crate::graph;
 use crate::models::{
-    AcceptanceGate, AcceptanceState, ContextInfo, EXEC_PRESET, ErrorCode, GLOBAL_MANAGER_PRESET,
-    FeaturePoint, GateDecision, GateVerdict, GoalNode, MAX_ACCEPTANCE_ROUNDS, MAX_AUTO_RETRIES,
-    MAX_CONCURRENT_PER_PROJECT, MAX_TEST_ROUNDS, MAX_VERDICT_NUDGES, ManagerEntry,
-    ManualAcceptanceGuide, ModelAttempt, ModelCatalogEntry, ModelRoutingConfig, OrchestratorError,
-    PROJECT_MANAGER_PRESET, ProjectGraph, QuestionAnswer, ReadingItem, Result, RunMode, SidebarDoneState,
-    StateSnapshot, Status, TaskPhase, TaskQuestion, TaskRecord, TaskReport, ToolRole, auto_title,
-    normalize_routing_config, now_ms, split_model_route, strip_done_title_suffix,
-    summarize_projects, validate_session_ids,
+    AcceptanceGate, AcceptanceState, ContextInfo, EXEC_PRESET, ErrorCode, FeaturePoint,
+    GLOBAL_MANAGER_PRESET, GateDecision, GateVerdict, GoalNode, MAX_ACCEPTANCE_ROUNDS,
+    MAX_AUTO_RETRIES, MAX_CONCURRENT_PER_PROJECT, MAX_TEST_ROUNDS, MAX_VERDICT_NUDGES,
+    ManagerEntry, ManualAcceptanceGuide, ModelAttempt, ModelCatalogEntry, ModelRoutingConfig,
+    OrchestratorError, PROJECT_MANAGER_PRESET, ProjectGraph, QuestionAnswer, ReadingItem, Result,
+    RunMode, SidebarDoneState, StateSnapshot, Status, TaskPhase, TaskQuestion, TaskRecord,
+    TaskReport, ToolRole, auto_title, normalize_routing_config, now_ms, split_model_route,
+    strip_done_title_suffix, summarize_projects, validate_session_ids,
 };
 use crate::resume::{self, EventDecision, LiveAgent, ResumeSelection, StoredHeader};
 use crate::store::Store;
@@ -74,7 +74,6 @@ pub struct EngineConfig {
     pub process_cwd: PathBuf,
     pub home_dir: Option<PathBuf>,
 }
-
 
 #[derive(Debug, Clone)]
 pub struct DispatchProjectInput {
@@ -459,14 +458,21 @@ fn clip_launch_output(text: &str) -> String {
     if text.chars().count() <= GUIDE_LAUNCH_OUTPUT_MAX {
         return text.to_string();
     }
-    format!("{}…（输出过长已截断）", text.chars().take(GUIDE_LAUNCH_OUTPUT_MAX).collect::<String>())
+    format!(
+        "{}…（输出过长已截断）",
+        text.chars()
+            .take(GUIDE_LAUNCH_OUTPUT_MAX)
+            .collect::<String>()
+    )
 }
 
 /// 用户生产桌面上的 niri 窗口 id（与启动命令同一套环境变量，才问得到生产合成器）。
 async fn prod_niri_window_ids() -> Option<Vec<u64>> {
     let out = Command::new("bash")
         .arg("-lc")
-        .arg(format!("{GUIDE_LAUNCH_PRELUDE}; niri msg --json windows 2>/dev/null"))
+        .arg(format!(
+            "{GUIDE_LAUNCH_PRELUDE}; niri msg --json windows 2>/dev/null"
+        ))
         .stdin(Stdio::null())
         .output()
         .await
@@ -476,20 +482,30 @@ async fn prod_niri_window_ids() -> Option<Vec<u64>> {
 
 fn parse_niri_window_ids(stdout: &[u8]) -> Option<Vec<u64>> {
     let windows = serde_json::from_slice::<Value>(stdout).ok()?;
-    Some(windows.as_array()?.iter().filter_map(|w| w.get("id")?.as_u64()).collect())
+    Some(
+        windows
+            .as_array()?
+            .iter()
+            .filter_map(|w| w.get("id")?.as_u64())
+            .collect(),
+    )
 }
 
 /// niri 平铺布局下新窗口落在可视区外且不抢焦点，用户会以为「点了没反应」：启动后把新窗口拉到眼前。
 async fn reveal_launched_window(before: Vec<u64>) {
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let Some(ids) = prod_niri_window_ids().await else { continue };
+        let Some(ids) = prod_niri_window_ids().await else {
+            continue;
+        };
         let Some(id) = ids.iter().copied().filter(|id| !before.contains(id)).max() else {
             continue;
         };
         let _ = Command::new("bash")
             .arg("-lc")
-            .arg(format!("{GUIDE_LAUNCH_PRELUDE}; niri msg action focus-window --id {id}"))
+            .arg(format!(
+                "{GUIDE_LAUNCH_PRELUDE}; niri msg action focus-window --id {id}"
+            ))
             .output()
             .await;
         return;
@@ -629,7 +645,10 @@ impl TaskManagerEngine {
     fn resolve_path(&self, raw: &str) -> Result<PathBuf> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "project path is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "project path is required",
+            ));
         }
         let expanded = if trimmed == "~" {
             self.cfg
@@ -654,7 +673,10 @@ impl TaskManagerEngine {
     fn load_task(&self, task_id: &str) -> Result<TaskRecord> {
         let trimmed = task_id.trim();
         if trimmed.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "taskId is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "taskId is required",
+            ));
         }
         self.store.get_task(trimmed)?.ok_or_else(|| {
             OrchestratorError::new(ErrorCode::TaskNotFound, format!("task {trimmed} not found"))
@@ -733,8 +755,16 @@ impl TaskManagerEngine {
         let console = self.store.load_console()?;
         let mut seen = HashSet::new();
         let mut exec_sids: Vec<String> = Vec::new();
-        for t in tasks.iter().filter(|t| matches!(t.status, Status::Running | Status::Waiting | Status::Paused | Status::Done)) {
-            for sid in [t.exec_session_id.as_deref(), t.test_session_id.as_deref()].into_iter().flatten() {
+        for t in tasks.iter().filter(|t| {
+            matches!(
+                t.status,
+                Status::Running | Status::Waiting | Status::Paused | Status::Done
+            )
+        }) {
+            for sid in [t.exec_session_id.as_deref(), t.test_session_id.as_deref()]
+                .into_iter()
+                .flatten()
+            {
                 if exec_sids.len() < 64 && seen.insert(sid.to_string()) {
                     exec_sids.push(sid.to_string());
                 }
@@ -753,7 +783,10 @@ impl TaskManagerEngine {
         let timeline = if exec_sids.is_empty() {
             BTreeMap::new()
         } else {
-            self.bridge.read_timeline_progress(exec_sids).await.unwrap_or_default()
+            self.bridge
+                .read_timeline_progress(exec_sids)
+                .await
+                .unwrap_or_default()
         };
         let routing = self.store.load_routing().unwrap_or_default();
         let available_models = self.bridge.list_model_catalog().await.unwrap_or_default();
@@ -793,7 +826,10 @@ impl TaskManagerEngine {
     /// Production save path (`PUT /routing`): normalize, reject any route the host does not
     /// offer (an unregistered provider or removed model would otherwise persist and only fail
     /// later at dispatch), then store.
-    pub async fn save_routing_checked(&self, raw: ModelRoutingConfig) -> Result<ModelRoutingConfig> {
+    pub async fn save_routing_checked(
+        &self,
+        raw: ModelRoutingConfig,
+    ) -> Result<ModelRoutingConfig> {
         let normalized = normalize_routing_config(raw)?;
         let catalog = self.bridge.list_model_catalog().await.unwrap_or_default();
         if !catalog.is_empty() {
@@ -890,11 +926,17 @@ impl TaskManagerEngine {
             );
             return Err(OrchestratorError::new(
                 ErrorCode::InvalidInput,
-                format!("model route {canonical:?} is not offered by this host; pick one from availableModels"),
+                format!(
+                    "model route {canonical:?} is not offered by this host; pick one from availableModels"
+                ),
             ));
         }
         self.bridge
-            .select_model(session_id.to_string(), provider.to_string(), model.to_string())
+            .select_model(
+                session_id.to_string(),
+                provider.to_string(),
+                model.to_string(),
+            )
             .await
     }
 
@@ -950,7 +992,9 @@ impl TaskManagerEngine {
         if !catalog.is_empty() && !catalog.iter().any(|entry| entry.route == route) {
             return Err(OrchestratorError::new(
                 ErrorCode::InvalidInput,
-                format!("model route {route:?} is not offered by this host; pick one from availableModels"),
+                format!(
+                    "model route {route:?} is not offered by this host; pick one from availableModels"
+                ),
             ));
         }
         Ok(route)
@@ -958,7 +1002,11 @@ impl TaskManagerEngine {
 
     /// Validate a per-task execution model chosen by AI/user: it must be inside the configured
     /// escalation ladder and offered by the host catalog. `aiAutoSelect` gating is caller's job.
-    async fn check_task_model_route(&self, raw: &str, routing: &ModelRoutingConfig) -> Result<String> {
+    async fn check_task_model_route(
+        &self,
+        raw: &str,
+        routing: &ModelRoutingConfig,
+    ) -> Result<String> {
         let route = Self::canonical_model_route(raw).ok_or_else(|| {
             OrchestratorError::new(
                 ErrorCode::InvalidInput,
@@ -1073,7 +1121,9 @@ impl TaskManagerEngine {
             .model
             .as_deref()
             .and_then(|m| routing.escalation_ladder.iter().position(|r| r == m))
-            .unwrap_or_else(|| (task.escalation_index as usize).min(routing.escalation_ladder.len() - 2));
+            .unwrap_or_else(|| {
+                (task.escalation_index as usize).min(routing.escalation_ladder.len() - 2)
+            });
         let test_idx = (dev_idx + 1).min(routing.escalation_ladder.len() - 1);
         Ok(routing.escalation_ladder[test_idx].clone())
     }
@@ -1126,7 +1176,11 @@ impl TaskManagerEngine {
             })
     }
 
-    fn resolve_next_escalated_model(&self, task: &TaskRecord, explicit_next: Option<&str>) -> Option<(String, u32)> {
+    fn resolve_next_escalated_model(
+        &self,
+        task: &TaskRecord,
+        explicit_next: Option<&str>,
+    ) -> Option<(String, u32)> {
         let routing = self.store.load_routing().unwrap_or_default();
         let ladder = &routing.escalation_ladder;
         if let Some(raw) = explicit_next.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1153,15 +1207,21 @@ impl TaskManagerEngine {
         Some((ladder[next_idx].clone(), next_idx as u32))
     }
 
-
     fn model_ladder_rank(&self, route: &str) -> Option<usize> {
         let routing = self.store.load_routing().unwrap_or_default();
         let canonical = Self::canonical_model_route(route)?;
-        routing.escalation_ladder.iter().position(|r| r == &canonical)
+        routing
+            .escalation_ladder
+            .iter()
+            .position(|r| r == &canonical)
     }
 
     fn task_error_key(task_id: &str, phase: TaskPhase) -> String {
-        let tag = if phase == TaskPhase::Testing { "testing" } else { "dev" };
+        let tag = if phase == TaskPhase::Testing {
+            "testing"
+        } else {
+            "dev"
+        };
         format!("task:{task_id}:{tag}")
     }
 
@@ -1174,7 +1234,9 @@ impl TaskManagerEngine {
             return;
         };
         if let Ok(mut map) = self.errored_models.lock() {
-            map.entry(key.to_string()).or_default().insert(m.to_string());
+            map.entry(key.to_string())
+                .or_default()
+                .insert(m.to_string());
         }
     }
 
@@ -1233,9 +1295,8 @@ impl TaskManagerEngine {
         }
         let tried = self.get_errored_models(error_key);
         let cur = current_model.map(str::trim).filter(|s| !s.is_empty());
-        let is_eligible = |candidate: &str| -> bool {
-            cur != Some(candidate) && !tried.contains(candidate)
-        };
+        let is_eligible =
+            |candidate: &str| -> bool { cur != Some(candidate) && !tried.contains(candidate) };
 
         let start_idx = match cur.and_then(|c| ladder.iter().position(|r| r == c)) {
             Some(pos) => pos + 1,
@@ -1322,13 +1383,10 @@ impl TaskManagerEngine {
         } else {
             console.projects.get(scope).cloned()
         };
-        let manager_model = self
-            .store
-            .load_routing()
-            .ok()
-            .and_then(|r| r.manager_model);
+        let manager_model = self.store.load_routing().ok().and_then(|r| r.manager_model);
         if let Some(entry) = existing {
-            self.apply_manager_model(&entry.session_id, manager_model.as_deref()).await?;
+            self.apply_manager_model(&entry.session_id, manager_model.as_deref())
+                .await?;
             return Ok(entry);
         }
         let cwd_str = git::ensure_project_dir(cwd).await?;
@@ -1339,7 +1397,8 @@ impl TaskManagerEngine {
                 agent_preset: preset.to_string(),
             })
             .await?;
-        self.apply_manager_model(&created.session_id, manager_model.as_deref()).await?;
+        self.apply_manager_model(&created.session_id, manager_model.as_deref())
+            .await?;
         let stamp = now_ms();
         let entry = ManagerEntry {
             session_id: created.session_id.clone(),
@@ -1368,13 +1427,21 @@ impl TaskManagerEngine {
     ) -> Result<ConsoleDispatchResult> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "dispatch text is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "dispatch text is required",
+            ));
         }
         let hint = project_hint.map(str::trim).filter(|s| !s.is_empty());
         let src = source.map(str::trim).filter(|s| !s.is_empty());
         let console_dir = self.console_dir();
         let manager = self
-            .ensure_manager_session("global", &console_dir, GLOBAL_MANAGER_PRESET, Some("任务台·大管理器".into()))
+            .ensure_manager_session(
+                "global",
+                &console_dir,
+                GLOBAL_MANAGER_PRESET,
+                Some("任务台·大管理器".into()),
+            )
             .await?;
         let ctx = self.context_info().await?;
         let brief = briefs::global_manager_brief(trimmed, hint, src, &ctx.workspaces);
@@ -1399,7 +1466,10 @@ impl TaskManagerEngine {
     ) -> Result<ProjectDispatchResult> {
         let content = input.text.trim();
         if content.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "task text is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "task text is required",
+            ));
         }
         let resolved = self.resolve_path(&input.project)?;
         let dir = git::ensure_project_dir(&resolved).await?;
@@ -1428,15 +1498,11 @@ impl TaskManagerEngine {
                     .and_then(|c| c.global.map(|g| g.session_id))
             });
 
-        let existing = self
-            .store
-            .list_tasks()?
-            .into_iter()
-            .find(|t| {
-                matches!(t.status, Status::Queued | Status::Running | Status::Waiting)
-                    && t.project == project_root
-                    && t.content.trim() == content
-            });
+        let existing = self.store.list_tasks()?.into_iter().find(|t| {
+            matches!(t.status, Status::Queued | Status::Running | Status::Waiting)
+                && t.project == project_root
+                && t.content.trim() == content
+        });
 
         let (task, reused) = if let Some(found) = existing {
             let updated = self.store.mutate_task(&found.id, |t| {
@@ -1542,7 +1608,10 @@ impl TaskManagerEngine {
     ) -> Result<TaskRecord> {
         let content = input.content.trim();
         if content.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "task content is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "task content is required",
+            ));
         }
         let resolved = self.resolve_path(&input.project)?;
         let dir = git::ensure_project_dir(&resolved).await?;
@@ -1570,10 +1639,19 @@ impl TaskManagerEngine {
         // Only an explicit model under AI auto-select is honored, and never one the host no longer
         // offers or one outside the configured escalation ladder.
         let routing = self.store.load_routing().unwrap_or_default();
-        let model = match input.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) if routing.ai_auto_select => Some(self.check_task_model_route(raw, &routing).await?),
+        let model = match input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) if routing.ai_auto_select => {
+                Some(self.check_task_model_route(raw, &routing).await?)
+            }
             Some(raw) => {
-                eprintln!("[routing] ignoring per-task model {raw:?} on task_create because aiAutoSelect is off");
+                eprintln!(
+                    "[routing] ignoring per-task model {raw:?} on task_create because aiAutoSelect is off"
+                );
                 None
             }
             None => None,
@@ -1606,11 +1684,7 @@ impl TaskManagerEngine {
                 .map(ToString::to_string),
             goal_id: input.goal_id.and_then(trim_opt),
             batch: input.batch.and_then(trim_opt),
-            depends_on: input
-                .depends_on
-                .into_iter()
-                .filter_map(trim_opt)
-                .collect(),
+            depends_on: input.depends_on.into_iter().filter_map(trim_opt).collect(),
             pause_reason: None,
             model,
             escalation_index: 0,
@@ -1645,7 +1719,8 @@ impl TaskManagerEngine {
     ) -> Result<StartResult> {
         let mut res = {
             let _task_guard = self.task_locks.lock(task_id).await;
-            self.start_execution_locked(task_id, run_mode_override).await?
+            self.start_execution_locked(task_id, run_mode_override)
+                .await?
         };
         self.sync_project_graph(&res.task.project).await;
         if let Ok(Some(fresh)) = self.store.get_task(&res.task.id) {
@@ -1659,7 +1734,8 @@ impl TaskManagerEngine {
         task_id: &str,
         run_mode_override: Option<RunMode>,
     ) -> Result<StartResult> {
-        self.start_execution_inner_locked(task_id, run_mode_override, false, None, None).await
+        self.start_execution_inner_locked(task_id, run_mode_override, false, None, None)
+            .await
     }
 
     async fn start_execution_inner_locked(
@@ -1706,7 +1782,11 @@ impl TaskManagerEngine {
         let (exec_dir, wt_branch, wt_path) = match run_mode {
             RunMode::Cwd => {
                 let dir = git::ensure_project_dir(Path::new(&task.directory)).await?;
-                (dir, task.worktree_branch.clone(), task.worktree_path.clone())
+                (
+                    dir,
+                    task.worktree_branch.clone(),
+                    task.worktree_path.clone(),
+                )
             }
             RunMode::Worktree => {
                 if let Some(existing_wt) = task.worktree_path.as_deref()
@@ -1774,7 +1854,10 @@ impl TaskManagerEngine {
         prospective.worktree_path = wt_path.clone();
         prospective.exec_session_id = Some(created.session_id.clone());
         prospective.model = chosen_model.clone();
-        let base_brief = briefs::execution_brief(&prospective, task.status == Status::Failed || force_new_session);
+        let base_brief = briefs::execution_brief(
+            &prospective,
+            task.status == Status::Failed || force_new_session,
+        );
         let brief = match handoff_note {
             Some(note) => format!("{note}\n\n{base_brief}"),
             None => base_brief,
@@ -1811,7 +1894,11 @@ impl TaskManagerEngine {
                 if force_new_session {
                     t.model_history.push(ModelAttempt {
                         model: m.clone(),
-                        reason: handoff_note.unwrap_or("异常重试超限，升级模型新开会话").chars().take(160).collect(),
+                        reason: handoff_note
+                            .unwrap_or("异常重试超限，升级模型新开会话")
+                            .chars()
+                            .take(160)
+                            .collect(),
                         at: now_ms(),
                     });
                 } else if t.model_history.is_empty() {
@@ -1886,7 +1973,10 @@ impl TaskManagerEngine {
     ) -> Result<(TaskRecord, TaskQuestion)> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "question text is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "question text is required",
+            ));
         }
         let rec = recommendation
             .map(str::trim)
@@ -1902,7 +1992,11 @@ impl TaskManagerEngine {
             answer: None,
         };
         let q_clone = question.clone();
-        let reason = if blocking { Some(trimmed.to_string()) } else { None };
+        let reason = if blocking {
+            Some(trimmed.to_string())
+        } else {
+            None
+        };
         let updated = self.store.mutate_task(task_id.trim(), |t| {
             t.questions.push(q_clone);
             t.status = Status::Waiting;
@@ -1959,7 +2053,11 @@ impl TaskManagerEngine {
                     if t.exec_session_id.is_some() {
                         if matches!(
                             t.status,
-                            Status::Waiting | Status::Done | Status::Failed | Status::Paused | Status::Queued
+                            Status::Waiting
+                                | Status::Done
+                                | Status::Failed
+                                | Status::Paused
+                                | Status::Queued
                         ) {
                             t.status = Status::Running;
                             t.pause_reason = None;
@@ -2006,7 +2104,10 @@ impl TaskManagerEngine {
             }
             if !switched_test_session {
                 let primary_sid = if updated.phase == TaskPhase::Testing {
-                    updated.test_session_id.as_deref().or(updated.exec_session_id.as_deref())
+                    updated
+                        .test_session_id
+                        .as_deref()
+                        .or(updated.exec_session_id.as_deref())
                 } else {
                     updated.exec_session_id.as_deref()
                 };
@@ -2034,9 +2135,7 @@ impl TaskManagerEngine {
             (final_updated, delivered, reopened_from_done)
         };
 
-        if reopened_from_done
-            && let Some(gid) = updated.goal_id.as_deref()
-        {
+        if reopened_from_done && let Some(gid) = updated.goal_id.as_deref() {
             self.clear_goal_acceptance(&updated.project, gid).await;
         }
 
@@ -2054,7 +2153,15 @@ impl TaskManagerEngine {
         dev_report: Option<&TaskReport>,
         acceptance_feedback: Option<&str>,
     ) -> Result<TaskRecord> {
-        self.launch_or_wake_test_session_inner_locked(task_id, dev_report, acceptance_feedback, false, None, None).await
+        self.launch_or_wake_test_session_inner_locked(
+            task_id,
+            dev_report,
+            acceptance_feedback,
+            false,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn launch_or_wake_test_session_inner_locked(
@@ -2079,9 +2186,17 @@ impl TaskManagerEngine {
                 }
             },
             None => {
-                let cur = task.test_model.as_deref().and_then(Self::canonical_model_route);
+                let cur = task
+                    .test_model
+                    .as_deref()
+                    .and_then(Self::canonical_model_route);
                 match cur {
-                    Some(cur) if self.model_ladder_rank(&cur) > self.model_ladder_rank(&resolved_model) => cur,
+                    Some(cur)
+                        if self.model_ladder_rank(&cur)
+                            > self.model_ladder_rank(&resolved_model) =>
+                    {
+                        cur
+                    }
                     _ => resolved_model,
                 }
             }
@@ -2169,27 +2284,29 @@ impl TaskManagerEngine {
         if task.phase != TaskPhase::Testing {
             return Ok(None);
         }
-        let quota_hit = task
-            .report
-            .as_ref()
-            .is_some_and(|r| Self::is_in_band_quota_or_error_reply(&r.text) || Self::is_quota_error_text(&r.text))
-            || task
-                .test_session_id
-                .as_deref()
-                .and_then(|s| self.peek_session_error(s))
-                .is_some_and(|(_, m)| Self::is_quota_error_text(&m));
+        let quota_hit = task.report.as_ref().is_some_and(|r| {
+            Self::is_in_band_quota_or_error_reply(&r.text) || Self::is_quota_error_text(&r.text)
+        }) || task
+            .test_session_id
+            .as_deref()
+            .and_then(|s| self.peek_session_error(s))
+            .is_some_and(|(_, m)| Self::is_quota_error_text(&m));
         if !quota_hit {
             return Ok(None);
         }
         let phase_key = Self::task_error_key(&task.id, TaskPhase::Testing);
         self.record_errored_model(&phase_key, task.test_model.as_deref());
-        let Some((next_model, _)) = self.resolve_next_model_after_error(task.test_model.as_deref(), &phase_key, true) else {
+        let Some((next_model, _)) =
+            self.resolve_next_model_after_error(task.test_model.as_deref(), &phase_key, true)
+        else {
             return Ok(None);
         };
         if let Some(old_sid) = task.test_session_id.as_deref() {
             self.clear_session_error(old_sid);
         }
-        let mut handoff = format!("【{reason_prefix}】原测试模型已达配额上限，已切换至 `{next_model}` 新开测试会话接力。");
+        let mut handoff = format!(
+            "【{reason_prefix}】原测试模型已达配额上限，已切换至 `{next_model}` 新开测试会话接力。"
+        );
         if let Some(extra) = extra_brief.map(str::trim).filter(|s| !s.is_empty()) {
             handoff.push_str("\n\n");
             handoff.push_str(extra);
@@ -2224,7 +2341,10 @@ impl TaskManagerEngine {
         }
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "report text is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "report text is required",
+            ));
         }
         let cleaned_evidence = evidence.and_then(|items| {
             let kept: Vec<String> = items
@@ -2240,8 +2360,14 @@ impl TaskManagerEngine {
 
         enum PostAction {
             None,
-            Finished { project: String, goal_id: Option<String>, report: TaskReport },
-            Failed { report: TaskReport },
+            Finished {
+                project: String,
+                goal_id: Option<String>,
+                report: TaskReport,
+            },
+            Failed {
+                report: TaskReport,
+            },
         }
 
         let (updated, post, summary) = {
@@ -2264,7 +2390,14 @@ impl TaskManagerEngine {
                     text: trimmed.to_string(),
                     at: now_ms(),
                     evidence: cleaned_evidence,
-                    status: Some(if v == "pass" { "test-pass" } else { "test-reject" }.to_string()),
+                    status: Some(
+                        if v == "pass" {
+                            "test-pass"
+                        } else {
+                            "test-reject"
+                        }
+                        .to_string(),
+                    ),
                 };
                 if v == "pass" {
                     let report_clone = report.clone();
@@ -2279,7 +2412,10 @@ impl TaskManagerEngine {
                         t.title = strip_done_title_suffix(&t.title);
                         Ok(())
                     })?;
-                    let msg = format!("测试会话裁决通过，任务 {} 已完成并将放行下游与验收检查。", updated.id);
+                    let msg = format!(
+                        "测试会话裁决通过，任务 {} 已完成并将放行下游与验收检查。",
+                        updated.id
+                    );
                     let post = PostAction::Finished {
                         project: updated.project.clone(),
                         goal_id: updated.goal_id.clone(),
@@ -2291,7 +2427,11 @@ impl TaskManagerEngine {
                         "开发↔测试往返达到熔断上限（{} 轮），测试仍发现问题，已暂停等待人工处理。",
                         MAX_TEST_ROUNDS
                     );
-                    let q_text = format!("[开发↔测试熔断] 测试第 {} 次打回仍未收敛：\n{}", existing.test_round + 1, trimmed);
+                    let q_text = format!(
+                        "[开发↔测试熔断] 测试第 {} 次打回仍未收敛：\n{}",
+                        existing.test_round + 1,
+                        trimmed
+                    );
                     let report_clone = report.clone();
                     let updated = self.store.mutate_task(tid, |t| {
                         t.push_report(report_clone);
@@ -2304,14 +2444,20 @@ impl TaskManagerEngine {
                         t.questions.push(TaskQuestion {
                             id: uuid::Uuid::new_v4().to_string(),
                             text: q_text,
-                            recommendation: Some("查看测试打回问题后，点击「继续再跑 1 轮」或「跳过测试直接放行」".into()),
+                            recommendation: Some(
+                                "查看测试打回问题后，点击「继续再跑 1 轮」或「跳过测试直接放行」"
+                                    .into(),
+                            ),
                             blocking: true,
                             at: now_ms(),
                             answer: None,
                         });
                         Ok(())
                     })?;
-                    let msg = format!("测试打回触发熔断上限（{} 轮），任务 {} 已暂停并挂阻塞问题等待人工介入。", MAX_TEST_ROUNDS, updated.id);
+                    let msg = format!(
+                        "测试打回触发熔断上限（{} 轮），任务 {} 已暂停并挂阻塞问题等待人工介入。",
+                        MAX_TEST_ROUNDS, updated.id
+                    );
                     (updated, PostAction::None, Some(msg))
                 } else {
                     let next_round = existing.test_round + 1;
@@ -2322,7 +2468,10 @@ impl TaskManagerEngine {
                         None
                     };
                     let escalated_route = escalated.as_ref().map(|(m, _)| m.clone());
-                    let next_idx = escalated.as_ref().map(|(_, i)| *i).unwrap_or(existing.escalation_index);
+                    let next_idx = escalated
+                        .as_ref()
+                        .map(|(_, i)| *i)
+                        .unwrap_or(existing.escalation_index);
                     let brief = briefs::test_rejection_to_dev_brief(
                         &existing,
                         &report,
@@ -2332,7 +2481,11 @@ impl TaskManagerEngine {
                     );
                     let dev_sid = match existing.exec_session_id.clone() {
                         Some(sid) => sid,
-                        None => self.create_exec_session(&existing.directory).await?.session_id,
+                        None => {
+                            self.create_exec_session(&existing.directory)
+                                .await?
+                                .session_id
+                        }
                     };
                     if let Some(route) = escalated_route.as_deref()
                         && let Err(err) = self
@@ -2375,7 +2528,9 @@ impl TaskManagerEngine {
                         Ok(())
                     })?;
                     self.clear_sidebar_shown(Some(&dev_sid));
-                    let msg = format!("测试打回（第 {next_round}/{MAX_TEST_ROUNDS} 轮），已返工交回开发会话 {dev_sid} 修复。");
+                    let msg = format!(
+                        "测试打回（第 {next_round}/{MAX_TEST_ROUNDS} 轮），已返工交回开发会话 {dev_sid} 修复。"
+                    );
                     (updated, PostAction::None, Some(msg))
                 }
             } else if status == Status::Done && !existing.skip_test {
@@ -2395,7 +2550,9 @@ impl TaskManagerEngine {
                     t.title = strip_done_title_suffix(&t.title);
                     Ok(())
                 })?;
-                let updated = self.launch_or_wake_test_session_locked(tid, Some(&report), None).await?;
+                let updated = self
+                    .launch_or_wake_test_session_locked(tid, Some(&report), None)
+                    .await?;
                 let msg = format!(
                     "开发汇报已记录，已自动移交独立测试会话（{}，模型 {}）核验，测试通过前不放行下游。",
                     updated.test_session_id.as_deref().unwrap_or("-"),
@@ -2438,7 +2595,11 @@ impl TaskManagerEngine {
         let mut auto_started = Vec::new();
         match post {
             PostAction::None => {}
-            PostAction::Finished { project, goal_id, report } => {
+            PostAction::Finished {
+                project,
+                goal_id,
+                report,
+            } => {
                 if let Some(gid) = goal_id.as_deref() {
                     self.clear_goal_rejection(&project, gid).await;
                 }
@@ -2499,7 +2660,10 @@ impl TaskManagerEngine {
     ) -> Result<StatusActionResult> {
         let tid = task_id.trim();
         if tid.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "taskId is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "taskId is required",
+            ));
         }
         let _task_guard = self.task_locks.lock(tid).await;
         match action.trim() {
@@ -2561,7 +2725,12 @@ impl TaskManagerEngine {
                     {
                         switched
                     } else {
-                        self.launch_or_wake_test_session_locked(tid, task.report.as_ref(), task.pending_acceptance_feedback.as_deref()).await?
+                        self.launch_or_wake_test_session_locked(
+                            tid,
+                            task.report.as_ref(),
+                            task.pending_acceptance_feedback.as_deref(),
+                        )
+                        .await?
                     }
                 } else {
                     self.start_execution_locked(tid, None).await?.task
@@ -2607,7 +2776,10 @@ impl TaskManagerEngine {
                 })
             }
             "pause" => {
-                let reason_text = reason.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+                let reason_text = reason
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let updated = self.store.mutate_task(tid, |t| {
                     t.status = Status::Paused;
                     t.pause_reason = reason_text.or_else(|| Some("用户手动暂停".into()));
@@ -2725,7 +2897,10 @@ impl TaskManagerEngine {
                 let task = self.load_task(tid)?;
                 let next = self.resolve_next_escalated_model(&task, None);
                 let escalated_route = next.as_ref().map(|(m, _)| m.clone());
-                let next_idx = next.as_ref().map(|(_, i)| *i).unwrap_or(task.escalation_index);
+                let next_idx = next
+                    .as_ref()
+                    .map(|(_, i)| *i)
+                    .unwrap_or(task.escalation_index);
                 if let Some(exec_sid) = task.exec_session_id.as_deref() {
                     let mut rework_reason = format!("检查打回升级返工：{feedback}");
                     if let Some(route) = escalated_route.as_deref() {
@@ -2854,7 +3029,10 @@ impl TaskManagerEngine {
         for task in paused {
             match self.update_status(&task.id, "resume", None).await {
                 Ok(result) => {
-                    if result.task.is_some_and(|updated| updated.status != Status::Paused) {
+                    if result
+                        .task
+                        .is_some_and(|updated| updated.status != Status::Paused)
+                    {
                         resumed.push(task.id);
                     } else {
                         failed.push(ResumePausedFailure {
@@ -2883,7 +3061,10 @@ impl TaskManagerEngine {
         for task in failed_tasks {
             match self.update_status(&task.id, "retry", None).await {
                 Ok(result) => {
-                    if result.task.is_some_and(|updated| updated.status != Status::Failed) {
+                    if result
+                        .task
+                        .is_some_and(|updated| updated.status != Status::Failed)
+                    {
                         retried.push(task.id);
                     } else {
                         failed.push(ResumePausedFailure {
@@ -2951,7 +3132,10 @@ impl TaskManagerEngine {
         };
         let mut changed = false;
         for gate in &mut graph.gates {
-            if matches!(gate.decisions.get(goal_id).map(|d| d.verdict), Some(GateVerdict::Rejected)) {
+            if matches!(
+                gate.decisions.get(goal_id).map(|d| d.verdict),
+                Some(GateVerdict::Rejected)
+            ) {
                 gate.decisions.remove(goal_id);
                 gate.updated_at = now_ms();
                 changed = true;
@@ -2970,7 +3154,10 @@ impl TaskManagerEngine {
         };
         let mut changed = false;
         for gate in &mut graph.gates {
-            if matches!(gate.decisions.get(goal_id).map(|d| d.verdict), Some(GateVerdict::Accepted)) {
+            if matches!(
+                gate.decisions.get(goal_id).map(|d| d.verdict),
+                Some(GateVerdict::Accepted)
+            ) {
                 gate.decisions.remove(goal_id);
                 gate.updated_at = now_ms();
                 changed = true;
@@ -2990,7 +3177,11 @@ impl TaskManagerEngine {
             return Vec::new();
         }
         let is_git = git::is_git_repo(Path::new(project_root)).await;
-        let effective_max = if is_git { MAX_CONCURRENT_PER_PROJECT } else { 1 };
+        let effective_max = if is_git {
+            MAX_CONCURRENT_PER_PROJECT
+        } else {
+            1
+        };
         let (ready_ids, already_running, mode_by_id) = {
             let _graph_guard = self.graph_locks.lock(project_root).await;
             let graph = self.store.get_graph(project_root).ok().flatten();
@@ -3040,7 +3231,14 @@ impl TaskManagerEngine {
         let project_root = git::git_root_of(Path::new(&dir)).await;
         let stamp = now_ms();
 
-        let (saved_graph, saved_tasks, merged_count, removed_task_ids, pruned_empty_goal_ids, empty_goal_ids) = {
+        let (
+            saved_graph,
+            saved_tasks,
+            merged_count,
+            removed_task_ids,
+            pruned_empty_goal_ids,
+            empty_goal_ids,
+        ) = {
             let _graph_guard = self.graph_locks.lock(&project_root).await;
             let mut graph = self
                 .store
@@ -3232,12 +3430,15 @@ impl TaskManagerEngine {
                     existing.title = title;
                     if let Some(gids) = gate_in.goal_ids {
                         let cleaned: Vec<String> = gids.into_iter().filter_map(trim_opt).collect();
-                        let old_set: HashSet<&str> = existing.goal_ids.iter().map(String::as_str).collect();
+                        let old_set: HashSet<&str> =
+                            existing.goal_ids.iter().map(String::as_str).collect();
                         let has_new_goal = cleaned.iter().any(|g| !old_set.contains(g.as_str()));
                         let keep: HashSet<&str> = cleaned.iter().map(String::as_str).collect();
                         existing.decisions.retain(|k, _| keep.contains(k.as_str()));
                         existing.goal_ids = cleaned;
-                        if has_new_goal && existing.acceptance_state == AcceptanceState::ReadyForHuman {
+                        if has_new_goal
+                            && existing.acceptance_state == AcceptanceState::ReadyForHuman
+                        {
                             existing.acceptance_state = AcceptanceState::Idle;
                         }
                     }
@@ -3258,15 +3459,18 @@ impl TaskManagerEngine {
                                 guide.updated_at = stamp;
                             }
                             None => {
-                                existing.manual_guide = Some(ManualAcceptanceGuide::from_review_brief(
-                                    reading, criteria, stamp,
-                                ));
+                                existing.manual_guide =
+                                    Some(ManualAcceptanceGuide::from_review_brief(
+                                        reading, criteria, stamp,
+                                    ));
                             }
                         }
                     }
                     existing.updated_at = stamp;
                 } else {
-                    let next_order = gate_in.order.unwrap_or_else(|| graph.gates.len() as i32 + 1);
+                    let next_order = gate_in
+                        .order
+                        .unwrap_or_else(|| graph.gates.len() as i32 + 1);
                     let manual_guide = review_brief.map(|(reading, criteria)| {
                         ManualAcceptanceGuide::from_review_brief(reading, criteria, stamp)
                     });
@@ -3326,7 +3530,10 @@ impl TaskManagerEngine {
                             format!("cannot merge running task {from_id}; pause it first"),
                         ));
                     }
-                    appended.push(format!("[合并自 {}] {}", from_task.title, from_task.content));
+                    appended.push(format!(
+                        "[合并自 {}] {}",
+                        from_task.title, from_task.content
+                    ));
                     proj_tasks.remove(&from_id);
                     deleted_ids.push(from_id.clone());
                     merged_count += 1;
@@ -3378,9 +3585,15 @@ impl TaskManagerEngine {
             // 6.5 Reject per-task model routes outside the ladder or not offered by the host before any mutation.
             let routing_for_models = self.store.load_routing().unwrap_or_default();
             for t_in in &input.upsert_tasks {
-                if let Some(raw) = t_in.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(raw) = t_in
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     if routing_for_models.ai_auto_select {
-                        self.check_task_model_route(raw, &routing_for_models).await?;
+                        self.check_task_model_route(raw, &routing_for_models)
+                            .await?;
                     } else {
                         eprintln!(
                             "[routing] ignoring per-task model {raw:?} on task_refactor because aiAutoSelect is off"
@@ -3428,7 +3641,12 @@ impl TaskManagerEngine {
                         }
                     }
                     if let Some(paused) = t_in.paused {
-                        if paused && matches!(existing.status, Status::Queued | Status::Running | Status::Waiting) {
+                        if paused
+                            && matches!(
+                                existing.status,
+                                Status::Queued | Status::Running | Status::Waiting
+                            )
+                        {
                             existing.status = Status::Paused;
                             existing.pause_reason = t_in
                                 .pause_reason
@@ -3472,7 +3690,11 @@ impl TaskManagerEngine {
                             id: tid,
                             title,
                             content,
-                            status: if is_paused { Status::Paused } else { Status::Queued },
+                            status: if is_paused {
+                                Status::Paused
+                            } else {
+                                Status::Queued
+                            },
                             project: project_root.clone(),
                             directory: dir.clone(),
                             run_mode: t_in.run_mode.unwrap_or_default(),
@@ -3603,7 +3825,14 @@ impl TaskManagerEngine {
             for rm in &deleted_ids {
                 let _ = self.store.delete_task(rm);
             }
-            (graph, tasks_vec, merged_count, deleted_ids, pruned_empty_goal_ids, empty_goal_ids)
+            (
+                graph,
+                tasks_vec,
+                merged_count,
+                deleted_ids,
+                pruned_empty_goal_ids,
+                empty_goal_ids,
+            )
         };
 
         let auto_started = if input.auto_start.unwrap_or(true) {
@@ -3656,8 +3885,14 @@ impl TaskManagerEngine {
                 .filter(|gate| {
                     !gate.skip_acceptance
                         && !gate.goal_ids.is_empty()
-                        && matches!(gate.acceptance_state, AcceptanceState::Idle | AcceptanceState::Rejected)
-                        && gate.goal_ids.iter().all(|gid| graph::is_goal_done(gid, &proj_tasks))
+                        && matches!(
+                            gate.acceptance_state,
+                            AcceptanceState::Idle | AcceptanceState::Rejected
+                        )
+                        && gate
+                            .goal_ids
+                            .iter()
+                            .all(|gid| graph::is_goal_done(gid, &proj_tasks))
                         && gate.goal_ids.iter().any(|gid| {
                             !matches!(
                                 gate.decisions.get(gid).map(|d| d.verdict),
@@ -3679,8 +3914,13 @@ impl TaskManagerEngine {
 
     /// Launch or wake the per-gate Acceptance Session (reusing task-exec preset).
     /// Must NOT be called while holding `task_locks`.
-    pub async fn start_gate_acceptance(&self, project: &str, gate_id: &str) -> Result<ProjectGraph> {
-        self.start_gate_acceptance_inner(project, gate_id, false, None, None, true).await
+    pub async fn start_gate_acceptance(
+        &self,
+        project: &str,
+        gate_id: &str,
+    ) -> Result<ProjectGraph> {
+        self.start_gate_acceptance_inner(project, gate_id, false, None, None, true)
+            .await
     }
 
     async fn start_gate_acceptance_inner(
@@ -3694,7 +3934,15 @@ impl TaskManagerEngine {
     ) -> Result<ProjectGraph> {
         let project_root = self.resolve_path(project)?.to_string_lossy().to_string();
         let gid = gate_id.trim();
-        let (gate_snapshot, goal_inputs, acc_dir, worktree_notes, unique_dirs, acc_model, is_followup) = {
+        let (
+            gate_snapshot,
+            goal_inputs,
+            acc_dir,
+            worktree_notes,
+            unique_dirs,
+            acc_model,
+            is_followup,
+        ) = {
             let _graph_guard = self.graph_locks.lock(&project_root).await;
             let graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
                 OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found")
@@ -3716,11 +3964,8 @@ impl TaskManagerEngine {
                 .into_iter()
                 .filter(|t| t.project == project_root)
                 .collect();
-            let goal_map: HashMap<&str, &GoalNode> = graph
-                .goals
-                .iter()
-                .map(|g| (g.id.as_str(), g))
-                .collect();
+            let goal_map: HashMap<&str, &GoalNode> =
+                graph.goals.iter().map(|g| (g.id.as_str(), g)).collect();
             let mut goal_inputs = Vec::new();
             let mut gate_tasks: Vec<&TaskRecord> = Vec::new();
             let mut dir_order: Vec<String> = Vec::new();
@@ -3742,14 +3987,20 @@ impl TaskManagerEngine {
                         dir_order.push(t.directory.clone());
                     }
                     if let Some(branch) = t.worktree_branch.as_deref() {
-                        wt_lines.push(format!("任务 `{}`（{}）：目录 `{}` · 分支 `{branch}`", t.id, t.title, t.directory));
+                        wt_lines.push(format!(
+                            "任务 `{}`（{}）：目录 `{}` · 分支 `{branch}`",
+                            t.id, t.title, t.directory
+                        ));
                     }
                     let rep_excerpt = t
                         .report
                         .as_ref()
                         .map(|r| r.text.chars().take(600).collect::<String>())
                         .unwrap_or_else(|| "（无汇报摘要）".into());
-                    summary.push_str(&format!("- 任务 `{}` · {}（目录 `{}`）\n  最新汇报：{}\n", t.id, t.title, t.directory, rep_excerpt));
+                    summary.push_str(&format!(
+                        "- 任务 `{}` · {}（目录 `{}`）\n  最新汇报：{}\n",
+                        t.id, t.title, t.directory, rep_excerpt
+                    ));
                 }
                 if summary.is_empty() {
                     summary.push_str("- （该目标下无关联任务）\n");
@@ -3785,14 +4036,25 @@ impl TaskManagerEngine {
                     }
                 },
                 None => match gate.acceptance_model.as_deref() {
-                    Some(cur) if self.model_ladder_rank(cur) > self.model_ladder_rank(&resolved_model) => {
+                    Some(cur)
+                        if self.model_ladder_rank(cur)
+                            > self.model_ladder_rank(&resolved_model) =>
+                    {
                         Some(cur.to_string())
                     }
                     _ => Some(resolved_model),
                 },
             };
             let is_followup = !force_new_session && gate.acceptance_session_id.is_some();
-            (gate, goal_inputs, acc_dir, worktree_notes, dir_order, acc_model, is_followup)
+            (
+                gate,
+                goal_inputs,
+                acc_dir,
+                worktree_notes,
+                dir_order,
+                acc_model,
+                is_followup,
+            )
         };
 
         let mut diff_summaries: Vec<(String, String)> = Vec::new();
@@ -3877,12 +4139,18 @@ impl TaskManagerEngine {
 
     /// Handle `task_acceptance_submit` from an Acceptance Session (or Project/General).
     /// 一键启动人工测试文档里的全部命令：在用户生产桌面执行（不进 agent 桌面），逐条收集输出。
-    pub async fn launch_acceptance_guide(&self, project: &str, gate_id: &str) -> Result<GuideLaunchResult> {
+    pub async fn launch_acceptance_guide(
+        &self,
+        project: &str,
+        gate_id: &str,
+    ) -> Result<GuideLaunchResult> {
         let project_root = self.resolve_path(project)?;
         let graph = self
             .store
             .get_graph(&project_root.to_string_lossy())?
-            .ok_or_else(|| OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found"))?;
+            .ok_or_else(|| {
+                OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found")
+            })?;
         let gate_id = gate_id.trim();
         let guide = graph
             .gates
@@ -3890,11 +4158,22 @@ impl TaskManagerEngine {
             .find(|g| g.id == gate_id)
             .and_then(|g| g.manual_guide.as_ref())
             .ok_or_else(|| {
-                OrchestratorError::new(ErrorCode::TaskNotFound, format!("验收圈 {gate_id} 没有人工测试文档"))
+                OrchestratorError::new(
+                    ErrorCode::TaskNotFound,
+                    format!("验收圈 {gate_id} 没有人工测试文档"),
+                )
             })?;
-        let commands: Vec<&str> = guide.launch.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).collect();
+        let commands: Vec<&str> = guide
+            .launch
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .collect();
         if commands.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "人工测试文档里没有启动命令"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "人工测试文档里没有启动命令",
+            ));
         }
 
         let seen_windows = prod_niri_window_ids().await;
@@ -3924,7 +4203,9 @@ impl TaskManagerEngine {
             let (out_buf, mut out_task) = spawn_pipe_drain(child.stdout.take());
             let (err_buf, mut err_task) = spawn_pipe_drain(child.stderr.take());
             // 只等 shell 自身退出，不等后台子进程关管道（setsid/xdg-open 常继承 stdout/stderr）。
-            match tokio::time::timeout(Duration::from_secs(GUIDE_LAUNCH_TIMEOUT_SECS), child.wait()).await {
+            match tokio::time::timeout(Duration::from_secs(GUIDE_LAUNCH_TIMEOUT_SECS), child.wait())
+                .await
+            {
                 Ok(Ok(status)) => {
                     let _ = tokio::time::timeout(Duration::from_millis(150), async {
                         let _ = tokio::join!(&mut out_task, &mut err_task);
@@ -3977,10 +4258,16 @@ impl TaskManagerEngine {
         caller_session_id: Option<&str>,
         role: ToolRole,
     ) -> Result<AcceptanceSubmitResult> {
-        let project_root = self.resolve_path(&input.project)?.to_string_lossy().to_string();
+        let project_root = self
+            .resolve_path(&input.project)?
+            .to_string_lossy()
+            .to_string();
         let gate_id = input.gate_id.trim();
         if gate_id.is_empty() {
-            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "gateId is required"));
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "gateId is required",
+            ));
         }
         let verdict = input.verdict.trim();
         if verdict != "pass" && verdict != "reject" {
@@ -4056,9 +4343,7 @@ impl TaskManagerEngine {
                             format!("acceptance gate {gate_id} not found"),
                         )
                     })?;
-                if role == ToolRole::Exec
-                    && gate.acceptance_session_id.as_deref() != caller
-                {
+                if role == ToolRole::Exec && gate.acceptance_session_id.as_deref() != caller {
                     return Err(OrchestratorError::new(
                         ErrorCode::Forbidden,
                         "仅该验收圈绑定的验收会话可提交验收裁决",
@@ -4097,7 +4382,10 @@ impl TaskManagerEngine {
                 gate_id: gate_id.to_string(),
                 verdict: "pass".to_string(),
                 acceptance_state: AcceptanceState::ReadyForHuman,
-                summary: format!("验收圈「{}」已通过冒烟验收，人工测试文档已写入验收面板，现等待用户人工验收。", gate_snapshot.title),
+                summary: format!(
+                    "验收圈「{}」已通过冒烟验收，人工测试文档已写入验收面板，现等待用户人工验收。",
+                    gate_snapshot.title
+                ),
                 graph: updated_graph,
             });
         }
@@ -4123,8 +4411,17 @@ impl TaskManagerEngine {
         }
 
         enum RejectOutcome {
-            Blocked { graph: ProjectGraph, gate_title: String, task_ids: Vec<(String, String)> },
-            Routed { graph: ProjectGraph, gate_title: String, round: u32, targets: Vec<(String, String)> },
+            Blocked {
+                graph: ProjectGraph,
+                gate_title: String,
+                task_ids: Vec<(String, String)>,
+            },
+            Routed {
+                graph: ProjectGraph,
+                gate_title: String,
+                round: u32,
+                targets: Vec<(String, String)>,
+            },
         }
 
         let outcome = {
@@ -4170,7 +4467,11 @@ impl TaskManagerEngine {
                     .iter()
                     .filter(|t| t.goal_id.as_deref() == Some(gid.as_str()))
                     .find(|t| t.test_session_id.is_some() || t.exec_session_id.is_some())
-                    .or_else(|| proj_tasks.iter().find(|t| t.goal_id.as_deref() == Some(gid.as_str())));
+                    .or_else(|| {
+                        proj_tasks
+                            .iter()
+                            .find(|t| t.goal_id.as_deref() == Some(gid.as_str()))
+                    });
                 if let Some(tk) = chosen {
                     targets.push((tk.id.clone(), reason.clone()));
                 }
@@ -4197,7 +4498,11 @@ impl TaskManagerEngine {
                 gate.updated_at = stamp;
                 graph.updated_at = stamp;
                 self.store.upsert_graph(&graph)?;
-                RejectOutcome::Blocked { graph, gate_title, task_ids: targets }
+                RejectOutcome::Blocked {
+                    graph,
+                    gate_title,
+                    task_ids: targets,
+                }
             } else {
                 gate.acceptance_round += 1;
                 let round = gate.acceptance_round;
@@ -4218,12 +4523,21 @@ impl TaskManagerEngine {
                 gate.updated_at = stamp;
                 graph.updated_at = stamp;
                 self.store.upsert_graph(&graph)?;
-                RejectOutcome::Routed { graph, gate_title, round, targets }
+                RejectOutcome::Routed {
+                    graph,
+                    gate_title,
+                    round,
+                    targets,
+                }
             }
         };
 
         match outcome {
-            RejectOutcome::Blocked { graph, gate_title, task_ids } => {
+            RejectOutcome::Blocked {
+                graph,
+                gate_title,
+                task_ids,
+            } => {
                 for (tid, reason) in task_ids {
                     let _task_guard = self.task_locks.lock(&tid).await;
                     let _ = self.store.mutate_task(&tid, |t| {
@@ -4245,11 +4559,18 @@ impl TaskManagerEngine {
                     gate_id: gate_id.to_string(),
                     verdict: "reject".to_string(),
                     acceptance_state: AcceptanceState::Blocked,
-                    summary: format!("验收圈「{gate_title}」触发外环熔断上限（{MAX_ACCEPTANCE_ROUNDS} 轮），已暂停并挂阻塞问题等待人工介入。"),
+                    summary: format!(
+                        "验收圈「{gate_title}」触发外环熔断上限（{MAX_ACCEPTANCE_ROUNDS} 轮），已暂停并挂阻塞问题等待人工介入。"
+                    ),
                     graph,
                 })
             }
-            RejectOutcome::Routed { graph, gate_title, round, targets } => {
+            RejectOutcome::Routed {
+                graph,
+                gate_title,
+                round,
+                targets,
+            } => {
                 for (tid, reason) in targets {
                     let _task_guard = self.task_locks.lock(&tid).await;
                     let Ok(task) = self.load_task(&tid) else {
@@ -4266,10 +4587,20 @@ impl TaskManagerEngine {
                     if !task.skip_test {
                         // ADR-0018: Acceptance rejection routes to Test Session first to write a repro test before rejecting back to Dev.
                         let _ = self
-                            .launch_or_wake_test_session_locked(&tid, task.report.as_ref(), Some(&reason))
+                            .launch_or_wake_test_session_locked(
+                                &tid,
+                                task.report.as_ref(),
+                                Some(&reason),
+                            )
                             .await;
                     } else if let Some(dev_sid) = task.exec_session_id.as_deref() {
-                        let brief = briefs::rejection_rework_brief(&task, &gate_title, &task.title, &reason, None);
+                        let brief = briefs::rejection_rework_brief(
+                            &task,
+                            &gate_title,
+                            &task.title,
+                            &reason,
+                            None,
+                        );
                         let _ = self
                             .bridge
                             .deliver_message(DeliverMessageRequest {
@@ -4289,7 +4620,9 @@ impl TaskManagerEngine {
                     gate_id: gate_id.to_string(),
                     verdict: "reject".to_string(),
                     acceptance_state: AcceptanceState::Rejected,
-                    summary: format!("验收圈「{gate_title}」打回（第 {round}/{MAX_ACCEPTANCE_ROUNDS} 轮），已转交测试会话补复现用例并返工开发。"),
+                    summary: format!(
+                        "验收圈「{gate_title}」打回（第 {round}/{MAX_ACCEPTANCE_ROUNDS} 轮），已转交测试会话补复现用例并返工开发。"
+                    ),
                     graph,
                 })
             }
@@ -4312,7 +4645,12 @@ impl TaskManagerEngine {
                     ));
                 }
                 let manager = self
-                    .ensure_manager_session(&project_root, Path::new(&project_root), PROJECT_MANAGER_PRESET, basename_of(&project_root))
+                    .ensure_manager_session(
+                        &project_root,
+                        Path::new(&project_root),
+                        PROJECT_MANAGER_PRESET,
+                        basename_of(&project_root),
+                    )
                     .await?;
                 let brief = briefs::refactor_request_brief(&project_root, req_text);
                 self.bridge
@@ -4334,7 +4672,10 @@ impl TaskManagerEngine {
             "finalize" | "unfinalize" | "pause" | "resume" | "start-goal" => {
                 let gid = input.goal_id.as_deref().map(str::trim).unwrap_or("");
                 if gid.is_empty() {
-                    return Err(OrchestratorError::new(ErrorCode::InvalidInput, "goalId is required"));
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        "goalId is required",
+                    ));
                 }
                 let updated_graph = {
                     let _graph_guard = self.graph_locks.lock(&project_root).await;
@@ -4386,7 +4727,10 @@ impl TaskManagerEngine {
 
                     // Propagate pause/resume to queued/paused tasks in this goal.
                     let tasks = self.store.list_tasks()?;
-                    for t in tasks.into_iter().filter(|t| t.project == project_root && t.goal_id.as_deref() == Some(gid)) {
+                    for t in tasks
+                        .into_iter()
+                        .filter(|t| t.project == project_root && t.goal_id.as_deref() == Some(gid))
+                    {
                         if action == "pause" && t.status == Status::Queued {
                             let reason = input
                                 .note
@@ -4400,7 +4744,9 @@ impl TaskManagerEngine {
                                 rec.pause_reason = reason;
                                 Ok(())
                             });
-                        } else if matches!(action, "resume" | "start-goal") && t.status == Status::Paused {
+                        } else if matches!(action, "resume" | "start-goal")
+                            && t.status == Status::Paused
+                        {
                             let _ = self.store.mutate_task(&t.id, |rec| {
                                 rec.pause_reason = None;
                                 rec.status = if rec.exec_session_id.is_some() {
@@ -4430,7 +4776,8 @@ impl TaskManagerEngine {
                         .collect();
                     if let Some(goal) = updated_graph.goals.iter().find(|g| g.id == gid)
                         && graph::goal_tasks(gid, &proj_tasks).is_empty()
-                        && graph::upstream_blocking_reason(gid, &updated_graph, &proj_tasks).is_none()
+                        && graph::upstream_blocking_reason(gid, &updated_graph, &proj_tasks)
+                            .is_none()
                     {
                         let manager = self
                             .ensure_manager_session(
@@ -4440,7 +4787,8 @@ impl TaskManagerEngine {
                                 basename_of(&project_root),
                             )
                             .await?;
-                        let brief = briefs::empty_goal_attention_brief(&project_root, &[goal], true);
+                        let brief =
+                            briefs::empty_goal_attention_brief(&project_root, &[goal], true);
                         self.bridge
                             .deliver_message(DeliverMessageRequest {
                                 session_id: manager.session_id.clone(),
@@ -4463,10 +4811,22 @@ impl TaskManagerEngine {
             "accept" => {
                 let gate_id = input.gate_id.as_deref().map(str::trim).unwrap_or("");
                 if gate_id.is_empty() {
-                    return Err(OrchestratorError::new(ErrorCode::InvalidInput, "gateId is required"));
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidInput,
+                        "gateId is required",
+                    ));
                 }
-                let target_goal = input.goal_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                let note = input.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+                let target_goal = input
+                    .goal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let note = input
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let (updated_graph, ack_exec_sids) = {
                     let _graph_guard = self.graph_locks.lock(&project_root).await;
                     let mut graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
@@ -4538,9 +4898,13 @@ impl TaskManagerEngine {
                     graph.updated_at = stamp;
                     self.store.upsert_graph(&graph)?;
                     let mut ack_sids: Vec<String> = Vec::new();
-                    let accepted_set: HashSet<&str> = accept_ids.iter().map(String::as_str).collect();
+                    let accepted_set: HashSet<&str> =
+                        accept_ids.iter().map(String::as_str).collect();
                     for t in proj_tasks {
-                        if t.goal_id.as_deref().is_some_and(|g| accepted_set.contains(g)) {
+                        if t.goal_id
+                            .as_deref()
+                            .is_some_and(|g| accepted_set.contains(g))
+                        {
                             let _ = self.store.mutate_task(&t.id, |rec| {
                                 rec.acknowledged = true;
                                 Ok(())
@@ -4586,7 +4950,10 @@ impl TaskManagerEngine {
                         .find(|g| g.id == gid)
                         .map(|g| g.title.clone())
                         .ok_or_else(|| {
-                            OrchestratorError::new(ErrorCode::TaskNotFound, format!("goal {gid} not found"))
+                            OrchestratorError::new(
+                                ErrorCode::TaskNotFound,
+                                format!("goal {gid} not found"),
+                            )
                         })?;
                     let gate = graph
                         .gates
@@ -4641,14 +5008,23 @@ impl TaskManagerEngine {
                 let mut escalated_model = None;
                 if let Some(task) = rework_task {
                     reworked_task_id = Some(task.id.clone());
-                    let next = self.resolve_next_escalated_model(&task, input.next_model.as_deref());
+                    let next =
+                        self.resolve_next_escalated_model(&task, input.next_model.as_deref());
                     escalated_model = next.as_ref().map(|(m, _)| m.clone());
-                    let next_idx = next.as_ref().map(|(_, i)| *i).unwrap_or(task.escalation_index);
+                    let next_idx = next
+                        .as_ref()
+                        .map(|(_, i)| *i)
+                        .unwrap_or(task.escalation_index);
                     if let Some(exec_sid) = task.exec_session_id.as_deref() {
                         let mut gate_reason = format!("验收圈「{gate_title}」打回升级：{note}");
                         if let Some(route) = escalated_model.as_deref() {
                             gate_reason = self
-                                .apply_model_reason(exec_sid, route, gate_reason, DispatchScope::Exec)
+                                .apply_model_reason(
+                                    exec_sid,
+                                    route,
+                                    gate_reason,
+                                    DispatchScope::Exec,
+                                )
                                 .await;
                         }
                         let brief = briefs::rejection_rework_brief(
@@ -4727,17 +5103,25 @@ impl TaskManagerEngine {
                     let mut graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
                         OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found")
                     })?;
-                    let gate = graph.gates.iter_mut().find(|g| g.id == gate_id).ok_or_else(|| {
-                        OrchestratorError::new(ErrorCode::TaskNotFound, format!("acceptance gate {gate_id} not found"))
-                    })?;
+                    let gate = graph
+                        .gates
+                        .iter_mut()
+                        .find(|g| g.id == gate_id)
+                        .ok_or_else(|| {
+                            OrchestratorError::new(
+                                ErrorCode::TaskNotFound,
+                                format!("acceptance gate {gate_id} not found"),
+                            )
+                        })?;
                     let gids = gate.goal_ids.clone();
                     let prev_model = gate.acceptance_model.clone();
                     let prev_sid = gate.acceptance_session_id.clone();
-                    let was_quota = gate
-                        .acceptance_last_note
+                    let was_quota = gate.acceptance_last_note.as_deref().is_some_and(|n| {
+                        Self::is_in_band_quota_or_error_reply(n) || Self::is_quota_error_text(n)
+                    }) || prev_sid
                         .as_deref()
-                        .is_some_and(|n| Self::is_in_band_quota_or_error_reply(n) || Self::is_quota_error_text(n))
-                        || prev_sid.as_deref().and_then(|s| self.peek_session_error(s)).is_some_and(|(_, m)| Self::is_quota_error_text(&m));
+                        .and_then(|s| self.peek_session_error(s))
+                        .is_some_and(|(_, m)| Self::is_quota_error_text(&m));
                     gate.decisions.clear();
                     gate.manual_guide = None;
                     gate.acceptance_round = gate.acceptance_round.saturating_sub(1);
@@ -4750,15 +5134,32 @@ impl TaskManagerEngine {
                     self.store.upsert_graph(&graph)?;
                     (gids, prev_model, prev_sid, was_quota)
                 };
-                self.clear_acceptance_gate_pauses(&project_root, &gate_goal_ids, "人工触发重跑验收").await;
+                self.clear_acceptance_gate_pauses(
+                    &project_root,
+                    &gate_goal_ids,
+                    "人工触发重跑验收",
+                )
+                .await;
                 let updated = if was_quota {
                     self.record_errored_model(&gate_key, prev_model.as_deref());
                     if let Some(old_sid) = prev_sid.as_deref() {
                         self.clear_session_error(old_sid);
                     }
-                    if let Some((next_model, _)) = self.resolve_next_model_after_error(prev_model.as_deref(), &gate_key, true) {
-                        let note = format!("【人工重跑配额切换】原验收模型已达配额上限，已切换至 `{next_model}` 新开验收会话。");
-                        self.start_gate_acceptance_inner(&project_root, gate_id, true, Some(next_model), Some(&note), true).await?
+                    if let Some((next_model, _)) =
+                        self.resolve_next_model_after_error(prev_model.as_deref(), &gate_key, true)
+                    {
+                        let note = format!(
+                            "【人工重跑配额切换】原验收模型已达配额上限，已切换至 `{next_model}` 新开验收会话。"
+                        );
+                        self.start_gate_acceptance_inner(
+                            &project_root,
+                            gate_id,
+                            true,
+                            Some(next_model),
+                            Some(&note),
+                            true,
+                        )
+                        .await?
                     } else {
                         self.start_gate_acceptance(&project_root, gate_id).await?
                     }
@@ -4788,20 +5189,33 @@ impl TaskManagerEngine {
                     let mut graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
                         OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found")
                     })?;
-                    let gate = graph.gates.iter_mut().find(|g| g.id == gate_id).ok_or_else(|| {
-                        OrchestratorError::new(ErrorCode::TaskNotFound, format!("acceptance gate {gate_id} not found"))
-                    })?;
+                    let gate = graph
+                        .gates
+                        .iter_mut()
+                        .find(|g| g.id == gate_id)
+                        .ok_or_else(|| {
+                            OrchestratorError::new(
+                                ErrorCode::TaskNotFound,
+                                format!("acceptance gate {gate_id} not found"),
+                            )
+                        })?;
                     let gids = gate.goal_ids.clone();
                     gate.acceptance_state = AcceptanceState::ReadyForHuman;
                     gate.acceptance_nudge_count = 0;
                     gate.acceptance_auto_retries = 0;
-                    gate.acceptance_last_note = Some("用户操作：跳过自动验收会话，直接进入人工验收".into());
+                    gate.acceptance_last_note =
+                        Some("用户操作：跳过自动验收会话，直接进入人工验收".into());
                     gate.updated_at = now_ms();
                     graph.updated_at = gate.updated_at;
                     self.store.upsert_graph(&graph)?;
                     (graph, gids)
                 };
-                self.clear_acceptance_gate_pauses(&project_root, &gate_goal_ids, "人工跳过自动验收").await;
+                self.clear_acceptance_gate_pauses(
+                    &project_root,
+                    &gate_goal_ids,
+                    "人工跳过自动验收",
+                )
+                .await;
                 Ok(GraphActionResult {
                     ok: true,
                     graph: Some(updated),
@@ -4818,13 +5232,22 @@ impl TaskManagerEngine {
         }
     }
 
-    async fn clear_acceptance_gate_pauses(&self, project_root: &str, goal_ids: &[String], note: &str) {
-        let Ok(all_tasks) = self.store.list_tasks() else { return };
+    async fn clear_acceptance_gate_pauses(
+        &self,
+        project_root: &str,
+        goal_ids: &[String],
+        note: &str,
+    ) {
+        let Ok(all_tasks) = self.store.list_tasks() else {
+            return;
+        };
         for t in all_tasks.into_iter().filter(|t| {
             t.project == project_root
                 && t.status == Status::Paused
                 && t.phase == TaskPhase::Done
-                && t.goal_id.as_deref().is_some_and(|gid| goal_ids.iter().any(|g| g == gid))
+                && t.goal_id
+                    .as_deref()
+                    .is_some_and(|gid| goal_ids.iter().any(|g| g == gid))
         }) {
             let _task_guard = self.task_locks.lock(&t.id).await;
             let _ = self.store.mutate_task(&t.id, |rec| {
@@ -4832,8 +5255,14 @@ impl TaskManagerEngine {
                     rec.status = Status::Done;
                     rec.pause_reason = None;
                     for q in &mut rec.questions {
-                        if q.answer.is_none() && (q.text.starts_with("[验收外环熔断]") || q.text.starts_with("[验收会话无结论]")) {
-                            q.answer = Some(QuestionAnswer { text: note.to_string(), at: now_ms() });
+                        if q.answer.is_none()
+                            && (q.text.starts_with("[验收外环熔断]")
+                                || q.text.starts_with("[验收会话无结论]"))
+                        {
+                            q.answer = Some(QuestionAnswer {
+                                text: note.to_string(),
+                                at: now_ms(),
+                            });
                         }
                     }
                 }
@@ -5035,7 +5464,9 @@ impl TaskManagerEngine {
         for task in running {
             scanned += 1;
             let active_sid = if task.phase == TaskPhase::Testing {
-                task.test_session_id.as_deref().or(task.exec_session_id.as_deref())
+                task.test_session_id
+                    .as_deref()
+                    .or(task.exec_session_id.as_deref())
             } else {
                 task.exec_session_id.as_deref()
             };
@@ -5063,7 +5494,10 @@ impl TaskManagerEngine {
             } else {
                 idle_threshold
             };
-            let effective_last = err_info.as_ref().map(|(at, _)| last_activity.max(*at)).unwrap_or(last_activity);
+            let effective_last = err_info
+                .as_ref()
+                .map(|(at, _)| last_activity.max(*at))
+                .unwrap_or(last_activity);
             let elapsed = now.saturating_sub(effective_last);
             if effective_idle > 0 && elapsed <= effective_idle {
                 continue;
@@ -5076,8 +5510,13 @@ impl TaskManagerEngine {
             if fresh.status != Status::Running {
                 continue;
             }
-            let err_note = err_info.as_ref().map(|(_, m)| m.as_str()).unwrap_or("会话中断或长时间无活动");
-            let is_quota = err_info.as_ref().is_some_and(|(_, m)| Self::is_quota_error_text(m));
+            let err_note = err_info
+                .as_ref()
+                .map(|(_, m)| m.as_str())
+                .unwrap_or("会话中断或长时间无活动");
+            let is_quota = err_info
+                .as_ref()
+                .is_some_and(|(_, m)| Self::is_quota_error_text(m));
             let phase_key = Self::task_error_key(&fresh.id, fresh.phase);
 
             if !is_quota && fresh.auto_retries < MAX_AUTO_RETRIES {
@@ -5093,7 +5532,9 @@ impl TaskManagerEngine {
                     })
                     .is_ok()
                 {
-                    let retry_note = format!("【自动重试 {attempt}/{MAX_AUTO_RETRIES}】上一轮异常结束（{err_note}），请接着已完成进度继续执行并提交正式汇报。");
+                    let retry_note = format!(
+                        "【自动重试 {attempt}/{MAX_AUTO_RETRIES}】上一轮异常结束（{err_note}），请接着已完成进度继续执行并提交正式汇报。"
+                    );
                     let retry_ok = if fresh.phase == TaskPhase::Testing {
                         self.launch_or_wake_test_session_inner_locked(
                             &fresh.id,
@@ -5106,9 +5547,15 @@ impl TaskManagerEngine {
                         .await
                         .is_ok()
                     } else {
-                        self.start_execution_inner_locked(&fresh.id, None, false, None, Some(&retry_note))
-                            .await
-                            .is_ok()
+                        self.start_execution_inner_locked(
+                            &fresh.id,
+                            None,
+                            false,
+                            None,
+                            Some(&retry_note),
+                        )
+                        .await
+                        .is_ok()
                     };
                     if retry_ok {
                         retried += 1;
@@ -5121,7 +5568,9 @@ impl TaskManagerEngine {
                     fresh.model.as_deref()
                 };
                 self.record_errored_model(&phase_key, cur_model);
-                if let Some((next_model, next_idx)) = self.resolve_next_model_after_error(cur_model, &phase_key, is_quota) {
+                if let Some((next_model, next_idx)) =
+                    self.resolve_next_model_after_error(cur_model, &phase_key, is_quota)
+                {
                     if let Some(sid) = active_sid {
                         self.clear_session_error(sid);
                     }
@@ -5230,7 +5679,10 @@ impl TaskManagerEngine {
             } else {
                 idle_threshold
             };
-            let effective_last = err_info.as_ref().map(|(at, _)| last_activity.max(*at)).unwrap_or(last_activity);
+            let effective_last = err_info
+                .as_ref()
+                .map(|(at, _)| last_activity.max(*at))
+                .unwrap_or(last_activity);
             let elapsed = now.saturating_sub(effective_last);
             if effective_idle > 0 && elapsed <= effective_idle {
                 continue;
@@ -5243,7 +5695,9 @@ impl TaskManagerEngine {
             let gate_id = gate.id.clone();
             let gate_title = gate.title.clone();
             let cur_model = gate.acceptance_model.clone();
-            let is_quota = err_info.as_ref().is_some_and(|(_, m)| Self::is_quota_error_text(m));
+            let is_quota = err_info
+                .as_ref()
+                .is_some_and(|(_, m)| Self::is_quota_error_text(m));
             let gate_key = Self::gate_error_key(&project_root, &gate_id);
 
             enum GateReconcileAction {
@@ -5266,14 +5720,20 @@ impl TaskManagerEngine {
                 } else if !is_quota && fg.acceptance_auto_retries < MAX_AUTO_RETRIES {
                     fg.acceptance_auto_retries += 1;
                     let attempt = fg.acceptance_auto_retries;
-                    fg.acceptance_last_note = Some(format!("验收会话异常中断，自动第 {attempt}/{MAX_AUTO_RETRIES} 次重试（{err_note}）"));
+                    fg.acceptance_last_note = Some(format!(
+                        "验收会话异常中断，自动第 {attempt}/{MAX_AUTO_RETRIES} 次重试（{err_note}）"
+                    ));
                     fg.updated_at = now_ms();
                     fg_graph.updated_at = fg.updated_at;
                     let _ = self.store.upsert_graph(&fg_graph);
                     GateReconcileAction::RetrySame(attempt)
                 } else {
                     self.record_errored_model(&gate_key, fg.acceptance_model.as_deref());
-                    if let Some((next_model, _)) = self.resolve_next_model_after_error(fg.acceptance_model.as_deref(), &gate_key, is_quota) {
+                    if let Some((next_model, _)) = self.resolve_next_model_after_error(
+                        fg.acceptance_model.as_deref(),
+                        &gate_key,
+                        is_quota,
+                    ) {
                         GateReconcileAction::EscalateNew(next_model)
                     } else {
                         let gids = fg.goal_ids.clone();
@@ -5298,9 +5758,18 @@ impl TaskManagerEngine {
                     if let Some(sid) = acc_sid {
                         self.clear_session_error(sid);
                     }
-                    let retry_note = format!("【验收自动重试 {attempt}/{MAX_AUTO_RETRIES}】上一轮验收异常中断（{err_note}），请接着已有核查进度继续完成逐模块冒烟，并调用 task_acceptance_submit 提交正式裁决与人工测试文档。");
+                    let retry_note = format!(
+                        "【验收自动重试 {attempt}/{MAX_AUTO_RETRIES}】上一轮验收异常中断（{err_note}），请接着已有核查进度继续完成逐模块冒烟，并调用 task_acceptance_submit 提交正式裁决与人工测试文档。"
+                    );
                     if self
-                        .start_gate_acceptance_inner(&project_root, &gate_id, false, None, Some(&retry_note), false)
+                        .start_gate_acceptance_inner(
+                            &project_root,
+                            &gate_id,
+                            false,
+                            None,
+                            Some(&retry_note),
+                            false,
+                        )
                         .await
                         .is_ok()
                     {
@@ -5322,7 +5791,14 @@ impl TaskManagerEngine {
                         )
                     };
                     if self
-                        .start_gate_acceptance_inner(&project_root, &gate_id, true, Some(next_model), Some(&handoff), true)
+                        .start_gate_acceptance_inner(
+                            &project_root,
+                            &gate_id,
+                            true,
+                            Some(next_model),
+                            Some(&handoff),
+                            true,
+                        )
                         .await
                         .is_ok()
                     {
@@ -5336,7 +5812,13 @@ impl TaskManagerEngine {
                     if let Ok(tasks) = self.store.list_tasks()
                         && let Some(tid) = tasks
                             .into_iter()
-                            .find(|tk| tk.project == project_root && tk.goal_id.as_deref().is_some_and(|gid| gids.iter().any(|x| x == gid)))
+                            .find(|tk| {
+                                tk.project == project_root
+                                    && tk
+                                        .goal_id
+                                        .as_deref()
+                                        .is_some_and(|gid| gids.iter().any(|x| x == gid))
+                            })
                             .map(|tk| tk.id)
                     {
                         let _tg = self.task_locks.lock(&tid).await;
@@ -5397,7 +5879,10 @@ impl TaskManagerEngine {
             return false;
         };
         let proj_tasks: Vec<TaskRecord> = match self.store.list_tasks() {
-            Ok(all) => all.into_iter().filter(|t| t.project == project_root).collect(),
+            Ok(all) => all
+                .into_iter()
+                .filter(|t| t.project == project_root)
+                .collect(),
             Err(_) => return false,
         };
         let empty_goals = graph::select_ready_empty_goals(&graph, &proj_tasks);
@@ -5407,12 +5892,19 @@ impl TaskManagerEngine {
             }
             return false;
         }
-        if proj_tasks.iter().any(|t| matches!(t.status, Status::Running | Status::Waiting))
-            || !graph::select_ready_tasks(Some(&graph), &proj_tasks, MAX_CONCURRENT_PER_PROJECT).is_empty()
+        if proj_tasks
+            .iter()
+            .any(|t| matches!(t.status, Status::Running | Status::Waiting))
+            || !graph::select_ready_tasks(Some(&graph), &proj_tasks, MAX_CONCURRENT_PER_PROJECT)
+                .is_empty()
         {
             return false;
         }
-        let goal_sig: String = empty_goals.iter().map(|g| g.id.as_str()).collect::<Vec<_>>().join(",");
+        let goal_sig: String = empty_goals
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
         let now = now_ms();
         if let Ok(map) = self.empty_goal_nudges.lock()
             && let Some(prev) = map.get(project_root)
@@ -5424,7 +5916,8 @@ impl TaskManagerEngine {
             return false;
         }
         if let Ok(probe) = self.bridge.probe_session(manager.session_id.clone()).await
-            && probe.live && probe.status.as_deref() != Some("idle")
+            && probe.live
+            && probe.status.as_deref() != Some("idle")
         {
             return false;
         }
@@ -5448,7 +5941,11 @@ impl TaskManagerEngine {
         }
         if let Ok(mut map) = self.empty_goal_nudges.lock() {
             let next_count = match map.get(project_root) {
-                Some(prev) if prev.graph_updated_at == graph.updated_at && prev.goal_sig == goal_sig => prev.count + 1,
+                Some(prev)
+                    if prev.graph_updated_at == graph.updated_at && prev.goal_sig == goal_sig =>
+                {
+                    prev.count + 1
+                }
                 _ => 1,
             };
             map.insert(
@@ -5484,14 +5981,21 @@ impl TaskManagerEngine {
                 self.reopen_tasks_for_active_session(sid);
             }
             EventDecision::Dropped => {
-                let started_at = self.store.get_turn_started_at(sid).ok().flatten().unwrap_or(0);
+                let started_at = self
+                    .store
+                    .get_turn_started_at(sid)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
                 self.store.drop_turn(sid)?;
                 if event_type == "turn/end" {
                     if Self::is_error_turn_reason(reason) {
                         self.record_session_error(sid, reason).await;
                     } else if Self::is_completed_turn_reason(reason) {
                         let raw = reply_text.map(str::trim).filter(|s| !s.is_empty());
-                        let handled_verdict = self.handle_missing_verdict_on_turn_end(sid, started_at, raw).await;
+                        let handled_verdict = self
+                            .handle_missing_verdict_on_turn_end(sid, started_at, raw)
+                            .await;
                         if !handled_verdict && let Some(text) = raw {
                             self.capture_turn_end_reply(sid, started_at, text);
                         }
@@ -5544,7 +6048,8 @@ impl TaskManagerEngine {
                         "kind": "error",
                         "error": { "code": "QUOTA", "message": raw }
                     });
-                    self.record_session_error(session_id, Some(&err_reason)).await;
+                    self.record_session_error(session_id, Some(&err_reason))
+                        .await;
                     continue;
                 }
                 if let Some(raw) = reply_text {
@@ -5609,7 +6114,8 @@ impl TaskManagerEngine {
                             "kind": "error",
                             "error": { "code": "QUOTA", "message": raw }
                         });
-                        self.record_session_error(session_id, Some(&err_reason)).await;
+                        self.record_session_error(session_id, Some(&err_reason))
+                            .await;
                         continue;
                     }
                     let project_root = g.project.clone();
@@ -5622,13 +6128,15 @@ impl TaskManagerEngine {
                         let Ok(Some(mut fresh_graph)) = self.store.get_graph(&project_root) else {
                             continue;
                         };
-                        let Some(fg) = fresh_graph.gates.iter_mut().find(|x| x.id == gate_id) else {
+                        let Some(fg) = fresh_graph.gates.iter_mut().find(|x| x.id == gate_id)
+                        else {
                             continue;
                         };
                         if fg.acceptance_state != AcceptanceState::Running {
                             continue;
                         }
-                        let note_excerpt = reply_text.map(|r| r.chars().take(600).collect::<String>());
+                        let note_excerpt =
+                            reply_text.map(|r| r.chars().take(600).collect::<String>());
                         if fg.acceptance_nudge_count < MAX_VERDICT_NUDGES {
                             fg.acceptance_nudge_count += 1;
                             if let Some(ex) = note_excerpt {
@@ -5650,14 +6158,19 @@ impl TaskManagerEngine {
                                     .into_iter()
                                     .find(|tk| {
                                         tk.project == project_root
-                                            && tk.goal_id.as_deref().is_some_and(|gid| fg_goal_ids.iter().any(|x| x == gid))
+                                            && tk.goal_id.as_deref().is_some_and(|gid| {
+                                                fg_goal_ids.iter().any(|x| x == gid)
+                                            })
                                     })
                                     .map(|tk| tk.id);
                             }
                         }
                     }
                     if should_nudge {
-                        let nudge = briefs::verdict_nudge_brief(true, &format!("验收圈 `{gate_id}` · {gate_title}"));
+                        let nudge = briefs::verdict_nudge_brief(
+                            true,
+                            &format!("验收圈 `{gate_id}` · {gate_title}"),
+                        );
                         let _ = self
                             .bridge
                             .deliver_message(DeliverMessageRequest {
@@ -5690,8 +6203,10 @@ impl TaskManagerEngine {
         match reason {
             Some(Value::String(s)) => matches!(s.as_str(), "error" | "failed" | "timeout"),
             Some(Value::Object(map)) => {
-                matches!(map.get("kind").and_then(Value::as_str), Some("error" | "failed" | "timeout"))
-                    || map.get("error").is_some_and(|v| !v.is_null())
+                matches!(
+                    map.get("kind").and_then(Value::as_str),
+                    Some("error" | "failed" | "timeout")
+                ) || map.get("error").is_some_and(|v| !v.is_null())
             }
             _ => false,
         }
@@ -5700,8 +6215,16 @@ impl TaskManagerEngine {
     fn extract_turn_error_text(reason: Option<&Value>) -> String {
         if let Some(Value::Object(map)) = reason {
             if let Some(err_obj) = map.get("error").and_then(Value::as_object) {
-                let code = err_obj.get("code").and_then(Value::as_str).unwrap_or("").trim();
-                let msg = err_obj.get("message").and_then(Value::as_str).unwrap_or("").trim();
+                let code = err_obj
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let msg = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 let joined = match (code.is_empty(), msg.is_empty()) {
                     (false, false) => format!("{code}: {msg}"),
                     (false, true) => code.to_string(),
@@ -5712,7 +6235,12 @@ impl TaskManagerEngine {
                     return joined.chars().take(240).collect();
                 }
             }
-            if let Some(msg) = map.get("message").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(msg) = map
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 return msg.chars().take(240).collect();
             }
             if let Some(kind) = map.get("kind").and_then(Value::as_str) {
@@ -5723,7 +6251,10 @@ impl TaskManagerEngine {
     }
 
     fn peek_session_error(&self, session_id: &str) -> Option<(i64, String)> {
-        self.errored_sessions.lock().ok().and_then(|m| m.get(session_id).cloned())
+        self.errored_sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).cloned())
     }
 
     fn clear_session_error(&self, session_id: &str) {
@@ -5742,7 +6273,10 @@ impl TaskManagerEngine {
                 let Some(gate_id) = g
                     .gates
                     .iter()
-                    .find(|gt| gt.acceptance_session_id.as_deref() == Some(session_id) && gt.acceptance_state == AcceptanceState::Running)
+                    .find(|gt| {
+                        gt.acceptance_session_id.as_deref() == Some(session_id)
+                            && gt.acceptance_state == AcceptanceState::Running
+                    })
                     .map(|gt| gt.id.clone())
                 else {
                     continue;
@@ -5752,7 +6286,8 @@ impl TaskManagerEngine {
                     && let Some(gate) = fg.gates.iter_mut().find(|gt| gt.id == gate_id)
                     && gate.acceptance_state == AcceptanceState::Running
                 {
-                    gate.acceptance_last_note = Some(format!("服务端报错中断，等待自动重试：{msg}"));
+                    gate.acceptance_last_note =
+                        Some(format!("服务端报错中断，等待自动重试：{msg}"));
                     gate.updated_at = now_ms();
                     fg.updated_at = gate.updated_at;
                     let _ = self.store.upsert_graph(&fg);
@@ -5774,8 +6309,10 @@ impl TaskManagerEngine {
     }
 
     fn should_reopen_on_active_turn(task: &TaskRecord) -> bool {
-        matches!(task.status, Status::Done | Status::Failed | Status::Paused | Status::Queued)
-            || (task.status == Status::Waiting && !task.has_open_questions())
+        matches!(
+            task.status,
+            Status::Done | Status::Failed | Status::Paused | Status::Queued
+        ) || (task.status == Status::Waiting && !task.has_open_questions())
     }
 
     fn reopen_tasks_for_active_session(&self, session_id: &str) {
@@ -5785,7 +6322,8 @@ impl TaskManagerEngine {
         let mut reopened_any = false;
         for t in tasks {
             let matches_exec = t.exec_session_id.as_deref() == Some(session_id);
-            let matches_test = t.phase == TaskPhase::Testing && t.test_session_id.as_deref() == Some(session_id);
+            let matches_test =
+                t.phase == TaskPhase::Testing && t.test_session_id.as_deref() == Some(session_id);
             if (matches_exec || matches_test)
                 && Self::should_reopen_on_active_turn(&t)
                 && self
@@ -5890,7 +6428,11 @@ impl TaskManagerEngine {
 
 fn trim_opt(raw: String) -> Option<String> {
     let t = raw.trim();
-    if t.is_empty() { None } else { Some(t.to_string()) }
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
 }
 
 fn basename_of(path: &str) -> Option<String> {
@@ -5908,7 +6450,11 @@ fn short_task_id(id: &str) -> String {
         .filter(char::is_ascii_alphanumeric)
         .take(8)
         .collect();
-    if short.is_empty() { "task".to_string() } else { short }
+    if short.is_empty() {
+        "task".to_string()
+    } else {
+        short
+    }
 }
 
 fn should_fallback_exec_preset(err: &OrchestratorError) -> bool {
@@ -5922,7 +6468,6 @@ fn should_fallback_exec_preset(err: &OrchestratorError) -> bool {
             || msg.contains("not found")
             || msg.contains("missing"))
 }
-
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -5949,9 +6494,7 @@ async fn move_inbox_file(src: &Path, dest_dir: &Path, file_name: &str) {
             .unwrap_or("txt");
         dest = dest_dir.join(format!("{stem}-{}.{ext}", now_ms()));
     }
-    if tokio::fs::rename(src, &dest).await.is_err()
-        && tokio::fs::copy(src, &dest).await.is_ok()
-    {
+    if tokio::fs::rename(src, &dest).await.is_err() && tokio::fs::copy(src, &dest).await.is_ok() {
         let _ = tokio::fs::remove_file(src).await;
     }
 }
@@ -6004,9 +6547,15 @@ mod tests {
     }
 
     impl HostBridge for MockBridge {
-        fn create_session(&self, req: CreateSessionRequest) -> BoxFuture<'_, Result<CreateSessionResponse>> {
+        fn create_session(
+            &self,
+            req: CreateSessionRequest,
+        ) -> BoxFuture<'_, Result<CreateSessionResponse>> {
             Box::pin(async move {
-                self.created_presets.lock().unwrap().push(req.agent_preset.clone());
+                self.created_presets
+                    .lock()
+                    .unwrap()
+                    .push(req.agent_preset.clone());
                 self.created_cwds.lock().unwrap().push(req.cwd.clone());
                 if let Some(code) = *self.fail_all_create.lock().unwrap() {
                     return Err(OrchestratorError::new(code, "forced create failure"));
@@ -6017,17 +6566,24 @@ mod tests {
                     return Err(OrchestratorError::new(code, "exec preset unavailable"));
                 }
                 let n = self.next_sid.fetch_add(1, Ordering::Relaxed);
-                Ok(CreateSessionResponse { session_id: format!("sid-{n}") })
+                Ok(CreateSessionResponse {
+                    session_id: format!("sid-{n}"),
+                })
             })
         }
 
-        fn deliver_message(&self, req: DeliverMessageRequest) -> BoxFuture<'_, Result<DeliverMessageResponse>> {
+        fn deliver_message(
+            &self,
+            req: DeliverMessageRequest,
+        ) -> BoxFuture<'_, Result<DeliverMessageResponse>> {
             Box::pin(async move {
                 if let Some(code) = *self.fail_deliver.lock().unwrap() {
                     return Err(OrchestratorError::new(code, "forced delivery failure"));
                 }
                 self.delivered.lock().unwrap().push(req);
-                Ok(DeliverMessageResponse { transport: DeliveryTransport::Live })
+                Ok(DeliverMessageResponse {
+                    transport: DeliveryTransport::Live,
+                })
             })
         }
 
@@ -6051,7 +6607,10 @@ mod tests {
             Box::pin(async move { Ok(self.workspaces.lock().unwrap().clone()) })
         }
 
-        fn ensure_workspace_seat(&self, req: EnsureWorkspaceSeatRequest) -> BoxFuture<'_, Result<()>> {
+        fn ensure_workspace_seat(
+            &self,
+            req: EnsureWorkspaceSeatRequest,
+        ) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move {
                 self.seated.lock().unwrap().push(req);
                 Ok(())
@@ -6072,16 +6631,30 @@ mod tests {
 
         fn get_goal_phase(&self, session_id: String) -> BoxFuture<'_, Result<Option<String>>> {
             Box::pin(async move {
-                Ok(self.goal_map.lock().unwrap().get(&session_id).cloned().flatten())
+                Ok(self
+                    .goal_map
+                    .lock()
+                    .unwrap()
+                    .get(&session_id)
+                    .cloned()
+                    .flatten())
             })
         }
 
-        fn select_model(&self, session_id: String, provider: String, model: String) -> BoxFuture<'_, Result<()>> {
+        fn select_model(
+            &self,
+            session_id: String,
+            provider: String,
+            model: String,
+        ) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move {
                 match *self.fail_select_model.lock().unwrap() {
                     Some(code) => Err(OrchestratorError::new(code, "host refused the model")),
                     None => {
-                        self.selected_models.lock().unwrap().push((session_id, format!("{provider}/{model}")));
+                        self.selected_models
+                            .lock()
+                            .unwrap()
+                            .push((session_id, format!("{provider}/{model}")));
                         Ok(())
                     }
                 }
@@ -6106,12 +6679,24 @@ mod tests {
 
     async fn init_git_repo(dir: &Path) {
         tokio::fs::create_dir_all(dir).await.unwrap();
-        git::git_output(dir, &["init", "-b", "main"], 15).await.unwrap();
-        git::git_output(dir, &["config", "user.email", "t@example.com"], 10).await.unwrap();
-        git::git_output(dir, &["config", "user.name", "Test"], 10).await.unwrap();
-        tokio::fs::write(dir.join("README.md"), "hello\n").await.unwrap();
-        git::git_output(dir, &["add", "README.md"], 10).await.unwrap();
-        git::git_output(dir, &["commit", "-m", "init"], 15).await.unwrap();
+        git::git_output(dir, &["init", "-b", "main"], 15)
+            .await
+            .unwrap();
+        git::git_output(dir, &["config", "user.email", "t@example.com"], 10)
+            .await
+            .unwrap();
+        git::git_output(dir, &["config", "user.name", "Test"], 10)
+            .await
+            .unwrap();
+        tokio::fs::write(dir.join("README.md"), "hello\n")
+            .await
+            .unwrap();
+        git::git_output(dir, &["add", "README.md"], 10)
+            .await
+            .unwrap();
+        git::git_output(dir, &["commit", "-m", "init"], 15)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -6123,8 +6708,14 @@ mod tests {
             title: Some("Demo".into()),
         });
 
-        let first = engine.assign_to_console("修复首页", None, Some("panel")).await.unwrap();
-        let second = engine.assign_to_console("再来一条", None, None).await.unwrap();
+        let first = engine
+            .assign_to_console("修复首页", None, Some("panel"))
+            .await
+            .unwrap();
+        let second = engine
+            .assign_to_console("再来一条", None, None)
+            .await
+            .unwrap();
         assert_eq!(first.manager_session_id, second.manager_session_id);
         assert_eq!(first.delivered, DeliveryTransport::Live);
         assert!(bridge.delivered.lock().unwrap()[0].text.contains("Demo"));
@@ -6144,8 +6735,14 @@ mod tests {
             .await
             .unwrap();
         assert!(!d1.reused);
-        assert_eq!(d1.task.global_session_id.as_deref(), Some(first.manager_session_id.as_str()));
-        assert_eq!(d1.task.project_session_id.as_deref(), Some(d1.manager_session_id.as_str()));
+        assert_eq!(
+            d1.task.global_session_id.as_deref(),
+            Some(first.manager_session_id.as_str())
+        );
+        assert_eq!(
+            d1.task.project_session_id.as_deref(),
+            Some(d1.manager_session_id.as_str())
+        );
 
         let d2 = engine
             .dispatch_to_project(
@@ -6203,7 +6800,10 @@ mod tests {
         let started = engine.start_execution(&task.id, None).await.unwrap();
         assert!(!started.reused);
         assert_eq!(started.task.status, Status::Running);
-        assert_eq!(*bridge.created_presets.lock().unwrap(), vec![EXEC_PRESET, "all"]);
+        assert_eq!(
+            *bridge.created_presets.lock().unwrap(),
+            vec![EXEC_PRESET, "all"]
+        );
 
         // Subsequent start reuses existing exec session.
         let again = engine.start_execution(&task.id, None).await.unwrap();
@@ -6247,7 +6847,10 @@ mod tests {
 
         // An empty catalog means the host cannot answer, so the write is allowed.
         let unknown = engine
-            .create_task(per_task_input(&path, Some("sensenova/deepseek-flash")), None)
+            .create_task(
+                per_task_input(&path, Some("sensenova/deepseek-flash")),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(unknown.model.as_deref(), Some("sensenova/deepseek-flash"));
@@ -6258,7 +6861,10 @@ mod tests {
             model_entry("deepseek-account/deepseek-v4-pro"),
         ];
         let err = engine
-            .create_task(per_task_input(&path, Some("deepseek-account/deepseek-v4-pro")), None)
+            .create_task(
+                per_task_input(&path, Some("deepseek-account/deepseek-v4-pro")),
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
@@ -6273,7 +6879,10 @@ mod tests {
         assert!(err.message.contains("not offered"), "{}", err.message);
 
         let ok = engine
-            .create_task(per_task_input(&path, Some(" sensenova/deepseek-flash ")), None)
+            .create_task(
+                per_task_input(&path, Some(" sensenova/deepseek-flash ")),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(ok.model.as_deref(), Some("sensenova/deepseek-flash"));
@@ -6286,11 +6895,11 @@ mod tests {
         *bridge.catalog.lock().unwrap() = vec![model_entry("sensenova/deepseek-flash")];
         let task = engine
             .create_task(
-            per_task_input(&proj.to_string_lossy(), Some("sensenova/deepseek-flash")),
-            None,
-        )
-        .await
-        .unwrap();
+                per_task_input(&proj.to_string_lossy(), Some("sensenova/deepseek-flash")),
+                None,
+            )
+            .await
+            .unwrap();
 
         *bridge.fail_select_model.lock().unwrap() = Some(ErrorCode::InternalError);
         let err = engine.start_execution(&task.id, None).await.unwrap_err();
@@ -6299,7 +6908,10 @@ mod tests {
 
         *bridge.fail_select_model.lock().unwrap() = None;
         let started = engine.start_execution(&task.id, None).await.unwrap();
-        assert_eq!(started.task.model_history.first().unwrap().reason, "首次执行");
+        assert_eq!(
+            started.task.model_history.first().unwrap().reason,
+            "首次执行"
+        );
     }
 
     #[tokio::test]
@@ -6323,7 +6935,10 @@ mod tests {
             .create_task(per_task_input(&path, Some(tier2)), None)
             .await
             .unwrap();
-        assert_eq!(created.model, None, "aiAutoSelect=false must ignore task_create model");
+        assert_eq!(
+            created.model, None,
+            "aiAutoSelect=false must ignore task_create model"
+        );
 
         let refactored = engine
             .refactor_project_plan(
@@ -6350,8 +6965,15 @@ mod tests {
             )
             .await
             .unwrap();
-        let updated = refactored.tasks.iter().find(|t| t.id == created.id).unwrap();
-        assert_eq!(updated.model, None, "aiAutoSelect=false must ignore task_refactor model");
+        let updated = refactored
+            .tasks
+            .iter()
+            .find(|t| t.id == created.id)
+            .unwrap();
+        assert_eq!(
+            updated.model, None,
+            "aiAutoSelect=false must ignore task_refactor model"
+        );
 
         // Legacy cards carrying an explicit model are ignored too while auto-select is off.
         engine
@@ -6362,13 +6984,18 @@ mod tests {
             })
             .unwrap();
         let started = engine.start_execution(&created.id, None).await.unwrap();
-        assert_eq!(started.task.model.as_deref(), Some("sensenova/deepseek-flash"));
-        assert!(!bridge
-            .selected_models
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, route)| route == tier2));
+        assert_eq!(
+            started.task.model.as_deref(),
+            Some("sensenova/deepseek-flash")
+        );
+        assert!(
+            !bridge
+                .selected_models
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, route)| route == tier2)
+        );
     }
 
     #[tokio::test]
@@ -6378,7 +7005,10 @@ mod tests {
         let path = proj.to_string_lossy().to_string();
         let rogue = "deepseek-account/deepseek-v4-pro";
 
-        let skipped = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let skipped = engine
+            .create_task(per_task_input(&path, None), None)
+            .await
+            .unwrap();
         engine
             .store
             .mutate_task(&skipped.id, |t| {
@@ -6389,10 +7019,16 @@ mod tests {
             })
             .unwrap();
         let started = engine.start_execution(&skipped.id, None).await.unwrap();
-        assert_eq!(started.task.model.as_deref(), Some("agy-acp/claude-opus-5-5"));
+        assert_eq!(
+            started.task.model.as_deref(),
+            Some("agy-acp/claude-opus-5-5")
+        );
         assert_eq!(started.task.escalation_index, 4);
 
-        let tested = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let tested = engine
+            .create_task(per_task_input(&path, None), None)
+            .await
+            .unwrap();
         engine
             .store
             .mutate_task(&tested.id, |t| {
@@ -6401,13 +7037,27 @@ mod tests {
             })
             .unwrap();
         let started = engine.start_execution(&tested.id, None).await.unwrap();
-        assert_eq!(started.task.model.as_deref(), Some("sensenova/deepseek-flash"));
+        assert_eq!(
+            started.task.model.as_deref(),
+            Some("sensenova/deepseek-flash")
+        );
         assert_eq!(started.task.escalation_index, 0);
 
         let selected = bridge.selected_models.lock().unwrap().clone();
-        assert!(selected.iter().any(|(_, route)| route == "agy-acp/claude-opus-5-5"));
-        assert!(selected.iter().any(|(_, route)| route == "sensenova/deepseek-flash"));
-        assert!(selected.iter().all(|(_, route)| route != rogue), "selected: {selected:?}");
+        assert!(
+            selected
+                .iter()
+                .any(|(_, route)| route == "agy-acp/claude-opus-5-5")
+        );
+        assert!(
+            selected
+                .iter()
+                .any(|(_, route)| route == "sensenova/deepseek-flash")
+        );
+        assert!(
+            selected.iter().all(|(_, route)| route != rogue),
+            "selected: {selected:?}"
+        );
     }
 
     #[tokio::test]
@@ -6423,7 +7073,10 @@ mod tests {
                 escalation_ladder: vec![],
             })
             .unwrap();
-        let task = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let task = engine
+            .create_task(per_task_input(&path, None), None)
+            .await
+            .unwrap();
         engine
             .store
             .mutate_task(&task.id, |t| {
@@ -6448,14 +7101,23 @@ mod tests {
             })
             .unwrap();
         // Single-tier ladder is legal: Dev and Test share that one configured model.
-        let tested = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let tested = engine
+            .create_task(per_task_input(&path, None), None)
+            .await
+            .unwrap();
         let started = engine.start_execution(&tested.id, None).await.unwrap();
-        assert_eq!(started.task.model.as_deref(), Some("sensenova/deepseek-flash"));
+        assert_eq!(
+            started.task.model.as_deref(),
+            Some("sensenova/deepseek-flash")
+        );
         assert_eq!(started.task.escalation_index, 0);
         assert!(!bridge.delivered.lock().unwrap().is_empty());
         bridge.delivered.lock().unwrap().clear();
 
-        let skipped = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let skipped = engine
+            .create_task(per_task_input(&path, None), None)
+            .await
+            .unwrap();
         engine
             .store
             .mutate_task(&skipped.id, |t| {
@@ -6465,7 +7127,10 @@ mod tests {
             })
             .unwrap();
         let started = engine.start_execution(&skipped.id, None).await.unwrap();
-        assert_eq!(started.task.model.as_deref(), Some("sensenova/deepseek-flash"));
+        assert_eq!(
+            started.task.model.as_deref(),
+            Some("sensenova/deepseek-flash")
+        );
         assert_eq!(started.task.escalation_index, 0);
         assert!(!bridge.delivered.lock().unwrap().is_empty());
     }
@@ -6486,7 +7151,10 @@ mod tests {
                 ],
             })
             .unwrap();
-        let task = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let task = engine
+            .create_task(per_task_input(&path, None), None)
+            .await
+            .unwrap();
         let mut task = engine.store.get_task(&task.id).unwrap().unwrap();
         task.model = Some("sensenova/deepseek-flash".into());
         assert_eq!(
@@ -6532,7 +7200,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             bridge.selected_models.lock().unwrap().as_slice(),
-            &[("guard-sid".to_string(), "sensenova/deepseek-flash".to_string())]
+            &[(
+                "guard-sid".to_string(),
+                "sensenova/deepseek-flash".to_string()
+            )]
         );
 
         bridge.catalog.lock().unwrap().clear();
@@ -6595,7 +7266,11 @@ mod tests {
         );
         // Acceptance sessions may use acceptanceModel and the ladder, but not managerModel.
         engine
-            .apply_session_model("acceptance-sid", acceptance_route, DispatchScope::Acceptance)
+            .apply_session_model(
+                "acceptance-sid",
+                acceptance_route,
+                DispatchScope::Acceptance,
+            )
             .await
             .unwrap();
         let err = engine
@@ -6603,7 +7278,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.message.contains("not configured for acceptance sessions"),
+            err.message
+                .contains("not configured for acceptance sessions"),
             "{}",
             err.message
         );
@@ -6642,7 +7318,11 @@ mod tests {
             "{}",
             rejected.message
         );
-        assert!(rejected.message.contains("agy-acp/gemini-4-neon"), "{}", rejected.message);
+        assert!(
+            rejected.message.contains("agy-acp/gemini-4-neon"),
+            "{}",
+            rejected.message
+        );
         assert!(
             engine.store.load_routing().unwrap() == before,
             "a rejected save must not persist"
@@ -6754,9 +7434,13 @@ mod tests {
         let (tmp, bridge, engine) = make_engine();
         let proj = tmp.path().join("refactor-route");
         let path = proj.to_string_lossy().to_string();
-        let task = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let task = engine
+            .create_task(per_task_input(&path, None), None)
+            .await
+            .unwrap();
         let rogue = "deepseek-account/deepseek-v4-pro";
-        *bridge.catalog.lock().unwrap() = vec![model_entry(rogue), model_entry("sensenova/deepseek-flash")];
+        *bridge.catalog.lock().unwrap() =
+            vec![model_entry(rogue), model_entry("sensenova/deepseek-flash")];
         let err = engine
             .refactor_project_plan(
                 RefactorPlanInput {
@@ -6795,7 +7479,10 @@ mod tests {
         let (tmp, bridge, engine) = make_engine();
         let proj = tmp.path().join("test-route");
         let path = proj.to_string_lossy().to_string();
-        let task = engine.create_task(per_task_input(&path, None), None).await.unwrap();
+        let task = engine
+            .create_task(per_task_input(&path, None), None)
+            .await
+            .unwrap();
         let rogue = "deepseek-account/deepseek-v4-pro";
         engine
             .store
@@ -6807,7 +7494,10 @@ mod tests {
             })
             .unwrap();
         let loaded = engine.load_task(&task.id).unwrap();
-        assert_eq!(engine.resolve_test_model(&loaded).unwrap(), "agy-acp/claude-opus-5-5");
+        assert_eq!(
+            engine.resolve_test_model(&loaded).unwrap(),
+            "agy-acp/claude-opus-5-5"
+        );
         assert_eq!(
             engine.resolve_acceptance_model(&[&loaded]).unwrap(),
             "agy-acp/claude-opus-5-5"
@@ -6824,14 +7514,20 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(test_task.test_model.as_deref(), Some("agy-acp/claude-opus-5-5"));
+        assert_eq!(
+            test_task.test_model.as_deref(),
+            Some("agy-acp/claude-opus-5-5")
+        );
         let test_sid = test_task.test_session_id.clone().unwrap();
         let selected = bridge.selected_models.lock().unwrap().clone();
         assert!(
             selected.contains(&(test_sid.clone(), "agy-acp/claude-opus-5-5".to_string())),
             "selected: {selected:?}"
         );
-        assert!(selected.iter().all(|(_, route)| route != rogue), "selected: {selected:?}");
+        assert!(
+            selected.iter().all(|(_, route)| route != rogue),
+            "selected: {selected:?}"
+        );
     }
 
     #[tokio::test]
@@ -6903,13 +7599,25 @@ mod tests {
         *bridge.fail_deliver.lock().unwrap() = None;
         let started = engine.start_execution(&task.id, None).await.unwrap();
         assert!(expected_wt.is_dir());
-        assert_eq!(started.task.worktree_branch.as_deref(), Some(format!("task/{short}").as_str()));
+        assert_eq!(
+            started.task.worktree_branch.as_deref(),
+            Some(format!("task/{short}").as_str())
+        );
 
-        let del_err = engine.update_status(&task.id, "delete", None).await.unwrap_err();
+        let del_err = engine
+            .update_status(&task.id, "delete", None)
+            .await
+            .unwrap_err();
         assert_eq!(del_err.code, ErrorCode::TaskRunning);
 
-        engine.update_status(&task.id, "fail", Some("取消")).await.unwrap();
-        let deleted = engine.update_status(&task.id, "delete", None).await.unwrap();
+        engine
+            .update_status(&task.id, "fail", Some("取消"))
+            .await
+            .unwrap();
+        let deleted = engine
+            .update_status(&task.id, "delete", None)
+            .await
+            .unwrap();
         assert_eq!(deleted.deleted_id.as_deref(), Some(task.id.as_str()));
         assert!(!expected_wt.exists());
     }
@@ -6935,14 +7643,26 @@ mod tests {
         let tid = disp.task.id.clone();
 
         let started = engine.start_execution(&tid, None).await.unwrap();
-        let (waiting, q) = engine.add_question(&tid, "用哪种格式？", Some("JSON"), false).await.unwrap();
+        let (waiting, q) = engine
+            .add_question(&tid, "用哪种格式？", Some("JSON"), false)
+            .await
+            .unwrap();
         assert_eq!(waiting.status, Status::Waiting);
-        assert_eq!(waiting.exec_session_id.as_deref(), Some(started.session_id.as_str()));
+        assert_eq!(
+            waiting.exec_session_id.as_deref(),
+            Some(started.session_id.as_str())
+        );
 
-        let ans = engine.answer_question(&tid, &q.id, "用 JSON").await.unwrap();
+        let ans = engine
+            .answer_question(&tid, &q.id, "用 JSON")
+            .await
+            .unwrap();
         assert_eq!(ans.task.status, Status::Running);
         assert_eq!(ans.delivered, "live");
-        let dup = engine.answer_question(&tid, &q.id, "再答一次").await.unwrap_err();
+        let dup = engine
+            .answer_question(&tid, &q.id, "再答一次")
+            .await
+            .unwrap_err();
         assert_eq!(dup.code, ErrorCode::AlreadyAnswered);
 
         // Dev submits report -> hands off to independent higher-tier Test Session (still Running, phase=Testing).
@@ -6960,7 +7680,11 @@ mod tests {
             .unwrap();
         assert_eq!(dev_rep.task.status, Status::Running);
         assert_eq!(dev_rep.task.phase, TaskPhase::Testing);
-        let test_sid = dev_rep.task.test_session_id.clone().expect("test session spawned");
+        let test_sid = dev_rep
+            .task
+            .test_session_id
+            .clone()
+            .expect("test session spawned");
         assert_ne!(test_sid, started.session_id);
 
         // Test submits pass verdict -> notifies project manager, sets unread Done.
@@ -6980,9 +7704,19 @@ mod tests {
         assert_eq!(rep.task.phase, TaskPhase::Done);
         assert!(!rep.task.acknowledged);
         assert!(rep.notified_project_manager);
-        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == disp.manager_session_id));
+        assert!(
+            bridge
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.session_id == disp.manager_session_id)
+        );
 
-        let ack = engine.update_status(&tid, "acknowledge", None).await.unwrap();
+        let ack = engine
+            .update_status(&tid, "acknowledge", None)
+            .await
+            .unwrap();
         assert!(ack.task.unwrap().acknowledged);
     }
 
@@ -6991,10 +7725,18 @@ mod tests {
         let (tmp, bridge, engine) = make_engine();
         let inbox = engine.state_dir().join("inbox");
         tokio::fs::create_dir_all(&inbox).await.unwrap();
-        tokio::fs::write(inbox.join("a.json"), r#"{"text":"JSON触发","source":"ci"}"#).await.unwrap();
-        tokio::fs::write(inbox.join("b.md"), "Markdown触发").await.unwrap();
-        tokio::fs::write(inbox.join("bad.json"), "{broken").await.unwrap();
-        tokio::fs::write(inbox.join("empty.txt"), "   ").await.unwrap();
+        tokio::fs::write(inbox.join("a.json"), r#"{"text":"JSON触发","source":"ci"}"#)
+            .await
+            .unwrap();
+        tokio::fs::write(inbox.join("b.md"), "Markdown触发")
+            .await
+            .unwrap();
+        tokio::fs::write(inbox.join("bad.json"), "{broken")
+            .await
+            .unwrap();
+        tokio::fs::write(inbox.join("empty.txt"), "   ")
+            .await
+            .unwrap();
 
         let (ok_n, bad_n) = engine.scan_inbox().await.unwrap();
         assert_eq!((ok_n, bad_n), (2, 2));
@@ -7004,7 +7746,9 @@ mod tests {
         assert!(inbox.join("failed").join("empty.txt").is_file());
 
         // Re-dropping identical file is deduplicated.
-        tokio::fs::write(inbox.join("b.md"), "Markdown触发").await.unwrap();
+        tokio::fs::write(inbox.join("b.md"), "Markdown触发")
+            .await
+            .unwrap();
         let (ok2, bad2) = engine.scan_inbox().await.unwrap();
         assert_eq!((ok2, bad2), (0, 0));
 
@@ -7058,10 +7802,23 @@ mod tests {
         let escalated = engine.load_task(&started.id).unwrap();
         assert_eq!(escalated.status, Status::Running);
         assert_eq!(escalated.auto_retries, 0);
-        assert_eq!(escalated.model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
-        assert_ne!(escalated.exec_session_id.as_deref(), Some(orig_sid.as_str()));
+        assert_eq!(
+            escalated.model.as_deref(),
+            Some("nvidia-nim/moonshotai/kimi-k3.1-pro")
+        );
+        assert_ne!(
+            escalated.exec_session_id.as_deref(),
+            Some(orig_sid.as_str())
+        );
         let esc_sid = escalated.exec_session_id.clone().unwrap();
-        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == esc_sid && m.text.contains("异常升级交接")));
+        assert!(
+            bridge
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.session_id == esc_sid && m.text.contains("异常升级交接"))
+        );
 
         // At ladder top: 3 more retries then 4th marks Failed.
         for _ in 1..=3 {
@@ -7075,12 +7832,20 @@ mod tests {
         assert!(failed_task.report.is_some());
 
         // Manual retry resets auto_retries to 0.
-        let retried = engine.update_status(&started.id, "retry", None).await.unwrap().task.unwrap();
+        let retried = engine
+            .update_status(&started.id, "retry", None)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
         assert_eq!(retried.status, Status::Running);
         assert_eq!(retried.auto_retries, 0);
 
         // Paused goal blocks auto-reconcile.
-        bridge.goal_map.lock().unwrap().insert(retried.exec_session_id.clone().unwrap(), Some("paused".into()));
+        bridge.goal_map.lock().unwrap().insert(
+            retried.exec_session_id.clone().unwrap(),
+            Some("paused".into()),
+        );
         let r4 = engine.reconcile(Some(0), None).await.unwrap();
         assert_eq!((r4.scanned, r4.retried, r4.failed), (1, 0, 0));
     }
@@ -7098,11 +7863,23 @@ mod tests {
         assert_eq!(sd.shown, vec!["s1"]);
         assert_eq!(sd.unread, vec!["s1"]);
 
-        assert_eq!(engine.record_session_event("s1", None, "turn/start", None, None).await.unwrap(), EventDecision::Kept);
+        assert_eq!(
+            engine
+                .record_session_event("s1", None, "turn/start", None, None)
+                .await
+                .unwrap(),
+            EventDecision::Kept
+        );
         let sel = engine.sweep_select(None, &[], &[], &[]).unwrap();
         assert_eq!(sel.resume, vec!["s1"]);
         engine.drop_turn("s1").unwrap();
-        assert!(engine.sweep_select(None, &[], &[], &[]).unwrap().resume.is_empty());
+        assert!(
+            engine
+                .sweep_select(None, &[], &[], &[])
+                .unwrap()
+                .resume
+                .is_empty()
+        );
         assert!(engine.classify_error(Some("session/writer-held"), None, None));
         assert!(engine.check_goal(Some("blocked")));
         assert!(engine.check_live(Some("idle")));
@@ -7157,12 +7934,24 @@ mod tests {
             )
             .await
             .unwrap();
-        let (_, q1) = engine.add_question(&task.id, "问题1", None, false).await.unwrap();
-        let (_, q2) = engine.add_question(&task.id, "问题2", None, false).await.unwrap();
-        let a1 = engine.answer_question(&task.id, &q1.id, "答1").await.unwrap();
+        let (_, q1) = engine
+            .add_question(&task.id, "问题1", None, false)
+            .await
+            .unwrap();
+        let (_, q2) = engine
+            .add_question(&task.id, "问题2", None, false)
+            .await
+            .unwrap();
+        let a1 = engine
+            .answer_question(&task.id, &q1.id, "答1")
+            .await
+            .unwrap();
         assert_eq!(a1.task.status, Status::Waiting);
         assert_eq!(a1.delivered, "none");
-        let a2 = engine.answer_question(&task.id, &q2.id, "答2").await.unwrap();
+        let a2 = engine
+            .answer_question(&task.id, &q2.id, "答2")
+            .await
+            .unwrap();
         assert_eq!(a2.task.status, Status::Queued);
     }
 
@@ -7201,7 +7990,10 @@ mod tests {
                 unread: vec![sid.clone(), "other".into()],
             })
             .unwrap();
-        engine.update_status(&task.id, "acknowledge", None).await.unwrap();
+        engine
+            .update_status(&task.id, "acknowledge", None)
+            .await
+            .unwrap();
         let after = engine.get_sidebar_done().unwrap();
         assert_eq!(after.shown, vec!["other"]);
         assert!(after.unread.contains(&sid));
@@ -7374,11 +8166,24 @@ mod tests {
             .unwrap();
         // Only t-cutin should auto-start initially.
         assert_eq!(r1.auto_started, vec!["t-cutin"]);
-        let mid_guide = r1.graph.gates.iter().find(|g| g.id == "gate-mid").unwrap()
-            .manual_guide.as_ref().expect("reviewBrief stored as manual guide");
+        let mid_guide = r1
+            .graph
+            .gates
+            .iter()
+            .find(|g| g.id == "gate-mid")
+            .unwrap()
+            .manual_guide
+            .as_ref()
+            .expect("reviewBrief stored as manual guide");
         assert_eq!(mid_guide.reading_list.len(), 1);
-        assert_eq!(mid_guide.reading_list[0].location, "任务卡片 t-a 交付汇报 §问题清单");
-        assert_eq!(mid_guide.pass_criteria, vec!["问题清单逐条有文件:行或复现证据".to_string()]);
+        assert_eq!(
+            mid_guide.reading_list[0].location,
+            "任务卡片 t-a 交付汇报 §问题清单"
+        );
+        assert_eq!(
+            mid_guide.pass_criteria,
+            vec!["问题清单逐条有文件:行或复现证据".to_string()]
+        );
         assert!(mid_guide.features.is_empty());
 
         // Review-only briefs still enforce both readingList and passCriteria.
@@ -7393,7 +8198,10 @@ mod tests {
                         blocking: None,
                         skip_acceptance: None,
                         order: None,
-                        review_brief: Some(ReviewBriefInput { reading_list: vec![], pass_criteria: vec![] }),
+                        review_brief: Some(ReviewBriefInput {
+                            reading_list: vec![],
+                            pass_criteria: vec![],
+                        }),
                     }],
                     auto_start: Some(false),
                     ..Default::default()
@@ -7425,7 +8233,15 @@ mod tests {
             .unwrap();
         assert_eq!(r2.merged_count, 1);
         assert!(engine.store.get_task("t-a-dup").unwrap().is_none());
-        assert!(engine.store.get_task("t-a").unwrap().unwrap().content.contains("补充边界"));
+        assert!(
+            engine
+                .store
+                .get_task("t-a")
+                .unwrap()
+                .unwrap()
+                .content
+                .contains("补充边界")
+        );
 
         // Cycle refactor must be rejected atomically.
         let cyc_err = engine
@@ -7465,10 +8281,19 @@ mod tests {
         assert_eq!(tb.run_mode, RunMode::Worktree);
 
         // Complete t-a and t-b -> hard gate-final still blocks t-rel until user accepts.
-        engine.submit_report("t-a", Status::Done, "A完成", None, None, None).await.unwrap();
-        let rep_b = engine.submit_report("t-b", Status::Done, "B完成", None, None, None).await.unwrap();
+        engine
+            .submit_report("t-a", Status::Done, "A完成", None, None, None)
+            .await
+            .unwrap();
+        let rep_b = engine
+            .submit_report("t-b", Status::Done, "B完成", None, None, None)
+            .await
+            .unwrap();
         assert!(rep_b.auto_started.is_empty());
-        assert_eq!(engine.store.get_task("t-rel").unwrap().unwrap().status, Status::Queued);
+        assert_eq!(
+            engine.store.get_task("t-rel").unwrap().unwrap().status,
+            Status::Queued
+        );
 
         // Reject g-a in gate-final -> wakes t-a original execution session with rework note!
         bridge.delivered.lock().unwrap().clear();
@@ -7486,16 +8311,33 @@ mod tests {
             .unwrap();
         assert_eq!(rej.reworked_task_id.as_deref(), Some("t-a"));
         // Automatically escalates from Tier 0 (sensenova/deepseek-flash) -> Tier 1 (nvidia-nim/moonshotai/kimi-k3.1-pro)!
-        assert_eq!(rej.escalated_model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+        assert_eq!(
+            rej.escalated_model.as_deref(),
+            Some("nvidia-nim/moonshotai/kimi-k3.1-pro")
+        );
         let ta_rework = engine.store.get_task("t-a").unwrap().unwrap();
         assert_eq!(ta_rework.status, Status::Running);
-        assert_eq!(ta_rework.model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+        assert_eq!(
+            ta_rework.model.as_deref(),
+            Some("nvidia-nim/moonshotai/kimi-k3.1-pro")
+        );
         assert_eq!(ta_rework.escalation_index, 1);
         assert_eq!(ta_rework.model_history.len(), 2);
-        assert!(bridge.delivered.lock().unwrap().iter().any(|req| req.text.contains("边界条件漏了空值检查") && req.text.contains("kimi-k3.1-pro")));
+        assert!(
+            bridge
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|req| req.text.contains("边界条件漏了空值检查")
+                    && req.text.contains("kimi-k3.1-pro"))
+        );
 
         // Re-submit t-a Done -> rejection cleared -> accept all in gate-final -> auto-starts t-rel!
-        engine.submit_report("t-a", Status::Done, "A已修好空值", None, None, None).await.unwrap();
+        engine
+            .submit_report("t-a", Status::Done, "A已修好空值", None, None, None)
+            .await
+            .unwrap();
         let acc = engine
             .handle_graph_action(GraphActionInput {
                 project: proj.clone(),
@@ -7509,7 +8351,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(acc.auto_started, vec!["t-rel"]);
-        assert_eq!(engine.store.get_task("t-rel").unwrap().unwrap().status, Status::Running);
+        assert_eq!(
+            engine.store.get_task("t-rel").unwrap().unwrap().status,
+            Status::Running
+        );
     }
 
     #[tokio::test]
@@ -7540,7 +8385,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(t1.goal_id.as_deref().is_some_and(|g| g.starts_with(graph::AUTO_GOAL_PREFIX)));
+        assert!(
+            t1.goal_id
+                .as_deref()
+                .is_some_and(|g| g.starts_with(graph::AUTO_GOAL_PREFIX))
+        );
         let snap1 = engine.state_snapshot().await.unwrap();
         assert_eq!(snap1.graphs.len(), 1);
         assert_eq!(snap1.graphs[0].goals.len(), 1);
@@ -7550,14 +8399,20 @@ mod tests {
 
         // 2. reconcile must NOT unexpectedly auto-start draft queued auto-goals.
         let _ = engine.reconcile(Some(0), Some(10)).await.unwrap();
-        assert_eq!(engine.store.get_task(&t1.id).unwrap().unwrap().status, Status::Queued);
+        assert_eq!(
+            engine.store.get_task(&t1.id).unwrap().unwrap().status,
+            Status::Queued
+        );
 
         // 3. Starting t1 promotes its auto-goal to finalized=true, and completing + accepting on auto-gate works.
         let started = engine.start_execution(&t1.id, None).await.unwrap();
         assert_eq!(started.task.status, Status::Running);
         let g_after_start = engine.store.get_graph(&proj_str).unwrap().unwrap();
         assert!(g_after_start.goals[0].finalized);
-        engine.submit_report(&t1.id, Status::Done, "完成 A", None, None, None).await.unwrap();
+        engine
+            .submit_report(&t1.id, Status::Done, "完成 A", None, None, None)
+            .await
+            .unwrap();
         // Human accept while AI acceptance has not finished must be rejected at trust boundary!
         let premature_err = engine
             .handle_graph_action(GraphActionInput {
@@ -7715,7 +8570,14 @@ mod tests {
             .await
             .unwrap();
         engine
-            .submit_report(&t.id, Status::Done, "第 1 次汇报：清单已完成", None, None, None)
+            .submit_report(
+                &t.id,
+                Status::Done,
+                "第 1 次汇报：清单已完成",
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         let done1 = engine.store.get_task(&t.id).unwrap().unwrap();
@@ -7723,7 +8585,9 @@ mod tests {
         assert_eq!(done1.reports.len(), 1);
         assert_eq!(done1.title, "战争素材搜集 + 火山语音清单");
         // Done task with an unanswered question still surfaces under Waiting filter & project summary.
-        let waiting_list = engine.list_tasks(None, Some(Status::Waiting), None).unwrap();
+        let waiting_list = engine
+            .list_tasks(None, Some(Status::Waiting), None)
+            .unwrap();
         assert_eq!(waiting_list.len(), 1);
         assert_eq!(waiting_list[0].id, t.id);
 
@@ -7734,17 +8598,36 @@ mod tests {
             .unwrap();
         assert_eq!(ans.task.status, Status::Running);
         assert!(!ans.task.acknowledged);
-        assert!(engine.list_tasks(None, Some(Status::Waiting), None).unwrap().is_empty());
+        assert!(
+            engine
+                .list_tasks(None, Some(Status::Waiting), None)
+                .unwrap()
+                .is_empty()
+        );
 
         // Explicit second task_report (再次汇报) appends to reports history and updates latest report.
         engine
-            .submit_report(&t.id, Status::Done, "第 2 次汇报：控制台地址 https://console.volcengine.com", None, None, None)
+            .submit_report(
+                &t.id,
+                Status::Done,
+                "第 2 次汇报：控制台地址 https://console.volcengine.com",
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         let done2 = engine.store.get_task(&t.id).unwrap().unwrap();
         assert_eq!(done2.status, Status::Done);
         assert_eq!(done2.reports.len(), 2);
-        assert!(done2.report.as_ref().unwrap().text.contains("console.volcengine.com"));
+        assert!(
+            done2
+                .report
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("console.volcengine.com")
+        );
         assert!(done2.reports[0].text.contains("第 1 次汇报"));
         assert!(done2.reports[1].text.contains("第 2 次汇报"));
 
@@ -7753,7 +8636,10 @@ mod tests {
             .record_session_event(&exec_sid, None, "turn/start", None, None)
             .await
             .unwrap();
-        assert_eq!(engine.store.get_task(&t.id).unwrap().unwrap().status, Status::Running);
+        assert_eq!(
+            engine.store.get_task(&t.id).unwrap().unwrap().status,
+            Status::Running
+        );
         let completed_reason = serde_json::json!({ "kind": "completed" });
         engine
             .record_session_event(
@@ -7768,7 +8654,10 @@ mod tests {
         let done3 = engine.store.get_task(&t.id).unwrap().unwrap();
         assert_eq!(done3.status, Status::Done);
         assert_eq!(done3.reports.len(), 3);
-        assert_eq!(done3.report.as_ref().unwrap().status.as_deref(), Some("reply"));
+        assert_eq!(
+            done3.report.as_ref().unwrap().status.as_deref(),
+            Some("reply")
+        );
         assert!(done3.report.as_ref().unwrap().text.contains("API Key 管理"));
         assert!(!done3.acknowledged);
 
@@ -7803,9 +8692,22 @@ mod tests {
             .unwrap();
         let pm_sid = d.manager_session_id.clone();
         let base_tid = d.task.id.clone();
-        engine.store.mutate_task(&base_tid, |t| { t.skip_test = true; Ok(()) }).unwrap();
         engine
-            .submit_report(&base_tid, Status::Done, "基座与双端 Splash 已一并完成", None, None, Some("exec-1"))
+            .store
+            .mutate_task(&base_tid, |t| {
+                t.skip_test = true;
+                Ok(())
+            })
+            .unwrap();
+        engine
+            .submit_report(
+                &base_tid,
+                Status::Done,
+                "基座与双端 Splash 已一并完成",
+                None,
+                None,
+                Some("exec-1"),
+            )
             .await
             .unwrap();
 
@@ -7816,33 +8718,65 @@ mod tests {
                     project: proj_str.clone(),
                     upsert_goals: vec![
                         GoalUpsertInput {
-                            id: "g-flow".into(), title: "工程基座".into(), description: None,
-                            batch: Some("第1批".into()), depends_on: Some(vec![]), finalized: Some(true),
-                            paused: Some(false), pause_reason: None, order: Some(1),
+                            id: "g-flow".into(),
+                            title: "工程基座".into(),
+                            description: None,
+                            batch: Some("第1批".into()),
+                            depends_on: Some(vec![]),
+                            finalized: Some(true),
+                            paused: Some(false),
+                            pause_reason: None,
+                            order: Some(1),
                         },
                         GoalUpsertInput {
-                            id: "g-present".into(), title: "画面呈现".into(), description: None,
-                            batch: Some("第2批".into()), depends_on: Some(vec!["g-flow".into()]), finalized: Some(true),
-                            paused: Some(false), pause_reason: None, order: Some(2),
+                            id: "g-present".into(),
+                            title: "画面呈现".into(),
+                            description: None,
+                            batch: Some("第2批".into()),
+                            depends_on: Some(vec!["g-flow".into()]),
+                            finalized: Some(true),
+                            paused: Some(false),
+                            pause_reason: None,
+                            order: Some(2),
                         },
                     ],
                     upsert_gates: vec![GateUpsertInput {
-                        id: "gate-final".into(), title: "最终硬门控".into(),
+                        id: "gate-final".into(),
+                        title: "最终硬门控".into(),
                         goal_ids: Some(vec!["g-flow".into(), "g-present".into()]),
-                        blocking: Some(true), skip_acceptance: Some(true), order: Some(1),
+                        blocking: Some(true),
+                        skip_acceptance: Some(true),
+                        order: Some(1),
                         review_brief: None,
                     }],
                     upsert_tasks: vec![
                         TaskUpsertInput {
-                            id: Some(base_tid.clone()), title: None, content: None,
-                            goal_id: Some("g-flow".into()), batch: None, depends_on: None,
-                            run_mode: None, needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true),
+                            id: Some(base_tid.clone()),
+                            title: None,
+                            content: None,
+                            goal_id: Some("g-flow".into()),
+                            batch: None,
+                            depends_on: None,
+                            run_mode: None,
+                            needs_review: None,
+                            paused: None,
+                            pause_reason: None,
+                            model: None,
+                            skip_test: Some(true),
                         },
                         TaskUpsertInput {
-                            id: Some("t-menus".into()), title: Some("Splash与主菜单".into()),
-                            content: Some("补做画面".into()), goal_id: Some("g-present".into()),
-                            batch: Some("第2批".into()), depends_on: Some(vec![base_tid.clone()]),
-                            run_mode: None, needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true),
+                            id: Some("t-menus".into()),
+                            title: Some("Splash与主菜单".into()),
+                            content: Some("补做画面".into()),
+                            goal_id: Some("g-present".into()),
+                            batch: Some("第2批".into()),
+                            depends_on: Some(vec![base_tid.clone()]),
+                            run_mode: None,
+                            needs_review: None,
+                            paused: None,
+                            pause_reason: None,
+                            model: None,
+                            skip_test: Some(true),
                         },
                     ],
                     auto_start: Some(false),
@@ -7866,8 +8800,16 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!after_rm.graph.goals.iter().any(|g| g.id == "g-present"), "emptied g-present must be auto-pruned");
-        let gate = after_rm.graph.gates.iter().find(|g| g.id == "gate-final").unwrap();
+        assert!(
+            !after_rm.graph.goals.iter().any(|g| g.id == "g-present"),
+            "emptied g-present must be auto-pruned"
+        );
+        let gate = after_rm
+            .graph
+            .gates
+            .iter()
+            .find(|g| g.id == "gate-final")
+            .unwrap();
         assert_eq!(gate.goal_ids, vec!["g-flow"]);
 
         // 2) Explicitly upserting an empty finalized goal (0/0) whose deps are met:
@@ -7877,9 +8819,15 @@ mod tests {
                 RefactorPlanInput {
                     project: proj_str.clone(),
                     upsert_goals: vec![GoalUpsertInput {
-                        id: "g-polish".into(), title: "收尾打磨".into(), description: None,
-                        batch: Some("第2批".into()), depends_on: Some(vec!["g-flow".into()]), finalized: Some(true),
-                        paused: Some(false), pause_reason: None, order: Some(3),
+                        id: "g-polish".into(),
+                        title: "收尾打磨".into(),
+                        description: None,
+                        batch: Some("第2批".into()),
+                        depends_on: Some(vec!["g-flow".into()]),
+                        finalized: Some(true),
+                        paused: Some(false),
+                        pause_reason: None,
+                        order: Some(3),
                     }],
                     auto_start: Some(false),
                     ..Default::default()
@@ -7892,13 +8840,21 @@ mod tests {
 
         engine.reconcile(Some(60_000), None).await.unwrap();
         let msgs_after_first = bridge.delivered.lock().unwrap().clone();
-        assert_eq!(msgs_after_first.len(), 1, "reconcile must nudge PM once for stalled empty goal");
+        assert_eq!(
+            msgs_after_first.len(),
+            1,
+            "reconcile must nudge PM once for stalled empty goal"
+        );
         assert_eq!(msgs_after_first[0].session_id, pm_sid);
         assert!(msgs_after_first[0].text.contains("g-polish"));
 
         // Immediate repeat reconcile must NOT spam the PM again.
         engine.reconcile(Some(60_000), None).await.unwrap();
-        assert_eq!(bridge.delivered.lock().unwrap().len(), 1, "repeat reconcile must be cooldown-deduped");
+        assert_eq!(
+            bridge.delivered.lock().unwrap().len(),
+            1,
+            "repeat reconcile must be cooldown-deduped"
+        );
 
         // Explicit user start-goal on an empty goal wakes PM and returns manager_session_id.
         let started = engine
@@ -7906,7 +8862,10 @@ mod tests {
                 project: proj_str.clone(),
                 action: "start-goal".into(),
                 goal_id: Some("g-polish".into()),
-                gate_id: None, note: None, text: None, next_model: None,
+                gate_id: None,
+                note: None,
+                text: None,
+                next_model: None,
             })
             .await
             .unwrap();
@@ -7917,7 +8876,11 @@ mod tests {
     #[tokio::test]
     async fn model_routing_allows_single_tier_and_caps_dev_tier() {
         let (tmp, bridge, engine) = make_engine();
-        let proj = tmp.path().join("routing-proj").to_string_lossy().to_string();
+        let proj = tmp
+            .path()
+            .join("routing-proj")
+            .to_string_lossy()
+            .to_string();
 
         // A single-tier ladder is legal: Dev and Test both run on that one model.
         engine
@@ -7949,15 +8912,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(t_single.model.as_deref(), Some("p/only-one"));
-        let single_dev_sid = t_single.exec_session_id.clone().expect("dev session spawned");
+        let single_dev_sid = t_single
+            .exec_session_id
+            .clone()
+            .expect("dev session spawned");
         bridge.delivered.lock().unwrap().clear();
         bridge.selected_models.lock().unwrap().clear();
         let handed_single = engine
-            .submit_report(&t_single.id, Status::Done, "单档开发完成", None, None, Some(&single_dev_sid))
+            .submit_report(
+                &t_single.id,
+                Status::Done,
+                "单档开发完成",
+                None,
+                None,
+                Some(&single_dev_sid),
+            )
             .await
             .unwrap();
         assert_eq!(handed_single.task.test_model.as_deref(), Some("p/only-one"));
-        let single_test_sid = handed_single.task.test_session_id.clone().expect("test session spawned");
+        let single_test_sid = handed_single
+            .task
+            .test_session_id
+            .clone()
+            .expect("test session spawned");
         assert!(
             bridge
                 .selected_models
@@ -7995,12 +8972,29 @@ mod tests {
 
         let dev_sid = t_top.exec_session_id.clone().unwrap();
         let handed = engine
-            .submit_report(&t_top.id, Status::Done, "算法已完成", None, None, Some(&dev_sid))
+            .submit_report(
+                &t_top.id,
+                Status::Done,
+                "算法已完成",
+                None,
+                None,
+                Some(&dev_sid),
+            )
             .await
             .unwrap();
-        assert_eq!(handed.task.test_model.as_deref(), Some("agy-acp/claude-opus-5-5"));
+        assert_eq!(
+            handed.task.test_model.as_deref(),
+            Some("agy-acp/claude-opus-5-5")
+        );
         let test_sid = handed.task.test_session_id.clone().unwrap();
-        assert!(bridge.selected_models.lock().unwrap().iter().any(|(s, m)| s == &test_sid && m == "agy-acp/claude-opus-5-5"));
+        assert!(
+            bridge
+                .selected_models
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(s, m)| s == &test_sid && m == "agy-acp/claude-opus-5-5")
+        );
     }
 
     #[tokio::test]
@@ -8056,7 +9050,10 @@ mod tests {
                 project: proj.clone(),
                 action: "finalize".into(),
                 goal_id: t2.goal_id.clone(),
-                gate_id: None, note: None, text: None, next_model: None,
+                gate_id: None,
+                note: None,
+                text: None,
+                next_model: None,
             })
             .await
             .unwrap();
@@ -8070,21 +9067,41 @@ mod tests {
             .unwrap();
         assert_eq!(r_dev1.task.status, Status::Running);
         assert_eq!(r_dev1.task.phase, TaskPhase::Testing);
-        assert_eq!(r_dev1.task.test_model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
-        assert_eq!(engine.store.get_task(&t2.id).unwrap().unwrap().status, Status::Queued);
+        assert_eq!(
+            r_dev1.task.test_model.as_deref(),
+            Some("nvidia-nim/moonshotai/kimi-k3.1-pro")
+        );
+        assert_eq!(
+            engine.store.get_task(&t2.id).unwrap().unwrap().status,
+            Status::Queued
+        );
         let test_sid = r_dev1.task.test_session_id.clone().unwrap();
         assert_ne!(test_sid, dev_sid);
 
         // Test calling without verdict must fail with InvalidInput.
         let missing_v = engine
-            .submit_report(&t1.id, Status::Done, "忘了传裁决", None, None, Some(&test_sid))
+            .submit_report(
+                &t1.id,
+                Status::Done,
+                "忘了传裁决",
+                None,
+                None,
+                Some(&test_sid),
+            )
             .await
             .unwrap_err();
         assert_eq!(missing_v.code, ErrorCode::InvalidInput);
 
         // Reject round 1 -> routes back to SAME dev_sid with original model (no escalation on round 1).
         let rej1 = engine
-            .submit_report(&t1.id, Status::Done, "缺少空密码校验", None, Some("reject"), Some(&test_sid))
+            .submit_report(
+                &t1.id,
+                Status::Done,
+                "缺少空密码校验",
+                None,
+                Some("reject"),
+                Some(&test_sid),
+            )
             .await
             .unwrap();
         assert_eq!(rej1.task.phase, TaskPhase::Dev);
@@ -8093,46 +9110,100 @@ mod tests {
 
         // Dev fixes -> wakes SAME test_sid.
         let r_dev2 = engine
-            .submit_report(&t1.id, Status::Done, "补了空密码校验", None, None, Some(&dev_sid))
+            .submit_report(
+                &t1.id,
+                Status::Done,
+                "补了空密码校验",
+                None,
+                None,
+                Some(&dev_sid),
+            )
             .await
             .unwrap();
-        assert_eq!(r_dev2.task.test_session_id.as_deref(), Some(test_sid.as_str()));
+        assert_eq!(
+            r_dev2.task.test_session_id.as_deref(),
+            Some(test_sid.as_str())
+        );
 
         // Reject round 2 -> escalates Dev model (+1 tier) and next Test wake bumps Test model (+1 tier) to stay strictly higher!
         let rej2 = engine
-            .submit_report(&t1.id, Status::Done, "超长用户名溢出", None, Some("reject"), Some(&test_sid))
+            .submit_report(
+                &t1.id,
+                Status::Done,
+                "超长用户名溢出",
+                None,
+                Some("reject"),
+                Some(&test_sid),
+            )
             .await
             .unwrap();
         assert_eq!(rej2.task.test_round, 2);
-        assert_eq!(rej2.task.model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+        assert_eq!(
+            rej2.task.model.as_deref(),
+            Some("nvidia-nim/moonshotai/kimi-k3.1-pro")
+        );
         let r_dev3 = engine
-            .submit_report(&t1.id, Status::Done, "修了超长校验", None, None, Some(&dev_sid))
+            .submit_report(
+                &t1.id,
+                Status::Done,
+                "修了超长校验",
+                None,
+                None,
+                Some(&dev_sid),
+            )
             .await
             .unwrap();
-        assert_eq!(r_dev3.task.test_model.as_deref(), Some("agy-acp/claude-sonnet-5-5"));
+        assert_eq!(
+            r_dev3.task.test_model.as_deref(),
+            Some("agy-acp/claude-sonnet-5-5")
+        );
 
         // Reject round 3 -> still allowed (max 3 rework rounds).
         let rej3 = engine
-            .submit_report(&t1.id, Status::Done, "第3次问题", None, Some("reject"), Some(&test_sid))
+            .submit_report(
+                &t1.id,
+                Status::Done,
+                "第3次问题",
+                None,
+                Some("reject"),
+                Some(&test_sid),
+            )
             .await
             .unwrap();
         assert_eq!(rej3.task.test_round, 3);
         assert_eq!(rej3.task.status, Status::Running);
         engine
-            .submit_report(&t1.id, Status::Done, "第3次修复", None, None, Some(&dev_sid))
+            .submit_report(
+                &t1.id,
+                Status::Done,
+                "第3次修复",
+                None,
+                None,
+                Some(&dev_sid),
+            )
             .await
             .unwrap();
 
         // 4th reject trips inner-loop circuit breaker (Paused + blocking question)!
         let tripped = engine
-            .submit_report(&t1.id, Status::Done, "第4次仍失败", None, Some("reject"), Some(&test_sid))
+            .submit_report(
+                &t1.id,
+                Status::Done,
+                "第4次仍失败",
+                None,
+                Some("reject"),
+                Some(&test_sid),
+            )
             .await
             .unwrap();
         assert_eq!(tripped.task.status, Status::Paused);
         assert!(tripped.task.has_open_blocking_questions());
 
         // Escape hatch `continue_test` grants one fresh round and wakes Test.
-        let cont = engine.update_status(&t1.id, "continue_test", None).await.unwrap();
+        let cont = engine
+            .update_status(&t1.id, "continue_test", None)
+            .await
+            .unwrap();
         let t_cont = cont.task.unwrap();
         assert_eq!(t_cont.status, Status::Running);
         assert_eq!(t_cont.phase, TaskPhase::Testing);
@@ -8141,7 +9212,14 @@ mod tests {
         // Test passes -> Done + downstream t2 auto-started!
         bridge.delivered.lock().unwrap().clear();
         let pass = engine
-            .submit_report(&t1.id, Status::Done, "全部单测与补测通过", Some(vec!["cargo test ok".into()]), Some("pass"), Some(&test_sid))
+            .submit_report(
+                &t1.id,
+                Status::Done,
+                "全部单测与补测通过",
+                Some(vec!["cargo test ok".into()]),
+                Some("pass"),
+                Some(&test_sid),
+            )
             .await
             .unwrap();
         assert_eq!(pass.task.status, Status::Done);
@@ -8191,14 +9269,28 @@ mod tests {
             .unwrap();
         let test_sid = dev_r.task.test_session_id.clone().unwrap();
         engine
-            .submit_report(&tid, Status::Done, "测试通过", None, Some("pass"), Some(&test_sid))
+            .submit_report(
+                &tid,
+                Status::Done,
+                "测试通过",
+                None,
+                Some("pass"),
+                Some(&test_sid),
+            )
             .await
             .unwrap();
 
         let g1 = engine.store.get_graph(&proj).unwrap().unwrap();
-        let gate = g1.gates.iter().find(|g| g.id == graph::AUTO_GATE_ID).unwrap();
+        let gate = g1
+            .gates
+            .iter()
+            .find(|g| g.id == graph::AUTO_GATE_ID)
+            .unwrap();
         assert_eq!(gate.acceptance_state, AcceptanceState::Running);
-        let acc_sid = gate.acceptance_session_id.clone().expect("acceptance session started");
+        let acc_sid = gate
+            .acceptance_session_id
+            .clone()
+            .expect("acceptance session started");
         assert_ne!(acc_sid, dev_sid);
         assert_ne!(acc_sid, test_sid);
 
@@ -8212,11 +9304,21 @@ mod tests {
                     summary: None,
                     reject_goals: vec![],
                     manual_guide: Some(ManualGuideInput {
-                        launch: vec!["echo hi".into()], device_notes: String::new(),
-                        features: vec![FeaturePoint { name: "保存".into(), how_to_test: "点保存".into(), expected: "提示成功".into() }],
-                        reading_list: vec![ReadingItem { title: "改动说明".into(), location: "src/settings.tsx".into(), focus: "看保存按钮事件".into() }],
+                        launch: vec!["echo hi".into()],
+                        device_notes: String::new(),
+                        features: vec![FeaturePoint {
+                            name: "保存".into(),
+                            how_to_test: "点保存".into(),
+                            expected: "提示成功".into(),
+                        }],
+                        reading_list: vec![ReadingItem {
+                            title: "改动说明".into(),
+                            location: "src/settings.tsx".into(),
+                            focus: "看保存按钮事件".into(),
+                        }],
                         pass_criteria: vec!["点保存提示成功".into()],
-                        changed_files: "e".into(), not_done: "无".into(),
+                        changed_files: "e".into(),
+                        not_done: "无".into(),
                     }),
                 },
                 Some(&dev_sid),
@@ -8236,11 +9338,17 @@ mod tests {
                     summary: None,
                     reject_goals: vec![],
                     manual_guide: Some(ManualGuideInput {
-                        launch: vec![], device_notes: String::new(),
-                        features: vec![FeaturePoint { name: "保存".into(), how_to_test: "   ".into(), expected: "".into() }],
+                        launch: vec![],
+                        device_notes: String::new(),
+                        features: vec![FeaturePoint {
+                            name: "保存".into(),
+                            how_to_test: "   ".into(),
+                            expected: "".into(),
+                        }],
                         reading_list: vec![],
                         pass_criteria: vec!["  ".into()],
-                        changed_files: "a.rs".into(), not_done: "无".into(),
+                        changed_files: "a.rs".into(),
+                        not_done: "无".into(),
                     }),
                 },
                 Some(&acc_sid),
@@ -8278,71 +9386,168 @@ mod tests {
         assert_eq!(rej1.acceptance_state, AcceptanceState::Rejected);
         let t_after_acc_rej = engine.store.get_task(&tid).unwrap().unwrap();
         assert_eq!(t_after_acc_rej.phase, TaskPhase::Testing);
-        assert_eq!(t_after_acc_rej.pending_acceptance_feedback.as_deref(), Some("点击保存按钮无响应"));
-        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == test_sid && m.text.contains("点击保存按钮无响应") && m.text.contains("复现")));
+        assert_eq!(
+            t_after_acc_rej.pending_acceptance_feedback.as_deref(),
+            Some("点击保存按钮无响应")
+        );
+        assert!(
+            bridge
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.session_id == test_sid
+                    && m.text.contains("点击保存按钮无响应")
+                    && m.text.contains("复现"))
+        );
 
         // Test writes repro -> rejects to Dev -> Dev fixes -> Test passes -> Acceptance auto-restarts reusing acc_sid!
         engine
-            .submit_report(&tid, Status::Done, "已补复现测试 test_save_btn 失败，打回开发", None, Some("reject"), Some(&test_sid))
+            .submit_report(
+                &tid,
+                Status::Done,
+                "已补复现测试 test_save_btn 失败，打回开发",
+                None,
+                Some("reject"),
+                Some(&test_sid),
+            )
             .await
             .unwrap();
         engine
-            .submit_report(&tid, Status::Done, "已修复保存按钮事件绑定", None, None, Some(&dev_sid))
+            .submit_report(
+                &tid,
+                Status::Done,
+                "已修复保存按钮事件绑定",
+                None,
+                None,
+                Some(&dev_sid),
+            )
             .await
             .unwrap();
         engine
-            .submit_report(&tid, Status::Done, "复现测试已全绿", None, Some("pass"), Some(&test_sid))
+            .submit_report(
+                &tid,
+                Status::Done,
+                "复现测试已全绿",
+                None,
+                Some("pass"),
+                Some(&test_sid),
+            )
             .await
             .unwrap();
         let g2 = engine.store.get_graph(&proj).unwrap().unwrap();
-        let gate2 = g2.gates.iter().find(|g| g.id == graph::AUTO_GATE_ID).unwrap();
+        let gate2 = g2
+            .gates
+            .iter()
+            .find(|g| g.id == graph::AUTO_GATE_ID)
+            .unwrap();
         assert_eq!(gate2.acceptance_state, AcceptanceState::Running);
-        assert_eq!(gate2.acceptance_session_id.as_deref(), Some(acc_sid.as_str()));
+        assert_eq!(
+            gate2.acceptance_session_id.as_deref(),
+            Some(acc_sid.as_str())
+        );
 
         // Acceptance reject #2 -> round 2 allowed; re-pass -> reject #3 trips outer circuit breaker (Blocked)!
         engine
             .submit_acceptance(
                 AcceptanceSubmitInput {
-                    project: proj.clone(), gate_id: gate.id.clone(), verdict: "reject".into(), summary: None,
-                    reject_goals: vec![AcceptanceRejectGoalInput { goal_id: goal_id.clone(), reason: "第2次验收缺陷".into() }],
+                    project: proj.clone(),
+                    gate_id: gate.id.clone(),
+                    verdict: "reject".into(),
+                    summary: None,
+                    reject_goals: vec![AcceptanceRejectGoalInput {
+                        goal_id: goal_id.clone(),
+                        reason: "第2次验收缺陷".into(),
+                    }],
                     manual_guide: None,
                 },
-                Some(&acc_sid), ToolRole::Exec,
+                Some(&acc_sid),
+                ToolRole::Exec,
             )
-            .await.unwrap();
-        engine.submit_report(&tid, Status::Done, "补测2", None, Some("reject"), Some(&test_sid)).await.unwrap();
-        engine.submit_report(&tid, Status::Done, "修2", None, None, Some(&dev_sid)).await.unwrap();
-        engine.submit_report(&tid, Status::Done, "测过2", None, Some("pass"), Some(&test_sid)).await.unwrap();
+            .await
+            .unwrap();
+        engine
+            .submit_report(
+                &tid,
+                Status::Done,
+                "补测2",
+                None,
+                Some("reject"),
+                Some(&test_sid),
+            )
+            .await
+            .unwrap();
+        engine
+            .submit_report(&tid, Status::Done, "修2", None, None, Some(&dev_sid))
+            .await
+            .unwrap();
+        engine
+            .submit_report(
+                &tid,
+                Status::Done,
+                "测过2",
+                None,
+                Some("pass"),
+                Some(&test_sid),
+            )
+            .await
+            .unwrap();
         let blocked = engine
             .submit_acceptance(
                 AcceptanceSubmitInput {
-                    project: proj.clone(), gate_id: gate.id.clone(), verdict: "reject".into(), summary: None,
-                    reject_goals: vec![AcceptanceRejectGoalInput { goal_id: goal_id.clone(), reason: "第3次仍不通过".into() }],
+                    project: proj.clone(),
+                    gate_id: gate.id.clone(),
+                    verdict: "reject".into(),
+                    summary: None,
+                    reject_goals: vec![AcceptanceRejectGoalInput {
+                        goal_id: goal_id.clone(),
+                        reason: "第3次仍不通过".into(),
+                    }],
                     manual_guide: None,
                 },
-                Some(&acc_sid), ToolRole::Exec,
+                Some(&acc_sid),
+                ToolRole::Exec,
             )
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(blocked.acceptance_state, AcceptanceState::Blocked);
-        assert!(engine.store.get_task(&tid).unwrap().unwrap().has_open_blocking_questions());
+        assert!(
+            engine
+                .store
+                .get_task(&tid)
+                .unwrap()
+                .unwrap()
+                .has_open_blocking_questions()
+        );
 
         // Escape hatch `rerun_acceptance` resumes acceptance, then `pass` with full guide notifies PM (NOT Dev)!
         engine
             .handle_graph_action(GraphActionInput {
-                project: proj.clone(), action: "rerun_acceptance".into(),
-                goal_id: None, gate_id: Some(gate.id.clone()), note: None, text: None, next_model: None,
+                project: proj.clone(),
+                action: "rerun_acceptance".into(),
+                goal_id: None,
+                gate_id: Some(gate.id.clone()),
+                note: None,
+                text: None,
+                next_model: None,
             })
-            .await.unwrap();
+            .await
+            .unwrap();
         bridge.delivered.lock().unwrap().clear();
         let passed = engine
             .submit_acceptance(
                 AcceptanceSubmitInput {
-                    project: proj.clone(), gate_id: gate.id.clone(), verdict: "pass".into(),
+                    project: proj.clone(),
+                    gate_id: gate.id.clone(),
+                    verdict: "pass".into(),
                     summary: Some("全部模块冒烟正常".into()),
                     reject_goals: vec![],
                     manual_guide: Some(ManualGuideInput {
                         // 验证后台子进程未重定向 stdout 时也不会把一键启动卡到 120s 超时。
-                        launch: vec!["echo 启动测试".into(), "setsid sh -c 'echo bg-ok; sleep 5' &".into()],
+                        launch: vec![
+                            "echo 启动测试".into(),
+                            "setsid sh -c 'echo bg-ok; sleep 5' &".into(),
+                        ],
                         device_notes: "无需连接设备".into(),
                         features: vec![FeaturePoint {
                             name: "设置页保存".into(),
@@ -8359,38 +9564,77 @@ mod tests {
                         not_done: "无".into(),
                     }),
                 },
-                Some(&acc_sid), ToolRole::Exec,
+                Some(&acc_sid),
+                ToolRole::Exec,
             )
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(passed.acceptance_state, AcceptanceState::ReadyForHuman);
         let final_gate = passed.graph.gates.iter().find(|g| g.id == gate.id).unwrap();
         assert!(final_gate.manual_guide.is_some());
         let started_at = std::time::Instant::now();
-        let launched = engine.launch_acceptance_guide(&proj, &gate.id).await.unwrap();
-        assert!(started_at.elapsed() < Duration::from_secs(3), "background command must not block: {:?}", started_at.elapsed());
+        let launched = engine
+            .launch_acceptance_guide(&proj, &gate.id)
+            .await
+            .unwrap();
+        assert!(
+            started_at.elapsed() < Duration::from_secs(3),
+            "background command must not block: {:?}",
+            started_at.elapsed()
+        );
         assert!(launched.ok, "launch output: {}", launched.output);
         assert!(launched.output.contains("启动测试"));
         assert!(launched.output.contains("bg-ok"));
         let msgs = bridge.delivered.lock().unwrap().clone();
-        assert!(msgs.iter().any(|m| m.session_id == pm_sid && m.text.contains("人工测试文档")));
-        assert!(!msgs.iter().any(|m| m.session_id == dev_sid), "must not disturb Dev session on acceptance pass");
+        assert!(
+            msgs.iter()
+                .any(|m| m.session_id == pm_sid && m.text.contains("人工测试文档"))
+        );
+        assert!(
+            !msgs.iter().any(|m| m.session_id == dev_sid),
+            "must not disturb Dev session on acceptance pass"
+        );
 
         // Human accepts, then decides previous acceptance no longer counts -> rerun_acceptance clears decisions + manual_guide and restarts Acceptance!
         engine
             .handle_graph_action(GraphActionInput {
-                project: proj.clone(), action: "accept".into(),
-                goal_id: None, gate_id: Some(gate.id.clone()), note: None, text: None, next_model: None,
+                project: proj.clone(),
+                action: "accept".into(),
+                goal_id: None,
+                gate_id: Some(gate.id.clone()),
+                note: None,
+                text: None,
+                next_model: None,
             })
-            .await.unwrap();
+            .await
+            .unwrap();
         let rerun = engine
             .handle_graph_action(GraphActionInput {
-                project: proj.clone(), action: "rerun_acceptance".into(),
-                goal_id: None, gate_id: Some(gate.id.clone()), note: None, text: None, next_model: None,
+                project: proj.clone(),
+                action: "rerun_acceptance".into(),
+                goal_id: None,
+                gate_id: Some(gate.id.clone()),
+                note: None,
+                text: None,
+                next_model: None,
             })
-            .await.unwrap();
-        let rerun_gate = rerun.graph.unwrap().gates.into_iter().find(|g| g.id == gate.id).unwrap();
-        assert!(rerun_gate.decisions.is_empty(), "rerun_acceptance must invalidate prior acceptance decisions");
-        assert!(rerun_gate.manual_guide.is_none(), "rerun_acceptance must clear stale manual guide");
+            .await
+            .unwrap();
+        let rerun_gate = rerun
+            .graph
+            .unwrap()
+            .gates
+            .into_iter()
+            .find(|g| g.id == gate.id)
+            .unwrap();
+        assert!(
+            rerun_gate.decisions.is_empty(),
+            "rerun_acceptance must invalidate prior acceptance decisions"
+        );
+        assert!(
+            rerun_gate.manual_guide.is_none(),
+            "rerun_acceptance must clear stale manual guide"
+        );
         assert_eq!(rerun_gate.acceptance_state, AcceptanceState::Running);
     }
 
@@ -8406,36 +9650,108 @@ mod tests {
                 RefactorPlanInput {
                     project: proj.clone(),
                     upsert_goals: vec![
-                        GoalUpsertInput { id: "g1".into(), title: "模块1".into(), description: None, batch: None, depends_on: Some(vec![]), finalized: Some(true), paused: None, pause_reason: None, order: Some(1) },
-                        GoalUpsertInput { id: "g2".into(), title: "模块2".into(), description: None, batch: None, depends_on: Some(vec![]), finalized: Some(true), paused: None, pause_reason: None, order: Some(2) },
+                        GoalUpsertInput {
+                            id: "g1".into(),
+                            title: "模块1".into(),
+                            description: None,
+                            batch: None,
+                            depends_on: Some(vec![]),
+                            finalized: Some(true),
+                            paused: None,
+                            pause_reason: None,
+                            order: Some(1),
+                        },
+                        GoalUpsertInput {
+                            id: "g2".into(),
+                            title: "模块2".into(),
+                            description: None,
+                            batch: None,
+                            depends_on: Some(vec![]),
+                            finalized: Some(true),
+                            paused: None,
+                            pause_reason: None,
+                            order: Some(2),
+                        },
                     ],
                     upsert_gates: vec![GateUpsertInput {
-                        id: "gate-all".into(), title: "联合验收".into(),
+                        id: "gate-all".into(),
+                        title: "联合验收".into(),
                         goal_ids: Some(vec!["g1".into(), "g2".into()]),
-                        blocking: Some(true), skip_acceptance: Some(false), order: Some(1),
+                        blocking: Some(true),
+                        skip_acceptance: Some(false),
+                        order: Some(1),
                         review_brief: None,
                     }],
                     upsert_tasks: vec![
-                        TaskUpsertInput { id: Some("tw1".into()), title: Some("W1".into()), content: Some("开发1".into()), goal_id: Some("g1".into()), batch: None, depends_on: None, run_mode: Some(RunMode::Worktree), needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true) },
-                        TaskUpsertInput { id: Some("tw2".into()), title: Some("W2".into()), content: Some("开发2".into()), goal_id: Some("g2".into()), batch: None, depends_on: None, run_mode: Some(RunMode::Worktree), needs_review: None, paused: None, pause_reason: None, model: None, skip_test: Some(true) },
+                        TaskUpsertInput {
+                            id: Some("tw1".into()),
+                            title: Some("W1".into()),
+                            content: Some("开发1".into()),
+                            goal_id: Some("g1".into()),
+                            batch: None,
+                            depends_on: None,
+                            run_mode: Some(RunMode::Worktree),
+                            needs_review: None,
+                            paused: None,
+                            pause_reason: None,
+                            model: None,
+                            skip_test: Some(true),
+                        },
+                        TaskUpsertInput {
+                            id: Some("tw2".into()),
+                            title: Some("W2".into()),
+                            content: Some("开发2".into()),
+                            goal_id: Some("g2".into()),
+                            batch: None,
+                            depends_on: None,
+                            run_mode: Some(RunMode::Worktree),
+                            needs_review: None,
+                            paused: None,
+                            pause_reason: None,
+                            model: None,
+                            skip_test: Some(true),
+                        },
                     ],
                     auto_start: Some(true),
                     ..Default::default()
                 },
                 None,
             )
-            .await.unwrap();
+            .await
+            .unwrap();
         bridge.created_cwds.lock().unwrap().clear();
         bridge.delivered.lock().unwrap().clear();
-        engine.submit_report("tw1", Status::Done, "W1完成", None, None, None).await.unwrap();
-        engine.submit_report("tw2", Status::Done, "W2完成", None, None, None).await.unwrap();
+        engine
+            .submit_report("tw1", Status::Done, "W1完成", None, None, None)
+            .await
+            .unwrap();
+        engine
+            .submit_report("tw2", Status::Done, "W2完成", None, None, None)
+            .await
+            .unwrap();
 
         let g = engine.store.get_graph(&proj).unwrap().unwrap();
         let gate = g.gates.iter().find(|x| x.id == "gate-all").unwrap();
         assert_eq!(gate.acceptance_state, AcceptanceState::Running);
         let acc_sid = gate.acceptance_session_id.clone().unwrap();
-        assert_eq!(bridge.created_cwds.lock().unwrap().last().map(String::as_str), Some(proj.as_str()));
-        let acc_msg = bridge.delivered.lock().unwrap().iter().find(|m| m.session_id == acc_sid).unwrap().text.clone();
+        assert_eq!(
+            bridge
+                .created_cwds
+                .lock()
+                .unwrap()
+                .last()
+                .map(String::as_str),
+            Some(proj.as_str())
+        );
+        let acc_msg = bridge
+            .delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.session_id == acc_sid)
+            .unwrap()
+            .text
+            .clone();
         assert!(acc_msg.contains("各分支尚未合并"));
         assert!(acc_msg.contains("task/"));
     }
@@ -8462,48 +9778,122 @@ mod tests {
                 },
                 None,
             )
-            .await.unwrap();
+            .await
+            .unwrap();
         let dev_sid = t.exec_session_id.clone().unwrap();
         let handed = engine
             .submit_report(&t.id, Status::Done, "开发完", None, None, Some(&dev_sid))
-            .await.unwrap();
+            .await
+            .unwrap();
         let test_sid = handed.task.test_session_id.clone().unwrap();
         let completed = serde_json::json!({ "kind": "completed" });
 
         // Test turn 1 ends without task_report(verdict) -> nudged once, NOT marked Done!
         bridge.delivered.lock().unwrap().clear();
-        engine.record_session_event(&test_sid, None, "turn/start", None, None).await.unwrap();
-        engine.record_session_event(&test_sid, None, "turn/end", Some(&completed), Some("我跑完测试觉得没问题")).await.unwrap();
+        engine
+            .record_session_event(&test_sid, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .record_session_event(
+                &test_sid,
+                None,
+                "turn/end",
+                Some(&completed),
+                Some("我跑完测试觉得没问题"),
+            )
+            .await
+            .unwrap();
         let after1 = engine.store.get_task(&t.id).unwrap().unwrap();
         assert_eq!(after1.status, Status::Running);
         assert_eq!(after1.phase, TaskPhase::Testing);
         assert_eq!(after1.test_nudge_count, 1);
-        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == test_sid && m.text.contains("task_report")));
+        assert!(
+            bridge
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.session_id == test_sid && m.text.contains("task_report"))
+        );
 
         // Test turn 2 STILL ends without verdict -> paused with blocking question!
-        engine.record_session_event(&test_sid, None, "turn/start", None, None).await.unwrap();
-        engine.record_session_event(&test_sid, None, "turn/end", Some(&completed), Some("还是纯文字")).await.unwrap();
+        engine
+            .record_session_event(&test_sid, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .record_session_event(
+                &test_sid,
+                None,
+                "turn/end",
+                Some(&completed),
+                Some("还是纯文字"),
+            )
+            .await
+            .unwrap();
         let after2 = engine.store.get_task(&t.id).unwrap().unwrap();
         assert_eq!(after2.status, Status::Paused);
         assert!(after2.has_open_blocking_questions());
 
         // Now skip_test to enter Acceptance Session, then test zero-silent-pass on Acceptance too!
-        engine.update_status(&t.id, "skip_test", None).await.unwrap();
+        engine
+            .update_status(&t.id, "skip_test", None)
+            .await
+            .unwrap();
         let g = engine.store.get_graph(&proj).unwrap().unwrap();
         let acc_sid = g.gates[0].acceptance_session_id.clone().unwrap();
         bridge.delivered.lock().unwrap().clear();
-        engine.record_session_event(&acc_sid, None, "turn/start", None, None).await.unwrap();
-        engine.record_session_event(&acc_sid, None, "turn/end", Some(&completed), Some("我点完了没问题")).await.unwrap();
+        engine
+            .record_session_event(&acc_sid, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .record_session_event(
+                &acc_sid,
+                None,
+                "turn/end",
+                Some(&completed),
+                Some("我点完了没问题"),
+            )
+            .await
+            .unwrap();
         let g1 = engine.store.get_graph(&proj).unwrap().unwrap();
         assert_eq!(g1.gates[0].acceptance_state, AcceptanceState::Running);
         assert_eq!(g1.gates[0].acceptance_nudge_count, 1);
-        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == acc_sid && m.text.contains("task_acceptance_submit")));
+        assert!(
+            bridge
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.session_id == acc_sid && m.text.contains("task_acceptance_submit"))
+        );
 
-        engine.record_session_event(&acc_sid, None, "turn/start", None, None).await.unwrap();
-        engine.record_session_event(&acc_sid, None, "turn/end", Some(&completed), Some("仍然忘了调工具")).await.unwrap();
+        engine
+            .record_session_event(&acc_sid, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .record_session_event(
+                &acc_sid,
+                None,
+                "turn/end",
+                Some(&completed),
+                Some("仍然忘了调工具"),
+            )
+            .await
+            .unwrap();
         let g2 = engine.store.get_graph(&proj).unwrap().unwrap();
         assert_eq!(g2.gates[0].acceptance_state, AcceptanceState::Blocked);
-        assert!(engine.store.get_task(&t.id).unwrap().unwrap().has_open_blocking_questions());
+        assert!(
+            engine
+                .store
+                .get_task(&t.id)
+                .unwrap()
+                .unwrap()
+                .has_open_blocking_questions()
+        );
     }
 
     #[tokio::test]
@@ -8521,7 +9911,11 @@ mod tests {
                 ],
             })
             .unwrap();
-        let proj = tmp.path().join("err-escalate-proj").to_string_lossy().to_string();
+        let proj = tmp
+            .path()
+            .join("err-escalate-proj")
+            .to_string_lossy()
+            .to_string();
         let t = engine
             .create_task(
                 CreateTaskInput {
@@ -8548,12 +9942,21 @@ mod tests {
             .await
             .unwrap();
         let test_sid_1 = handed.task.test_session_id.clone().unwrap();
-        assert_eq!(handed.task.test_model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+        assert_eq!(
+            handed.task.test_model.as_deref(),
+            Some("nvidia-nim/moonshotai/kimi-k3.1-pro")
+        );
 
         // 1. Test Session ends with server error -> 3 retries on test_sid_1 -> 4th opens a BRAND-NEW session on gemini-4-neon!
         let err_reason = serde_json::json!({ "kind": "error", "error": { "code": "502", "message": "Bad Gateway" } });
-        engine.record_session_event(&test_sid_1, None, "turn/start", None, None).await.unwrap();
-        engine.record_session_event(&test_sid_1, None, "turn/end", Some(&err_reason), None).await.unwrap();
+        engine
+            .record_session_event(&test_sid_1, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .record_session_event(&test_sid_1, None, "turn/end", Some(&err_reason), None)
+            .await
+            .unwrap();
         for expect_retry in 1..=3u32 {
             let r = engine.reconcile(Some(0), None).await.unwrap();
             assert_eq!((r.scanned, r.retried, r.failed), (1, 1, 0));
@@ -8562,13 +9965,26 @@ mod tests {
             assert_eq!(tk.test_session_id.as_deref(), Some(test_sid_1.as_str()));
         }
         let r_test_esc = engine.reconcile(Some(0), None).await.unwrap();
-        assert_eq!((r_test_esc.scanned, r_test_esc.retried, r_test_esc.failed), (1, 1, 0));
+        assert_eq!(
+            (r_test_esc.scanned, r_test_esc.retried, r_test_esc.failed),
+            (1, 1, 0)
+        );
         let tk_esc = engine.load_task(&t.id).unwrap();
         let test_sid_2 = tk_esc.test_session_id.clone().unwrap();
-        assert_ne!(test_sid_2, test_sid_1, "escalating Test must open a brand-new session");
+        assert_ne!(
+            test_sid_2, test_sid_1,
+            "escalating Test must open a brand-new session"
+        );
         assert_eq!(tk_esc.test_model.as_deref(), Some("agy-acp/gemini-4-neon"));
         assert_eq!(tk_esc.auto_retries, 0);
-        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == test_sid_2 && m.text.contains("异常升级交接")));
+        assert!(
+            bridge
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.session_id == test_sid_2 && m.text.contains("异常升级交接"))
+        );
 
         // 2. Test passes -> enters Acceptance Session; reset ladder with 1 tier above Acceptance so we test Acceptance retry -> escalate -> Blocked!
         engine
@@ -8584,35 +10000,76 @@ mod tests {
             })
             .unwrap();
         engine
-            .submit_report(&t.id, Status::Done, "测试通过", None, Some("pass"), Some(&test_sid_2))
+            .submit_report(
+                &t.id,
+                Status::Done,
+                "测试通过",
+                None,
+                Some("pass"),
+                Some(&test_sid_2),
+            )
             .await
             .unwrap();
         let g0 = engine.store.get_graph(&proj).unwrap().unwrap();
         let acc_sid_1 = g0.gates[0].acceptance_session_id.clone().unwrap();
-        assert_eq!(g0.gates[0].acceptance_model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+        assert_eq!(
+            g0.gates[0].acceptance_model.as_deref(),
+            Some("nvidia-nim/moonshotai/kimi-k3.1-pro")
+        );
 
         // Acceptance hits server error -> note recorded, 3 retries stay on acc_sid_1
-        engine.record_session_event(&acc_sid_1, None, "turn/start", None, None).await.unwrap();
-        engine.record_session_event(&acc_sid_1, None, "turn/end", Some(&err_reason), None).await.unwrap();
+        engine
+            .record_session_event(&acc_sid_1, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .record_session_event(&acc_sid_1, None, "turn/end", Some(&err_reason), None)
+            .await
+            .unwrap();
         let g_err = engine.store.get_graph(&proj).unwrap().unwrap();
-        assert!(g_err.gates[0].acceptance_last_note.as_deref().unwrap_or("").contains("502: Bad Gateway"));
+        assert!(
+            g_err.gates[0]
+                .acceptance_last_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("502: Bad Gateway")
+        );
         for expect_retry in 1..=3u32 {
             let r = engine.reconcile(Some(0), None).await.unwrap();
             assert_eq!((r.scanned, r.retried, r.failed), (1, 1, 0));
             let gx = engine.store.get_graph(&proj).unwrap().unwrap();
             assert_eq!(gx.gates[0].acceptance_auto_retries, expect_retry);
-            assert_eq!(gx.gates[0].acceptance_session_id.as_deref(), Some(acc_sid_1.as_str()));
+            assert_eq!(
+                gx.gates[0].acceptance_session_id.as_deref(),
+                Some(acc_sid_1.as_str())
+            );
         }
 
         // 4th reconcile escalates Acceptance to gemini-4-neon in a BRAND-NEW session!
         let r_acc_esc = engine.reconcile(Some(0), None).await.unwrap();
-        assert_eq!((r_acc_esc.scanned, r_acc_esc.retried, r_acc_esc.failed), (1, 1, 0));
+        assert_eq!(
+            (r_acc_esc.scanned, r_acc_esc.retried, r_acc_esc.failed),
+            (1, 1, 0)
+        );
         let g_esc = engine.store.get_graph(&proj).unwrap().unwrap();
         let acc_sid_2 = g_esc.gates[0].acceptance_session_id.clone().unwrap();
-        assert_ne!(acc_sid_2, acc_sid_1, "escalating Acceptance must open a brand-new session");
-        assert_eq!(g_esc.gates[0].acceptance_model.as_deref(), Some("agy-acp/gemini-4-neon"));
+        assert_ne!(
+            acc_sid_2, acc_sid_1,
+            "escalating Acceptance must open a brand-new session"
+        );
+        assert_eq!(
+            g_esc.gates[0].acceptance_model.as_deref(),
+            Some("agy-acp/gemini-4-neon")
+        );
         assert_eq!(g_esc.gates[0].acceptance_auto_retries, 0);
-        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == acc_sid_2 && m.text.contains("验收异常升级交接")));
+        assert!(
+            bridge
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.session_id == acc_sid_2 && m.text.contains("验收异常升级交接"))
+        );
 
         // At ladder top (gemini-4-neon): 3 more retries then 4th marks gate Blocked + attaches blocking question!
         for _ in 1..=3 {
@@ -8623,7 +10080,14 @@ mod tests {
         assert_eq!((r_blk.scanned, r_blk.retried, r_blk.failed), (1, 0, 1));
         let g_blk = engine.store.get_graph(&proj).unwrap().unwrap();
         assert_eq!(g_blk.gates[0].acceptance_state, AcceptanceState::Blocked);
-        assert!(engine.store.get_task(&t.id).unwrap().unwrap().has_open_blocking_questions());
+        assert!(
+            engine
+                .store
+                .get_task(&t.id)
+                .unwrap()
+                .unwrap()
+                .has_open_blocking_questions()
+        );
     }
 
     #[tokio::test]
@@ -8669,19 +10133,37 @@ mod tests {
             .await
             .unwrap();
         let test_sid_1 = handed.task.test_session_id.clone().unwrap();
-        assert_eq!(handed.task.test_model.as_deref(), Some("agy-acp/claude-opus-5-5"));
+        assert_eq!(
+            handed.task.test_model.as_deref(),
+            Some("agy-acp/claude-opus-5-5")
+        );
 
         // In-band quota banner arrives with completed turn/end -> must NOT nudge or pause!
         let completed = serde_json::json!({ "kind": "completed" });
         let quota_banner = "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 49h6m22s.";
         bridge.delivered.lock().unwrap().clear();
-        engine.record_session_event(&test_sid_1, None, "turn/start", None, None).await.unwrap();
-        engine.record_session_event(&test_sid_1, None, "turn/end", Some(&completed), Some(quota_banner)).await.unwrap();
+        engine
+            .record_session_event(&test_sid_1, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .record_session_event(
+                &test_sid_1,
+                None,
+                "turn/end",
+                Some(&completed),
+                Some(quota_banner),
+            )
+            .await
+            .unwrap();
         let after_banner = engine.load_task(&t.id).unwrap();
         assert_eq!(after_banner.status, Status::Running);
         assert_eq!(after_banner.test_nudge_count, 0);
         assert!(!after_banner.has_open_blocking_questions());
-        assert!(bridge.delivered.lock().unwrap().is_empty(), "must not nudge quota-exhausted session");
+        assert!(
+            bridge.delivered.lock().unwrap().is_empty(),
+            "must not nudge quota-exhausted session"
+        );
 
         // Single reconcile switches directly from top-tier claude-opus-5-5 -> gemini-4-neon in a NEW session.
         let r1 = engine.reconcile(Some(0), None).await.unwrap();
@@ -8690,29 +10172,57 @@ mod tests {
         let test_sid_2 = tk1.test_session_id.clone().unwrap();
         assert_ne!(test_sid_2, test_sid_1);
         assert_eq!(tk1.test_model.as_deref(), Some("agy-acp/gemini-4-neon"));
-        assert!(bridge.delivered.lock().unwrap().iter().any(|m| m.session_id == test_sid_2 && m.text.contains("配额切换交接")));
+        assert!(
+            bridge
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.session_id == test_sid_2 && m.text.contains("配额切换交接"))
+        );
 
         // If gemini-4-neon ALSO hits QUOTA, it steps down to kimi-k3.1-pro (never ping-ponging back to opus).
         let quota_err = serde_json::json!({ "kind": "error", "error": { "code": "QUOTA", "message": "quota exceeded" } });
-        engine.record_session_event(&test_sid_2, None, "turn/start", None, None).await.unwrap();
-        engine.record_session_event(&test_sid_2, None, "turn/end", Some(&quota_err), None).await.unwrap();
+        engine
+            .record_session_event(&test_sid_2, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .record_session_event(&test_sid_2, None, "turn/end", Some(&quota_err), None)
+            .await
+            .unwrap();
         let r2 = engine.reconcile(Some(0), None).await.unwrap();
         assert_eq!((r2.scanned, r2.retried, r2.failed), (1, 1, 0));
         let tk2 = engine.load_task(&t.id).unwrap();
-        assert_eq!(tk2.test_model.as_deref(), Some("nvidia-nim/moonshotai/kimi-k3.1-pro"));
+        assert_eq!(
+            tk2.test_model.as_deref(),
+            Some("nvidia-nim/moonshotai/kimi-k3.1-pro")
+        );
         let test_sid_3 = tk2.test_session_id.clone().unwrap();
 
         // Exhaust remaining ladder models -> cleanly marks Failed with zero infinite loop.
-        engine.record_session_event(&test_sid_3, None, "turn/start", None, None).await.unwrap();
-        engine.record_session_event(&test_sid_3, None, "turn/end", Some(&quota_err), None).await.unwrap();
+        engine
+            .record_session_event(&test_sid_3, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .record_session_event(&test_sid_3, None, "turn/end", Some(&quota_err), None)
+            .await
+            .unwrap();
         let r3 = engine.reconcile(Some(0), None).await.unwrap();
         assert_eq!((r3.scanned, r3.retried, r3.failed), (1, 1, 0));
         let tk3 = engine.load_task(&t.id).unwrap();
         assert_eq!(tk3.test_model.as_deref(), Some("sensenova/deepseek-flash"));
         let test_sid_4 = tk3.test_session_id.clone().unwrap();
 
-        engine.record_session_event(&test_sid_4, None, "turn/start", None, None).await.unwrap();
-        engine.record_session_event(&test_sid_4, None, "turn/end", Some(&quota_err), None).await.unwrap();
+        engine
+            .record_session_event(&test_sid_4, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .record_session_event(&test_sid_4, None, "turn/end", Some(&quota_err), None)
+            .await
+            .unwrap();
         let r4 = engine.reconcile(Some(0), None).await.unwrap();
         assert_eq!((r4.scanned, r4.retried, r4.failed), (1, 0, 1));
         assert_eq!(engine.load_task(&t.id).unwrap().status, Status::Failed);
@@ -8734,7 +10244,11 @@ mod tests {
                 ],
             })
             .unwrap();
-        let proj = tmp.path().join("recover-proj").to_string_lossy().to_string();
+        let proj = tmp
+            .path()
+            .join("recover-proj")
+            .to_string_lossy()
+            .to_string();
         let quota_banner = "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 49h6m22s.";
 
         for mode in ["continue_test", "answer_question", "manual_turn"] {
@@ -8759,36 +10273,69 @@ mod tests {
                 .await
                 .unwrap();
             let dev_sid = t.exec_session_id.clone().unwrap();
-            let handed = engine.submit_report(&t.id, Status::Done, "开发完", None, None, Some(&dev_sid)).await.unwrap();
+            let handed = engine
+                .submit_report(&t.id, Status::Done, "开发完", None, None, Some(&dev_sid))
+                .await
+                .unwrap();
             let test_sid_old = handed.task.test_session_id.clone().unwrap();
             let qid = uuid::Uuid::new_v4().to_string();
-            engine.store.mutate_task(&t.id, |rec| {
-                rec.status = Status::Paused;
-                rec.phase = TaskPhase::Testing;
-                rec.test_nudge_count = 1;
-                rec.pause_reason = Some("测试会话结束回复但未提交正式裁决（pass/reject），已暂停等待人工处理".into());
-                rec.push_report(TaskReport { text: quota_banner.into(), at: now_ms(), evidence: None, status: Some("test-reply".into()) });
-                rec.questions.push(TaskQuestion { id: qid.clone(), text: "[测试会话未提交裁决]".into(), recommendation: None, blocking: true, at: now_ms(), answer: None });
-                Ok(())
-            }).unwrap();
+            engine
+                .store
+                .mutate_task(&t.id, |rec| {
+                    rec.status = Status::Paused;
+                    rec.phase = TaskPhase::Testing;
+                    rec.test_nudge_count = 1;
+                    rec.pause_reason = Some(
+                        "测试会话结束回复但未提交正式裁决（pass/reject），已暂停等待人工处理"
+                            .into(),
+                    );
+                    rec.push_report(TaskReport {
+                        text: quota_banner.into(),
+                        at: now_ms(),
+                        evidence: None,
+                        status: Some("test-reply".into()),
+                    });
+                    rec.questions.push(TaskQuestion {
+                        id: qid.clone(),
+                        text: "[测试会话未提交裁决]".into(),
+                        recommendation: None,
+                        blocking: true,
+                        at: now_ms(),
+                        answer: None,
+                    });
+                    Ok(())
+                })
+                .unwrap();
 
             match mode {
                 "continue_test" => {
-                    let res = engine.update_status(&t.id, "continue_test", None).await.unwrap().task.unwrap();
+                    let res = engine
+                        .update_status(&t.id, "continue_test", None)
+                        .await
+                        .unwrap()
+                        .task
+                        .unwrap();
                     assert_eq!(res.status, Status::Running);
                     assert_eq!(res.test_nudge_count, 0);
                     assert_eq!(res.test_model.as_deref(), Some("agy-acp/gemini-4-neon"));
                     assert_ne!(res.test_session_id.as_deref(), Some(test_sid_old.as_str()));
                 }
                 "answer_question" => {
-                    let res = engine.answer_question(&t.id, &qid, "继续再跑 1 轮").await.unwrap().task;
+                    let res = engine
+                        .answer_question(&t.id, &qid, "继续再跑 1 轮")
+                        .await
+                        .unwrap()
+                        .task;
                     assert_eq!(res.status, Status::Running);
                     assert_eq!(res.test_nudge_count, 0);
                     assert_eq!(res.test_model.as_deref(), Some("agy-acp/gemini-4-neon"));
                     assert_ne!(res.test_session_id.as_deref(), Some(test_sid_old.as_str()));
                 }
                 _ => {
-                    engine.record_session_event(&test_sid_old, None, "turn/start", None, None).await.unwrap();
+                    engine
+                        .record_session_event(&test_sid_old, None, "turn/start", None, None)
+                        .await
+                        .unwrap();
                     let res = engine.load_task(&t.id).unwrap();
                     assert_eq!(res.status, Status::Running);
                     assert_eq!(res.test_nudge_count, 0);
@@ -8801,7 +10348,11 @@ mod tests {
     #[tokio::test]
     async fn resume_all_paused_really_continues_dev_testing_and_done_tasks() {
         let (tmp, bridge, engine) = make_engine();
-        let proj = tmp.path().join("resume-all-proj").to_string_lossy().to_string();
+        let proj = tmp
+            .path()
+            .join("resume-all-proj")
+            .to_string_lossy()
+            .to_string();
         let mut tasks = Vec::new();
         for idx in 0..3 {
             tasks.push(
@@ -8842,23 +10393,32 @@ mod tests {
             .task
             .test_session_id
             .unwrap();
-        engine.store.mutate_task(&tasks[0].id, |rec| {
-            rec.status = Status::Paused;
-            rec.pause_reason = Some("开发暂停".into());
-            Ok(())
-        }).unwrap();
-        engine.store.mutate_task(&tasks[1].id, |rec| {
-            rec.status = Status::Paused;
-            rec.phase = TaskPhase::Testing;
-            rec.pause_reason = Some("测试暂停".into());
-            Ok(())
-        }).unwrap();
-        engine.store.mutate_task(&tasks[2].id, |rec| {
-            rec.status = Status::Paused;
-            rec.phase = TaskPhase::Done;
-            rec.pause_reason = Some("完成后暂停".into());
-            Ok(())
-        }).unwrap();
+        engine
+            .store
+            .mutate_task(&tasks[0].id, |rec| {
+                rec.status = Status::Paused;
+                rec.pause_reason = Some("开发暂停".into());
+                Ok(())
+            })
+            .unwrap();
+        engine
+            .store
+            .mutate_task(&tasks[1].id, |rec| {
+                rec.status = Status::Paused;
+                rec.phase = TaskPhase::Testing;
+                rec.pause_reason = Some("测试暂停".into());
+                Ok(())
+            })
+            .unwrap();
+        engine
+            .store
+            .mutate_task(&tasks[2].id, |rec| {
+                rec.status = Status::Paused;
+                rec.phase = TaskPhase::Done;
+                rec.pause_reason = Some("完成后暂停".into());
+                Ok(())
+            })
+            .unwrap();
         bridge.delivered.lock().unwrap().clear();
 
         let result = engine.resume_all_paused(Some(&proj)).await.unwrap();
@@ -8872,7 +10432,14 @@ mod tests {
             assert!(updated.pause_reason.is_none());
         }
         assert_eq!(engine.load_task(&tasks[2].id).unwrap().status, Status::Done);
-        assert_eq!(engine.load_task(&tasks[1].id).unwrap().test_session_id.as_deref(), Some(testing_sid.as_str()));
+        assert_eq!(
+            engine
+                .load_task(&tasks[1].id)
+                .unwrap()
+                .test_session_id
+                .as_deref(),
+            Some(testing_sid.as_str())
+        );
         let delivered = bridge.delivered.lock().unwrap();
         assert_eq!(delivered.len(), 2);
         assert!(delivered.iter().any(|req| req.session_id == testing_sid));
@@ -8881,8 +10448,16 @@ mod tests {
     #[tokio::test]
     async fn retry_all_failed_restarts_every_failed_task_in_project() {
         let (tmp, bridge, engine) = make_engine();
-        let proj = tmp.path().join("retry-all-proj").to_string_lossy().to_string();
-        let other = tmp.path().join("retry-other-proj").to_string_lossy().to_string();
+        let proj = tmp
+            .path()
+            .join("retry-all-proj")
+            .to_string_lossy()
+            .to_string();
+        let other = tmp
+            .path()
+            .join("retry-other-proj")
+            .to_string_lossy()
+            .to_string();
         let mut tasks = Vec::new();
         for idx in 0..3 {
             tasks.push(
@@ -8963,8 +10538,14 @@ mod tests {
             assert_eq!(updated.status, Status::Running);
             assert_eq!(updated.auto_retries, 0);
         }
-        assert_eq!(engine.load_task(&tasks[2].id).unwrap().status, Status::Running);
-        assert_eq!(engine.load_task(&other_task.id).unwrap().status, Status::Failed);
+        assert_eq!(
+            engine.load_task(&tasks[2].id).unwrap().status,
+            Status::Running
+        );
+        assert_eq!(
+            engine.load_task(&other_task.id).unwrap().status,
+            Status::Failed
+        );
         let delivered = bridge.delivered.lock().unwrap();
         assert_eq!(delivered.len(), 2);
     }
