@@ -3,7 +3,7 @@
 
 use crate::models::{
     AcceptanceGate, AcceptanceState, ErrorCode, GateVerdict, GoalNode, OrchestratorError,
-    ProjectGraph, Result, Status, TaskRecord,
+    ProjectGraph, Result, Status, TaskRecord, detect_safety_category,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -16,6 +16,16 @@ pub const AUTO_GATE_ID: &str = "gate-auto-accept";
 pub fn is_auto_only_graph(graph: &ProjectGraph) -> bool {
     graph.goals.iter().all(|g| g.id.starts_with(AUTO_GOAL_PREFIX))
         && graph.gates.iter().all(|g| g.id == AUTO_GATE_ID)
+}
+
+/// 任务文本/问题声明的安全门信号（安全门判定 fail-closed 的补充规则）。
+pub fn task_safety_signal(task: &TaskRecord) -> Option<String> {
+    detect_safety_category(&format!("{} {}", task.title, task.content)).map(str::to_string)
+        .or_else(|| {
+            task.questions
+                .iter()
+                .find_map(|q| q.safety_category().map(str::to_string))
+        })
 }
 
 /// Automatically materialize or synchronize a project's DAG directly from its tasks.
@@ -206,6 +216,23 @@ pub fn sync_graph_with_tasks(
         if graph.gates[auto_gate_idx].goal_ids != desired {
             graph.gates[auto_gate_idx].goal_ids = desired;
             graph.gates[auto_gate_idx].updated_at = now;
+            graph_changed = true;
+        }
+    }
+    // 安全门：验收圈关联任务文本/问题命中安全类别时，gate 必须保持人工验收（永不自动接受）。
+    for gate in &mut graph.gates {
+        if gate.safety_sensitive {
+            continue;
+        }
+        let touched = ordered.iter().any(|t| {
+            let Some(gid) = task_to_goal.get(&t.id) else {
+                return false;
+            };
+            gate.goal_ids.iter().any(|x| x == gid) && task_safety_signal(t).is_some()
+        });
+        if touched {
+            gate.safety_sensitive = true;
+            gate.updated_at = now;
             graph_changed = true;
         }
     }

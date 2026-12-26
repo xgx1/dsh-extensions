@@ -270,7 +270,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
             Err(e) => orch_error_response(e),
         },
         ("GET", "/plugins/dsh-task-manager/decisions") => match engine.list_decisions(100) {
-            Ok(decisions) => json_response(200, &json!({ "decisions": decisions })),
+            Ok(decisions) => json_response(200, &json!({ "decisions": decisions, "pendingDecisions": [] })),
             Err(e) => orch_error_response(e),
         },
         ("POST", "/plugins/dsh-task-manager/dispatch") => {

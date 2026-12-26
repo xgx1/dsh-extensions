@@ -1217,6 +1217,8 @@ pub struct StateSnapshot {
     pub routing: ModelRoutingConfig,
     #[serde(default)]
     pub available_models: Vec<ModelCatalogEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions_audit: Vec<AutoDecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
