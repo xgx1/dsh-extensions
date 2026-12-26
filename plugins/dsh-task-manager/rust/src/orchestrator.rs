@@ -15012,7 +15012,7 @@ mod tests {
             )
             .await
             .unwrap();
-        // running 任务 pause → 拒绝
+        // running 任务 pause → 拒绝（带上合法 pauseReason 以命中未开始任务守卫）
         let err = engine
             .refactor_project_plan(
                 RefactorPlanInput {
@@ -15020,6 +15020,7 @@ mod tests {
                     upsert_tasks: vec![TaskUpsertInput {
                         id: Some("run".into()),
                         paused: Some(true),
+                        pause_reason: Some("等待人工审视后再继续".into()),
                         ..Default::default()
                     }],
                     auto_start: Some(false),
@@ -15031,7 +15032,7 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("paused"), "{}", err.message);
 
-        // queued 任务 pause → paused，恢复 → queued, 且默认 pauseReason
+        // queued 任务带 pauseReason 暂停 → paused，恢复 → queued
         let paused = engine
             .refactor_project_plan(
                 RefactorPlanInput {
@@ -15039,6 +15040,7 @@ mod tests {
                     upsert_tasks: vec![TaskUpsertInput {
                         id: Some("q".into()),
                         paused: Some(true),
+                        pause_reason: Some("结构审视暂缓等待确认".into()),
                         ..Default::default()
                     }],
                     auto_start: Some(false),
@@ -15342,6 +15344,7 @@ mod tests {
     #[tokio::test]
     async fn stuck_question_alert_notifies_acks_and_auto_resolves() {
         let (tmp, _bridge, engine, rec) = make_alert_engine();
+        force_autonomy_l0(&engine);
         let proj = tmp.path().join("notify-proj");
         init_git_repo(&proj).await;
         let task = engine.create_task(create_input(&proj, "卡住任务"), None).await.unwrap();
@@ -15396,6 +15399,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_new_alerts_coalesce_and_ack_all_clears() {
         let (tmp, _bridge, engine, rec) = make_alert_engine();
+        force_autonomy_l0(&engine);
         let p1 = tmp.path().join("notify-p1");
         let p2 = tmp.path().join("notify-p2");
         init_git_repo(&p1).await;
