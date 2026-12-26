@@ -792,6 +792,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
         managerModel: 'sensenova/deepseek-flash',
         aiAutoSelect: true,
         escalationLadder: ['sensenova/deepseek-flash', 'nvidia-nim/moonshotai/kimi-k3.1-pro', 'agy-acp/gemini-3-pro'],
+        autonomy: { level: 'l2' },
       },
       availableModels: [
         { route: 'sensenova/deepseek-flash', provider: 'sensenova', model: 'deepseek-flash', name: 'DeepSeek Flash', providerName: 'SenseNova' },
@@ -846,15 +847,21 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
 
     // Open Model Routing modal -> save routing via PUT /routing
     expect(container.querySelector('[data-routing-warnings="banner"]')?.textContent).toContain('未注册提供方')
+    expect(container.querySelector('[data-autonomy-badge]')?.textContent).toContain('自治 L2')
     await clickNode(container.querySelector('button[data-routing-trigger]')!)
     expect(container.querySelector('[data-routing-dialog]')).not.toBeNull()
     expect(container.querySelector('[data-routing-dialog] [data-routing-warnings]')?.textContent).toContain('未注册提供方')
+    const autonomySelect = container.querySelector('select[data-routing-autonomy]')
+    expect(autonomySelect).not.toBeNull()
+    expect(autonomySelect!.options.map((o) => o.value)).toEqual(['l0', 'l1', 'l2', 'l3'])
+    await changeNode(autonomySelect!, 'l3')
     await clickNode(container.querySelector('button[data-routing-recommend]')!)
     await submitForm(container.querySelector('[data-routing-dialog] form')!)
     expect(savedRouting).toMatchObject({
       managerModel: 'sensenova/deepseek-flash',
       aiAutoSelect: true,
       escalationLadder: ['sensenova/deepseek-flash', 'nvidia-nim/moonshotai/kimi-k3.1-pro', 'agy-acp/gemini-3-pro'],
+      autonomy: { level: 'l3' },
     })
   })
 
@@ -2392,6 +2399,53 @@ describe('Autonomous orchestration UI: auto decisions, needsAttention, override 
       expect(container.querySelector('[data-gate-safety-sensitive="true"]')).not.toBeNull()
       expect(container.querySelector('[data-gate-review-window=""]')?.textContent).toContain('复议窗口剩余')
       expect(container.querySelector('[data-gate-risk-notes=""]')?.textContent).toContain('外环熔断风险放行')
+
+      await act(async () => { root.unmount() })
+    } finally {
+      globalThis.fetch = savedFetch
+    }
+  })
+
+  it('merges core GET /decisions audit entries into the GUI and shows autonomy level badge', async () => {
+    const task = {
+      id: 't-core', displayCode: 'TASK-CORE', title: '核心审计任务', content: 'x', status: 'done',
+      project: '/p/demo', directory: '/p/demo', runMode: 'cwd',
+      needsReview: false, acknowledged: true, autoRetries: 0, questions: [], createdAt: 1, updatedAt: 2,
+    }
+    const baseState = {
+      schemaVersion: 3,
+      tasks: [task], projects: [], console: { projects: {} }, graphs: [], timeline: {},
+      routing: { aiAutoSelect: true, escalationLadder: [], autonomy: { level: 'l1' } },
+      decisionsAudit: [],
+    }
+    const savedFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.endsWith('/state')) return new Response(JSON.stringify(baseState), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.endsWith('/context')) return new Response(JSON.stringify({ defaultDirectory: '/p/demo', workspaces: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.endsWith('/decisions') && method === 'GET') {
+        return new Response(JSON.stringify({
+          pendingDecisions: [],
+          decisions: [{
+            id: 'd-core', at: Date.now(), project: '/p/demo', taskId: 't-core', gateId: 'gate-auto-accept',
+            action: 'acceptance-auto-accept', source: 'auto', detail: '核心自动决策审计（GET /decisions）',
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+    const env = installDomEnv()
+    cleanups.push(env.restore)
+    try {
+      const container = env.doc.createElement('div')
+      env.doc.body.appendChild(container)
+      const root = createRoot(container as unknown as HTMLElement)
+      await act(async () => { root.render(<TaskPanel localeId="zh" />) })
+      await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+      expect(container.querySelector('[data-autonomy-badge]')?.textContent).toContain('自治 L1')
+      expect(container.querySelector('[data-audit-row="d-core"]')?.textContent).toContain('核心自动决策审计（GET /decisions）')
 
       await act(async () => { root.unmount() })
     } finally {

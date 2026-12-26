@@ -180,7 +180,16 @@ export interface TimelineSessionSummary {
 }
 export interface ModelAttempt { model: string; reason: string; at: number }
 export interface ModelCatalogEntry { route: string; provider: string; model: string; name: string; providerName?: string }
-export interface ModelRoutingConfig { managerModel?: string; acceptanceModel?: string; aiAutoSelect: boolean; escalationLadder: string[] }
+export type AutonomyLevel = 'l0' | 'l1' | 'l2' | 'l3'
+export interface AutonomyConfig {
+  level: AutonomyLevel
+  questionGraceMs?: number
+  acceptanceReviewWindowMs?: number
+  goalAutoFinalizeMs?: number
+  retry?: { baseMs?: number; factor?: number; maxMs?: number; jitter?: boolean; budget?: number }
+  safetyGate?: { categories?: string[]; allowlist?: string[] }
+}
+export interface ModelRoutingConfig { managerModel?: string; acceptanceModel?: string; aiAutoSelect: boolean; escalationLadder: string[]; autonomy?: AutonomyConfig }
 export interface ManagerEntry { sessionId: string; cwd: string; preset: string; createdAt: number; updatedAt: number }
 export interface ConsoleState { global?: ManagerEntry; projects: Record<string, ManagerEntry> }
 export interface ProjectSummary { project: string; total: number; running: number; waiting: number; unreadDone: number }
@@ -312,6 +321,9 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     routingLadderSingleTier: '阶梯只有 1 档时，测试会话直接用这一档模型（与开发会话相同）；再加一档就能让测试自动换成更强的模型。',
     routingAddModel: '添加模型到阶梯', routingApplyRecommended: '一键填入推荐可用阶梯',
     routingSave: '保存路由', routingSaving: '保存中…', routingTier: '档',
+    routingAutonomyLabel: '自治编排等级', routingAutonomyHint: '默认 L2：问题按推荐自动答复、验收自动接受并保留复议窗口；安全门永远保留人工确认，可随时回退 L0 严格人工。',
+    autonomyLevelL0: 'L0 · 严格人工（回退）', autonomyLevelL1: 'L1 · 超时后按默认执行', autonomyLevelL2: 'L2 · 自动默认（推荐）', autonomyLevelL3: 'L3 · 全自动（立即生效）',
+    autonomyBadgePrefix: '自治',
     reworkEscalateBtn: '打回升级返工', reworkPlaceholder: '说明哪里不行，将自动升级下一档模型交接返工…',
     nextModelHint: '打回后将自动升级切换至', modelLabel: '模型', moveUp: '上移', moveDown: '下移',
     acceptancePanelTitle: '验收面板', acceptanceGatesGroup: '可验收门控', acceptanceTasksGroup: '待验收任务',
@@ -439,6 +451,9 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     routingLadderSingleTier: 'With a single tier the test session runs on that same model; add one more tier to have tests run on a stronger model.',
     routingAddModel: 'Add model to ladder', routingApplyRecommended: 'Fill Recommended Working Tiers',
     routingSave: 'Save Routing', routingSaving: 'Saving…', routingTier: 'Tier',
+    routingAutonomyLabel: 'Autonomy Level', routingAutonomyHint: 'Default L2: auto-answer with recommendations, auto-accept gates with a review window; safety gates always stay human, and L0 strict can be restored anytime.',
+    autonomyLevelL0: 'L0 · Strict Manual (fallback)', autonomyLevelL1: 'L1 · Default on timeout', autonomyLevelL2: 'L2 · Auto Default (recommended)', autonomyLevelL3: 'L3 · Full Auto (immediate)',
+    autonomyBadgePrefix: 'Autonomy',
     reworkEscalateBtn: 'Reject & Escalate', reworkPlaceholder: 'Describe issues; automatically hands off to the next stronger model…',
     nextModelHint: 'Next rework tier', modelLabel: 'Model', moveUp: 'Up', moveDown: 'Down',
     acceptancePanelTitle: 'Acceptance Panel', acceptanceGatesGroup: 'Ready Gates', acceptanceTasksGroup: 'Tasks to Accept',

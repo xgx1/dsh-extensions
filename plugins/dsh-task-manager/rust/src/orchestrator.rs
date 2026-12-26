@@ -7011,6 +7011,7 @@ mod tests {
         let path = proj.to_string_lossy().to_string();
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: false,
@@ -7158,6 +7159,7 @@ mod tests {
         let path = proj.to_string_lossy().to_string();
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: None,
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -7185,6 +7187,7 @@ mod tests {
 
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -7233,6 +7236,7 @@ mod tests {
         let path = proj.to_string_lossy().to_string();
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -7255,6 +7259,7 @@ mod tests {
 
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: None,
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -7300,6 +7305,7 @@ mod tests {
         bridge.catalog.lock().unwrap().clear();
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: None,
                 acceptance_model: Some(" deepseek-account/deepseek-v4-pro ".into()),
                 ai_auto_select: true,
@@ -7321,6 +7327,7 @@ mod tests {
         let ladder_route = "auto-router/auto";
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some(manager_route.into()),
                 acceptance_model: Some(acceptance_route.into()),
                 ai_auto_select: true,
@@ -7396,6 +7403,7 @@ mod tests {
         let before = engine.store.load_routing().unwrap();
         let rejected = engine
             .save_routing_checked(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: None,
                 acceptance_model: Some("agy-acp/gemini-4-neon".into()),
                 ai_auto_select: true,
@@ -7425,6 +7433,7 @@ mod tests {
         ];
         engine
             .save_routing_checked(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -7464,6 +7473,7 @@ mod tests {
         );
         engine
             .save_routing_checked(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -7486,6 +7496,7 @@ mod tests {
         *bridge.catalog.lock().unwrap() = vec![model_entry("auto-router/auto")];
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -7506,6 +7517,7 @@ mod tests {
 
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("auto-router/auto".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -7849,6 +7861,7 @@ mod tests {
         // Configure a 2-tier ladder: tier 0 retries 3x on same session -> 4th escalates to tier 1 in a BRAND-NEW session -> 3 more retries -> marks Failed at ladder top.
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -8994,6 +9007,7 @@ mod tests {
         // A single-tier ladder is legal: Dev and Test both run on that one model.
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: None,
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -10017,6 +10031,7 @@ mod tests {
         let (tmp, bridge, engine) = make_engine();
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -10106,6 +10121,7 @@ mod tests {
         // 2. Test passes -> enters Acceptance Session; reset ladder with 1 tier above Acceptance so we test Acceptance retry -> escalate -> Blocked!
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: Some("nvidia-nim/moonshotai/kimi-k3.1-pro".into()),
                 ai_auto_select: true,
@@ -10212,6 +10228,7 @@ mod tests {
         let (tmp, bridge, engine) = make_engine();
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("agy-acp/gemini-4-neon".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -10351,6 +10368,7 @@ mod tests {
         let (tmp, bridge, engine) = make_engine();
         engine
             .save_routing(ModelRoutingConfig {
+                autonomy: None,
                 manager_model: Some("agy-acp/gemini-4-neon".into()),
                 acceptance_model: None,
                 ai_auto_select: true,

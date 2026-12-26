@@ -454,8 +454,18 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
       if (Array.isArray(snap.availableModels)) setAvailableModels(snap.availableModels)
       setRoutingWarnings(Array.isArray(snap.routingWarnings) ? snap.routingWarnings : [])
       if (snap.systemMode) setSystemMode(snap.systemMode)
-      setPendingDecisions(Array.isArray(snap.pendingDecisions) ? snap.pendingDecisions : [])
-      setDecisionsAudit(Array.isArray(snap.decisionsAudit) ? snap.decisionsAudit : [])
+      let nextPending = Array.isArray(snap.pendingDecisions) ? snap.pendingDecisions : []
+      let nextAudit = Array.isArray(snap.decisionsAudit) ? snap.decisionsAudit : []
+      try {
+        const decisionsRes = await apiJson<{ decisions?: AutoDecision[]; pendingDecisions?: PendingDecision[] }>('/decisions', { signal: controller.signal })
+        if (!pollGuardRef.current.isCurrent(seq, controller.signal)) return
+        if (Array.isArray(decisionsRes.decisions)) nextAudit = decisionsRes.decisions
+        if (Array.isArray(decisionsRes.pendingDecisions)) nextPending = decisionsRes.pendingDecisions
+      } catch {
+        // Older core only exposes snapshot audit; keep the /state fallback.
+      }
+      setPendingDecisions(nextPending)
+      setDecisionsAudit(nextAudit)
       setAcceptanceBatches(Array.isArray(snap.acceptanceBatches) ? snap.acceptanceBatches : [])
       setOwnerSessions(Array.isArray(snap.ownerSessions) ? snap.ownerSessions : [])
       setError(null)
@@ -840,6 +850,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
           </button>
         </form>
         <div className="dsh-taskm-top-actions">
+          <span className="dsh-taskm-pill" data-autonomy-badge="" title={t('routingAutonomyHint')}>{t('autonomyBadgePrefix') + ' ' + (routing.autonomy?.level ?? 'l2').toUpperCase()}</span>
           <button type="button" data-routing-trigger="" className="dsh-taskm-btn" onClick={() => setRoutingModalOpen(true)}>{t('routingBtn')}</button>
           <button ref={createTriggerRef} type="button" data-new-task-trigger="" className="dsh-taskm-btn" onClick={() => { setModalOpen(true); if (!context) void fetchContext() }}>{t('newTask')}</button>
           <button type="button" data-refresh-btn="" className="dsh-taskm-btn" onClick={() => { void fetchState(false) }}>{t('refresh')}</button>

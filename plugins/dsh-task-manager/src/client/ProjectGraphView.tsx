@@ -27,6 +27,7 @@ import {
   shortPath,
   statusLabel,
   type LocaleId,
+  type AutonomyLevel,
   type ModelCatalogEntry,
   type ModelRoutingConfig,
   type ProjectGraph,
@@ -1239,6 +1240,7 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
   const titleId = useId()
   const [managerModel, setManagerModel] = useState(initialRouting.managerModel ?? '')
   const [acceptanceModel, setAcceptanceModel] = useState(initialRouting.acceptanceModel ?? '')
+  const [autonomyLevel, setAutonomyLevel] = useState<AutonomyLevel>(initialRouting.autonomy?.level ?? 'l2')
   const [aiAutoSelect, setAiAutoSelect] = useState(initialRouting.aiAutoSelect)
   const [ladder, setLadder] = useState<string[]>(initialRouting.escalationLadder)
   const [addChoice, setAddChoice] = useState('')
@@ -1298,6 +1300,7 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
           ...(acceptanceModel.trim() ? { acceptanceModel: acceptanceModel.trim() } : {}),
           aiAutoSelect,
           escalationLadder: ladder,
+          autonomy: { ...(initialRouting.autonomy ?? {}), level: autonomyLevel },
         }),
       })
       onSaved(res.routing, Array.isArray(res.warnings) ? res.warnings : [])
@@ -1340,6 +1343,17 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
                 {allChoices.map(([route, label]) => <option key={route} value={route}>{label}</option>)}
               </select>
               <span className="dsh-taskm-hint-inline">{t('routingAcceptanceHint')}</span>
+            </div>
+
+            <div className="dsh-taskm-field">
+              <label htmlFor="tm-autonomy-level">{t('routingAutonomyLabel')}</label>
+              <select id="tm-autonomy-level" data-routing-autonomy="" className="dsh-taskm-select" value={autonomyLevel} onChange={(e) => setAutonomyLevel(e.target.value as AutonomyLevel)}>
+                <option value="l0">{t('autonomyLevelL0')}</option>
+                <option value="l1">{t('autonomyLevelL1')}</option>
+                <option value="l2">{t('autonomyLevelL2')}</option>
+                <option value="l3">{t('autonomyLevelL3')}</option>
+              </select>
+              <span className="dsh-taskm-hint-inline">{t('routingAutonomyHint')}</span>
             </div>
 
             <label className="dsh-taskm-check">
