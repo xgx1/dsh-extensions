@@ -183,6 +183,22 @@ export interface ModelRoutingConfig { managerModel?: string; acceptanceModel?: s
 export interface ManagerEntry { sessionId: string; cwd: string; preset: string; createdAt: number; updatedAt: number }
 export interface ConsoleState { global?: ManagerEntry; projects: Record<string, ManagerEntry> }
 export interface ProjectSummary { project: string; total: number; running: number; waiting: number; unreadDone: number }
+export type AlertSeverity = 'urgent' | 'attention' | 'info'
+export type AlertKind =
+  | 'acceptance_ready' | 'acceptance_blocked' | 'waiting_question' | 'no_verdict' | 'auto_paused'
+  | 'failed' | 'retry_cap' | 'done_needs_review' | 'done_digest' | 'device_offline'
+  | 'dependency_digest' | 'auto_decision_digest'
+export interface Alert {
+  key: string; kind: AlertKind; severity: AlertSeverity; project: string
+  taskId?: string; gateId?: string; goalId?: string
+  title: string; detail: string
+  firstSeenAt: number; updatedAt: number
+  ackedAt?: number; ackedBy?: string; snoozedUntil?: number
+  resolvedAt?: number; resolveReason?: string
+  notifyCount?: number; lastNotifiedAt?: number; nextRemindAt?: number
+  active: boolean
+}
+export interface AlertCounts { urgent: number; attention: number; info: number; unread: number; total: number }
 export interface StateSnapshot {
   schemaVersion?: number
   tasks: TaskRecord[]; projects: ProjectSummary[]; console: ConsoleState
@@ -195,6 +211,8 @@ export interface StateSnapshot {
   acceptanceBatches?: AcceptanceBatchRecord[]
   ownerSessions?: OwnerSessionRecord[]
   docFingerprints?: DocFingerprint[]
+  alerts?: Alert[]
+  alertCounts?: AlertCounts
 }
 export interface WorkspaceBrief { title: string; path: string }
 export interface ContextInfo { defaultDirectory: string; workspaces: WorkspaceBrief[] }
@@ -369,6 +387,10 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     readerFontLabel: '阅读字号',
     pauseSourceUser: '人工暂停', pauseSourceManager: '主控暂缓', pauseSourceEngine: '安全门/引擎暂停',
     stuckTitle: '重大卡死阻断告警',
+    alertCenterTitle: '任务台提醒', alertUrgent: '紧急', alertAttention: '关注', alertInfo: '提示',
+    alertUnreadUnit: '项待处理', alertAck: '知道了', alertAckAll: '全部已读', alertSnooze: '稍后 30 分',
+    alertSnoozed: '已推迟提醒', alertSnoozedRemain: '已稍后，{n} 分钟后提醒', alertAcked: '已读', alertResolved: '已自动解除',
+    taskbarAlerts: '待处理提醒', taskbarAlertsUrgent: '紧急',
   },
   en: {
     sideLabel: 'Task Manager', navLabel: 'Session Task Bar', groupWaiting: 'Waiting', groupRunning: 'Running',
@@ -489,6 +511,10 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     readerFontLabel: 'Reader Font',
     pauseSourceUser: 'Paused by user', pauseSourceManager: 'Paused by owner', pauseSourceEngine: 'Paused by safety gate/engine',
     stuckTitle: 'Blocking Stuck Alert',
+    alertCenterTitle: 'Task Alerts', alertUrgent: 'Urgent', alertAttention: 'Attention', alertInfo: 'Info',
+    alertUnreadUnit: 'pending', alertAck: 'Got it', alertAckAll: 'Ack all', alertSnooze: 'Snooze 30m',
+    alertSnoozed: 'Snoozed', alertSnoozedRemain: 'Snoozed, reminds in {n}m', alertAcked: 'Acked', alertResolved: 'Auto-resolved',
+    taskbarAlerts: 'Pending alerts', taskbarAlertsUrgent: 'urgent',
   },
 }
 
@@ -696,6 +722,36 @@ export function subscribeSidebarAck(cb: (sessionId: SessionId) => void): () => v
   sidebarAckListeners.add(cb); return () => { sidebarAckListeners.delete(cb) }
 }
 export function resetSharedTaskTitles(): void { sharedTaskTitles = new Map(); taskTitleListeners.clear(); sidebarAckListeners.clear() }
+
+// --- Shared Alert Counts Store (links TaskPanel -> SidebarBar unread badge) ---
+export const EMPTY_ALERT_COUNTS: AlertCounts = { urgent: 0, attention: 0, info: 0, unread: 0, total: 0 }
+/** A snoozed alert stays listed but leaves the unread badge until its snooze expires. */
+export function isAlertSnoozed(a: Pick<Alert, 'snoozedUntil'>, now: number = Date.now()): boolean {
+  return a.snoozedUntil !== undefined && a.snoozedUntil > now
+}
+export function countActiveAlerts(alerts: readonly Alert[], now: number = Date.now()): AlertCounts {
+  const counts: AlertCounts = { urgent: 0, attention: 0, info: 0, unread: 0, total: 0 }
+  for (const a of alerts) {
+    counts.total += 1
+    if (!a.active || isAlertSnoozed(a, now)) continue
+    counts.unread += 1
+    if (a.severity === 'urgent') counts.urgent += 1
+    else if (a.severity === 'attention') counts.attention += 1
+    else counts.info += 1
+  }
+  return counts
+}
+let sharedAlertCounts: AlertCounts = EMPTY_ALERT_COUNTS
+const alertCountListeners = new Set<() => void>()
+export function publishAlerts(alerts: readonly Alert[], now: number = Date.now()): void {
+  sharedAlertCounts = countActiveAlerts(alerts, now)
+  for (const cb of alertCountListeners) cb()
+}
+export function getSharedAlertCounts(): AlertCounts { return sharedAlertCounts }
+export function subscribeSharedAlertCounts(cb: () => void): () => void {
+  alertCountListeners.add(cb); return () => { alertCountListeners.delete(cb) }
+}
+export function resetSharedAlerts(): void { sharedAlertCounts = EMPTY_ALERT_COUNTS; alertCountListeners.clear() }
 
 // --- Task Filtering, PollGuard, and API Helpers ---
 export function openQuestions(task: Pick<TaskRecord, 'questions'>): TaskQuestion[] {

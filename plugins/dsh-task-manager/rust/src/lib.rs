@@ -1,9 +1,12 @@
+pub mod alerts;
 pub mod bridge;
+pub mod device_probe;
 pub mod briefs;
 pub mod git;
 pub mod graph;
 pub mod http;
 pub mod models;
+pub mod notifier;
 pub mod orchestrator;
 pub mod resume;
 pub mod rpc;

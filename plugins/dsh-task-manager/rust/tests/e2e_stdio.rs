@@ -24,6 +24,8 @@ impl Harness {
         let bin = env!("CARGO_BIN_EXE_dsh-task-manager-core");
         let mut child = Command::new(bin)
             .env("DSH_TASK_MANAGER_STATE_DIR", state_dir)
+            // Never spawn real desktop popups / notify-send from E2E fixtures.
+            .env("DSH_TASK_MANAGER_NOTIFY", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -189,7 +191,7 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
 
     // 3. http.routes
     let routes = h.call("http.routes", json!({})).await.unwrap();
-    assert_eq!(routes["routes"].as_array().unwrap().len(), 26);
+    assert_eq!(routes["routes"].as_array().unwrap().len(), 33);
 
     // 4. http.handle validation: 405, 415, 413, 400, 200
     let r405 = h

@@ -14,6 +14,7 @@ import {
   createSaveQueue,
   dismissAllDone,
   dismissDone,
+  getSharedAlertCounts,
   getSharedTaskTitles,
   loadSidebarDone,
   parseDoneState,
@@ -22,6 +23,7 @@ import {
   reduceDone,
   sameDone,
   saveSidebarDone,
+  subscribeSharedAlertCounts,
   subscribeSharedTaskTitles,
   subscribeSidebarAck,
   type RetainedSessionRef,
@@ -227,6 +229,7 @@ export function SidebarBar({ sessions, host, openMenu }: SidebarBarProps) {
   const list = useSyncExternalStore(subList, getList, getList)
   const status = useSyncExternalStore(subStatus, getStatus, getStatus)
   const taskTitles = useSyncExternalStore(subscribeSharedTaskTitles, getSharedTaskTitles, getSharedTaskTitles)
+  const alertCounts = useSyncExternalStore(subscribeSharedAlertCounts, getSharedAlertCounts, getSharedAlertCounts)
 
   const latestList = useRef(list); const latestStatus = useRef(status)
   latestList.current = list; latestStatus.current = status
@@ -375,9 +378,22 @@ export function SidebarBar({ sessions, host, openMenu }: SidebarBarProps) {
     nav.querySelector<HTMLButtonElement>('button[data-taskbar-group-toggle]')?.focus()
   }, [done.shown])
 
-  if (collapsed || groups.waiting.length + groups.running.length + groups.done.length === 0) return null
+  if (collapsed || (groups.waiting.length + groups.running.length + groups.done.length === 0 && alertCounts.unread === 0)) return null
   return (
     <nav ref={navRef} data-dsh-taskbar="" aria-label="会话任务栏">
+      {alertCounts.unread > 0 ? (
+        <div
+          className="dsh-tb-alerts"
+          data-taskbar-alerts=""
+          data-taskbar-alerts-unread={alertCounts.unread}
+          data-taskbar-alerts-urgent={alertCounts.urgent}
+          role="status"
+        >
+          <span className="dsh-tb-alerts-label">待处理提醒</span>
+          <span className="dsh-tb-alerts-count" data-taskbar-alerts-count="">{alertCounts.unread}</span>
+          {alertCounts.urgent > 0 ? <span className="dsh-tb-alerts-urgent">{alertCounts.urgent} 紧急</span> : null}
+        </div>
+      ) : null}
       <SidebarGroup kind="waiting" label={GROUP_LABELS.waiting} rows={groups.waiting} collapsed={collapsedGroups.waiting} onToggle={() => toggle('waiting')} onJump={jump} openMenu={openMenu} />
       <SidebarGroup kind="running" label={GROUP_LABELS.running} rows={groups.running} collapsed={collapsedGroups.running} onToggle={() => toggle('running')} onJump={jump} openMenu={openMenu} />
       <SidebarGroup kind="done" label={GROUP_LABELS.done} rows={groups.done} collapsed={collapsedGroups.done} onToggle={() => toggle('done')} onJump={jump} onDismiss={dismiss} onClear={clearDone} openMenu={openMenu} />

@@ -103,13 +103,20 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
     expect(registered.map((t) => t.name).sort()).toEqual(general.map((s) => s.name).sort())
   })
 
-  it('http.routes exposes the 26 v3 routes under /plugins/dsh-task-manager', async () => {
+  it('http.routes exposes the 33 v3 routes under /plugins/dsh-task-manager', async () => {
     const res = await client.call<{ routes: string[] }>('http.routes', {})
     expect([...res.routes].sort()).toEqual([
       '/plugins/dsh-task-manager/acceptance/batch',
+      '/plugins/dsh-task-manager/alerts',
+      '/plugins/dsh-task-manager/alerts/ack',
+      '/plugins/dsh-task-manager/alerts/ack-all',
+      '/plugins/dsh-task-manager/alerts/config',
+      '/plugins/dsh-task-manager/alerts/snooze',
+      '/plugins/dsh-task-manager/alerts/wait-on',
       '/plugins/dsh-task-manager/answer',
       '/plugins/dsh-task-manager/context',
       '/plugins/dsh-task-manager/decisions',
+      '/plugins/dsh-task-manager/device-status',
       '/plugins/dsh-task-manager/dispatch',
       '/plugins/dsh-task-manager/evidence',
       '/plugins/dsh-task-manager/graph/action',

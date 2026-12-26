@@ -21,10 +21,15 @@ import {
   notifySidebarAck,
   openQuestions,
   parseMarkdown,
+  publishAlerts,
   publishTasks,
+  countActiveAlerts,
+  EMPTY_ALERT_COUNTS,
   shortModelName,
   shortPath,
   statusLabel,
+  type Alert,
+  type AlertCounts,
   type ConsoleState,
   type ContextInfo,
   type FilterTab,
@@ -46,6 +51,7 @@ import {
 import { ModelRoutingModal, ProjectGraphView } from './ProjectGraphView.tsx'
 import { GateAcceptanceDetail, TaskGateAcceptanceSection } from './AcceptancePanel.tsx'
 import { TaskAttachmentPicker, TaskAttachments } from './attachments.tsx'
+import { AlertCenter } from './AlertCenter.tsx'
 import {
   AcceptanceWorkbenchView, PendingDecisionsSection, ProjectMasterControlBar,
   StuckAndPauseBanners, type ReaderFontSize,
@@ -384,6 +390,8 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
   const [pendingDecisions, setPendingDecisions] = useState<PendingDecision[]>([])
   const [acceptanceBatches, setAcceptanceBatches] = useState<AcceptanceBatchRecord[]>([])
   const [ownerSessions, setOwnerSessions] = useState<OwnerSessionRecord[]>([])
+  const [alerts, setAlerts] = useState<Alert[]>([])
+  const [alertCounts, setAlertCounts] = useState<AlertCounts>(EMPTY_ALERT_COUNTS)
   const [structureReview, setStructureReview] = useState<StructureReviewReport | null>(null)
   const [readerFontSize, setReaderFontSize] = useState<ReaderFontSize>(14)
   const [showDecisionsPanel, setShowDecisionsPanel] = useState(true)
@@ -450,6 +458,10 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
       setPendingDecisions(Array.isArray(snap.pendingDecisions) ? snap.pendingDecisions : [])
       setAcceptanceBatches(Array.isArray(snap.acceptanceBatches) ? snap.acceptanceBatches : [])
       setOwnerSessions(Array.isArray(snap.ownerSessions) ? snap.ownerSessions : [])
+      const alertList = Array.isArray(snap.alerts) ? snap.alerts : []
+      setAlerts(alertList)
+      setAlertCounts(snap.alertCounts ?? countActiveAlerts(alertList))
+      publishAlerts(alertList)
       setError(null)
       publishTasks(list)
       setSelectedId((prev) => {
@@ -810,6 +822,39 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
     }
   }
 
+  const handleAlertAck = useCallback(async (key: string): Promise<void> => {
+    try {
+      await apiJson('/alerts/ack', { method: 'POST', body: JSON.stringify({ key, by: 'user' }) })
+      void fetchState(false)
+    } catch (err) {
+      setError(formatError(err))
+    }
+  }, [fetchState, formatError])
+
+  const handleAlertAckAll = useCallback(async (): Promise<void> => {
+    try {
+      await apiJson('/alerts/ack-all', { method: 'POST', body: JSON.stringify({ by: 'user' }) })
+      void fetchState(false)
+    } catch (err) {
+      setError(formatError(err))
+    }
+  }, [fetchState, formatError])
+
+  const handleAlertSnooze = useCallback(async (key: string, minutes: number): Promise<void> => {
+    try {
+      await apiJson('/alerts/snooze', { method: 'POST', body: JSON.stringify({ key, minutes }) })
+      // Optimistic local update so the row/counts/summary react immediately (no 5s wait).
+      const until = Date.now() + Math.max(1, minutes) * 60_000
+      const next = alerts.map((a) => (a.key === key ? { ...a, snoozedUntil: until } : a))
+      setAlerts(next)
+      setAlertCounts(countActiveAlerts(next))
+      publishAlerts(next)
+      void fetchState(false)
+    } catch (err) {
+      setError(formatError(err))
+    }
+  }, [alerts, fetchState, formatError])
+
   return (
     <div
       className="dsh-taskm-root"
@@ -849,6 +894,16 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
         onJumpDecisions={() => { setViewMode('list'); setShowDecisionsPanel(true) }}
         onReaderFontChange={setReaderFontSize}
         onStructureReview={(proj) => { void handleStructureReview(proj) }}
+      />
+
+      <AlertCenter
+        localeId={localeId}
+        alerts={alerts}
+        counts={alertCounts}
+        busy={busyAction !== null}
+        onAck={(key) => { void handleAlertAck(key) }}
+        onAckAll={() => { void handleAlertAckAll() }}
+        onSnooze={(key, minutes) => { void handleAlertSnooze(key, minutes) }}
       />
 
       {error ? (

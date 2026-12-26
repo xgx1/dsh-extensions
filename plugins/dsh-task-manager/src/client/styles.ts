@@ -471,6 +471,27 @@ export const CLIENT_CSS = [
   '.dsh-taskm-node-pulse{opacity:0.45;}',
   '[data-dsh-taskbar] *,.dsh-taskm-root *{transition:none!important;}',
   '}',
+  // --- Alert Center (stuck-task proactive alerts) ---
+  '[data-dsh-taskbar] .dsh-tb-alerts{display:flex;align-items:center;gap:6px;min-height:24px;margin-bottom:6px;padding:3px 8px;border-radius:var(--dsw-radius-md,6px);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 12%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 35%,transparent);color:var(--dsw-alias-label-primary);font-size:11.5px;line-height:16px;}',
+  '[data-dsh-taskbar] .dsh-tb-alerts-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+  '[data-dsh-taskbar] .dsh-tb-alerts-count{font-variant-numeric:tabular-nums;font-weight:600;padding:0 5px;border-radius:999px;background:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-label-on-color);}',
+  '[data-dsh-taskbar] .dsh-tb-alerts-urgent{color:var(--dsw-alias-state-error-primary);font-variant-numeric:tabular-nums;}',
+  '.dsh-taskm-alert-center{flex:none;border-bottom:1px solid var(--tm-border);background:color-mix(in srgb,var(--tm-st-failed) 6%,transparent);padding:8px 16px;display:flex;flex-direction:column;gap:6px;}',
+  '.dsh-taskm-alert-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px;line-height:18px;}',
+  '.dsh-taskm-alert-summary{color:var(--tm-fg);}',
+  '.dsh-taskm-alert-counts{color:var(--tm-fg-2);font-variant-numeric:tabular-nums;flex:1;min-width:0;}',
+  '.dsh-taskm-alert-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:240px;overflow:auto;}',
+  '.dsh-taskm-alert-item{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:5px 8px;border-radius:var(--tm-r-md);background:var(--tm-bg-card);border:1px solid var(--tm-border);font-size:12.5px;line-height:18px;}',
+  '.dsh-taskm-alert-item.is-urgent{border-color:color-mix(in srgb,var(--tm-st-failed) 45%,transparent);}',
+  '.dsh-taskm-alert-item.is-attention{border-color:color-mix(in srgb,var(--tm-st-waiting) 45%,transparent);}',
+  '.dsh-taskm-alert-item.is-snoozed{opacity:.72;}',
+  '.dsh-taskm-alert-snoozed{color:var(--tm-fg-2);background:color-mix(in srgb,var(--tm-border) 45%,transparent);}',
+  '.dsh-taskm-alert-pill.is-urgent{color:var(--tm-st-failed);background:color-mix(in srgb,var(--tm-st-failed) 16%,transparent);}',
+  '.dsh-taskm-alert-pill.is-attention{color:var(--tm-st-waiting);background:color-mix(in srgb,var(--tm-st-waiting) 18%,transparent);}',
+  '.dsh-taskm-alert-pill.is-info{color:var(--tm-fg-2);background:color-mix(in srgb,var(--tm-border) 40%,transparent);}',
+  '.dsh-taskm-alert-title{font-weight:600;color:var(--tm-fg);min-width:0;overflow-wrap:anywhere;}',
+  '.dsh-taskm-alert-project{color:var(--tm-fg-3);font-size:11.5px;}',
+  '.dsh-taskm-alert-detail{flex:1 1 200px;min-width:0;color:var(--tm-fg-2);overflow-wrap:anywhere;}',
 ].join('')
 
 let styleMounts = 0

@@ -9,9 +9,13 @@ use crate::bridge::{
     CreateSessionRequest, CreateSessionResponse, DeliverMessageRequest, DeliveryTransport,
     EnsureWorkspaceSeatRequest, HostBridge, MessageSourceKind,
 };
+use crate::alerts::{self, Alert, AlertCounts, AlertInput, NotifyConfig};
 use crate::briefs;
+use crate::device_probe::{self, DeviceObservation};
 use crate::git;
 use crate::graph;
+use crate::notifier::{CommandRunner, Notifier};
+use crate::store::DeviceStatusRow;
 use crate::models::{
     AcceptanceGate, AcceptanceState, ContextInfo, DispatchBundle, EXEC_PRESET, ErrorCode,
     FeaturePoint,
@@ -38,6 +42,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -629,6 +634,33 @@ pub struct ReconcileResult {
     pub empty_goal_nudged: usize,
     #[serde(default)]
     pub structure_nudged: usize,
+    /// Active alerts after this reconcile pass.
+    #[serde(default)]
+    pub alerts_created: usize,
+    /// Alerts whose OS delivery fired in this pass.
+    #[serde(default)]
+    pub notified: usize,
+}
+
+/// Active alert view: derived alerts merged with persistent ack/delivery overlay.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertsView {
+    pub alerts: Vec<Alert>,
+    pub counts: AlertCounts,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotifyTickResult {
+    pub active: usize,
+    pub urgent: usize,
+    pub attention: usize,
+    pub delivered: usize,
+    pub popup: bool,
+    pub notify_send: bool,
+    pub sound: bool,
+    pub popup_skipped_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -662,6 +694,8 @@ pub struct TaskManagerEngine {
     structure_nudges: std::sync::Mutex<HashMap<String, EmptyGoalNudgeState>>,
     errored_sessions: std::sync::Mutex<HashMap<String, (i64, String)>>,
     errored_models: std::sync::Mutex<HashMap<String, HashSet<String>>>,
+    notifier: Arc<Notifier>,
+    device_probes: Mutex<HashMap<String, (DeviceObservation, u32)>>,
 }
 
 impl TaskManagerEngine {
@@ -679,11 +713,229 @@ impl TaskManagerEngine {
             structure_nudges: std::sync::Mutex::new(HashMap::new()),
             errored_sessions: std::sync::Mutex::new(HashMap::new()),
             errored_models: std::sync::Mutex::new(HashMap::new()),
+            notifier: Arc::new(Notifier::new(Notifier::default_runner())),
+            device_probes: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn state_dir(&self) -> &Path {
         self.store.state_dir()
+    }
+
+    /// Swap the OS command runner (tests / diagnostics).
+    pub fn set_command_runner(&self, runner: Arc<dyn CommandRunner>) {
+        self.notifier.set_runner(runner);
+    }
+
+    pub fn notifier(&self) -> Arc<Notifier> {
+        Arc::clone(&self.notifier)
+    }
+
+    // --- Stuck-task alerts: derived from state predicates + persistent overlay ---
+
+    pub async fn alerts_view(&self) -> Result<AlertsView> {
+        let tasks = self.store.list_tasks()?;
+        let graphs = self.store.list_graphs()?;
+        let (view, _new_keys) = self.build_alerts_view(&tasks, &graphs, now_ms()).await?;
+        Ok(view)
+    }
+
+    pub(crate) async fn build_alerts_view(
+        &self,
+        tasks: &[TaskRecord],
+        graphs: &[ProjectGraph],
+        now: i64,
+    ) -> Result<(AlertsView, usize)> {
+        let config = self.store.load_notify_config()?;
+        let devices = self.collect_device_observations(tasks, now).await;
+        let decisions = self.store.list_decision_audits(200).unwrap_or_default();
+        let input = AlertInput {
+            tasks,
+            graphs,
+            decisions: &decisions,
+            devices: &devices,
+            config: config.clone(),
+            now,
+        };
+        let derived = alerts::derive_alerts(&input);
+        let states = self.store.load_alert_states()?;
+        let new_keys = derived
+            .iter()
+            .filter(|d| {
+                states
+                    .get(&d.key)
+                    .is_none_or(|row| row.resolved_at.is_some())
+            })
+            .count();
+        let (upserts, resolved) = alerts::reconcile_state_rows(&derived, &states, now);
+        self.store.sync_alert_states(&upserts, &resolved)?;
+        let mut merged = alerts::merge_with_state(derived, &states, now);
+        merged.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.severity.cmp(&a.severity))
+                .then_with(|| a.first_seen_at.cmp(&b.first_seen_at))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        let counts = alerts::count_alerts(&merged, now);
+        Ok((AlertsView { alerts: merged, counts }, new_keys))
+    }
+
+    async fn collect_device_observations(
+        &self,
+        tasks: &[TaskRecord],
+        now: i64,
+    ) -> BTreeMap<String, DeviceObservation> {
+        let mut out: BTreeMap<String, DeviceObservation> = BTreeMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let pushed: HashMap<String, DeviceStatusRow> = self
+            .store
+            .list_device_status()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.device_id.clone(), r))
+            .collect();
+        for task in tasks {
+            let Some(wait) = task.wait_on.as_ref() else { continue };
+            if !seen.insert(wait.device_id.clone()) {
+                continue;
+            }
+            if let Some(p) = pushed.get(&wait.device_id) {
+                out.insert(
+                    wait.device_id.clone(),
+                    DeviceObservation {
+                        device_id: wait.device_id.clone(),
+                        online: p.online,
+                        since: p.updated_at,
+                        checked_at: p.updated_at,
+                        source: "push".into(),
+                    },
+                );
+                continue;
+            }
+            let cached = self.device_probes.lock().unwrap().get(&wait.device_id).cloned();
+            if let Some((obs, _misses)) = &cached
+                && now.saturating_sub(obs.checked_at) < 60_000
+            {
+                out.insert(wait.device_id.clone(), obs.clone());
+                continue;
+            }
+            let wait_clone = wait.clone();
+            let probe = tokio::task::spawn_blocking(move || {
+                device_probe::probe_wait(&wait_clone, Duration::from_millis(1500))
+            })
+            .await
+            .unwrap_or(None);
+            let prev_misses = cached.as_ref().map(|(_, m)| *m).unwrap_or(0);
+            let prev_obs = cached.as_ref().map(|(o, _)| o.clone());
+            let (obs, misses) = device_probe::fold_probe_result(
+                &wait.device_id,
+                prev_obs.as_ref(),
+                probe,
+                now,
+                prev_misses,
+            );
+            self.device_probes
+                .lock()
+                .unwrap()
+                .insert(wait.device_id.clone(), (obs.clone(), misses));
+            out.insert(wait.device_id.clone(), obs);
+        }
+        out
+    }
+
+    /// Derive alerts, apply throttle/rate limits and fire the OS channels once.
+    pub async fn notify_tick(&self) -> Result<NotifyTickResult> {
+        let now = now_ms();
+        let tasks = self.store.list_tasks()?;
+        let graphs = self.store.list_graphs()?;
+        let (view, _new_keys) = self.build_alerts_view(&tasks, &graphs, now).await?;
+        let config = self.store.load_notify_config()?;
+        let limiter = self.notifier.limiter_at(now);
+        let plan = alerts::plan_notifications(&view.alerts, &config, &limiter, now);
+        let outcome = self.notifier.execute(&plan, now);
+        let mut delivered = 0usize;
+        if outcome.delivered {
+            for d in &plan.deliveries {
+                let Some(alert) = view.alerts.iter().find(|a| a.key == d.key) else { continue };
+                let mut bumped = alert.clone();
+                bumped.notify_count = alert.notify_count.saturating_add(1);
+                let next = alerts::next_remind(&bumped, &config, now);
+                if self.store.record_alert_notified(&d.key, now, next).unwrap_or(false) {
+                    delivered += 1;
+                }
+            }
+        }
+        Ok(NotifyTickResult {
+            active: view.counts.unread,
+            urgent: view.counts.urgent,
+            attention: view.counts.attention,
+            delivered,
+            popup: outcome.popup.as_ref().is_some_and(|o| o.ok()),
+            notify_send: outcome.notify_send.as_ref().is_some_and(|o| o.ok()),
+            sound: outcome.sound.as_ref().is_some_and(|o| o.ok()),
+            popup_skipped_reason: outcome.popup_skipped_reason,
+        })
+    }
+
+    pub fn ack_alert(&self, key: &str, by: Option<&str>) -> Result<bool> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "alert key is required",
+            ));
+        }
+        self.store.ack_alert(key, by, now_ms())
+    }
+
+    pub async fn ack_all_alerts(&self, by: Option<&str>) -> Result<usize> {
+        let view = self.alerts_view().await?;
+        let keys: Vec<String> = view
+            .alerts
+            .iter()
+            .filter(|a| a.active)
+            .map(|a| a.key.clone())
+            .collect();
+        self.store.ack_all_alerts(by, now_ms(), &keys)
+    }
+
+    pub async fn snooze_alert(&self, key: &str, minutes: u32) -> Result<bool> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "alert key is required",
+            ));
+        }
+        let until = now_ms() + i64::from(minutes.max(1)) * 60_000;
+        self.store.snooze_alert(key, until)
+    }
+
+    pub fn notify_config(&self) -> Result<NotifyConfig> {
+        self.store.load_notify_config()
+    }
+
+    pub fn save_notify_config(&self, cfg: &NotifyConfig) -> Result<NotifyConfig> {
+        self.store.save_notify_config(cfg)?;
+        Ok(cfg.clone())
+    }
+
+    pub fn record_device_status(&self, row: &DeviceStatusRow) -> Result<()> {
+        self.store.upsert_device_status(row)
+    }
+
+    /// Declare or clear a waitOn device wait on an existing task.
+    pub fn set_task_wait_on(
+        &self,
+        task_id: &str,
+        wait_on: Option<crate::models::DeviceWait>,
+    ) -> Result<TaskRecord> {
+        let mut task = self.load_task(task_id)?;
+        task.wait_on = wait_on;
+        task.updated_at = now_ms();
+        self.store.upsert_task(&task)?;
+        Ok(task)
     }
 
     fn console_dir(&self) -> PathBuf {
@@ -852,6 +1104,7 @@ impl TaskManagerEngine {
         let acceptance_batches = self.store.list_acceptance_batches(30).unwrap_or_default();
         let owner_sessions = self.store.list_owner_sessions().unwrap_or_default();
         let doc_fingerprints = self.store.list_doc_fingerprints(None).unwrap_or_default();
+        let (alerts_view, _new_keys) = self.build_alerts_view(&tasks, &graphs, now_ms()).await?;
         Ok(StateSnapshot {
             schema_version: 3,
             tasks,
@@ -868,6 +1121,8 @@ impl TaskManagerEngine {
             acceptance_batches,
             owner_sessions,
             doc_fingerprints,
+            alerts: alerts_view.alerts,
+            alert_counts: alerts_view.counts,
         })
     }
 
@@ -2221,6 +2476,7 @@ impl TaskManagerEngine {
             }
             Ok(())
         })?;
+        let _ = self.notify_tick().await;
         Ok((updated, question))
     }
 
@@ -2356,6 +2612,7 @@ impl TaskManagerEngine {
             self.clear_goal_acceptance(&updated.project, gid).await;
         }
 
+        let _ = self.notify_tick().await;
         Ok(AnswerResult {
             task: updated,
             delivered,
@@ -2899,6 +3156,7 @@ impl TaskManagerEngine {
             }
         }
 
+        let _ = self.notify_tick().await;
         Ok(ReportResult {
             task: updated,
             notified_project_manager,
@@ -2921,7 +3179,7 @@ impl TaskManagerEngine {
             ));
         }
         let _task_guard = self.task_locks.lock(tid).await;
-        match action.trim() {
+        let result = match action.trim() {
             "acknowledge" => {
                 let updated = self.store.mutate_task(tid, |t| {
                     t.acknowledged = true;
@@ -3277,7 +3535,11 @@ impl TaskManagerEngine {
                 ErrorCode::InvalidInput,
                 format!("unsupported status action: {other}"),
             )),
+        };
+        if result.is_ok() {
+            let _ = self.notify_tick().await;
         }
+        result
     }
 
     fn blocked_gates_for_task(&self, task: &TaskRecord) -> Vec<String> {
@@ -5084,6 +5346,21 @@ impl TaskManagerEngine {
         caller_session_id: Option<&str>,
         role: ToolRole,
     ) -> Result<AcceptanceSubmitResult> {
+        let result = self
+            .submit_acceptance_inner(input, caller_session_id, role)
+            .await;
+        if result.is_ok() {
+            let _ = self.notify_tick().await;
+        }
+        result
+    }
+
+    async fn submit_acceptance_inner(
+        &self,
+        input: AcceptanceSubmitInput,
+        caller_session_id: Option<&str>,
+        role: ToolRole,
+    ) -> Result<AcceptanceSubmitResult> {
         let project_root = self
             .resolve_path(&input.project)?
             .to_string_lossy()
@@ -6719,6 +6996,7 @@ impl TaskManagerEngine {
             }
         }
 
+        let tick = self.notify_tick().await.unwrap_or_default();
         Ok(ReconcileResult {
             scanned,
             retried,
@@ -6727,6 +7005,8 @@ impl TaskManagerEngine {
             inbox_failed,
             empty_goal_nudged,
             structure_nudged,
+            alerts_created: tick.active,
+            notified: tick.delivered,
         })
     }
 
@@ -13406,6 +13686,181 @@ mod tests {
             bridge.delivered.lock().unwrap().len(),
             1,
             "deduped on repeat"
+        );
+    }
+
+    fn make_alert_engine()
+    -> (TempDir, Arc<MockBridge>, TaskManagerEngine, Arc<crate::notifier::RecordingRunner>) {
+        let (tmp, bridge, engine) = make_engine();
+        let rec = Arc::new(crate::notifier::RecordingRunner::default());
+        engine.set_command_runner(rec.clone());
+        engine.notifier().set_desktop_env(Some(crate::notifier::DesktopEnv {
+            wayland_display: "wayland-1".into(),
+            display: ":0".into(),
+            niri_socket: Some("/run/user/1000/niri.wayland-1.123.sock".into()),
+        }));
+        engine.notifier().set_dnd_for_test(false, now_ms());
+        (tmp, bridge, engine, rec)
+    }
+
+    fn create_input(project: &Path, title: &str) -> CreateTaskInput {
+        CreateTaskInput {
+            title: Some(title.into()),
+            content: "x".into(),
+            project: project.to_string_lossy().to_string(),
+            attachments: vec![],
+            run_mode: None,
+            needs_review: None,
+            goal_id: None,
+            batch: None,
+            depends_on: vec![],
+            model: None,
+            skip_test: Some(true),
+            start_now: false,
+            source: None,
+            skip_review: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stuck_question_alert_notifies_acks_and_auto_resolves() {
+        let (tmp, _bridge, engine, rec) = make_alert_engine();
+        let proj = tmp.path().join("notify-proj");
+        init_git_repo(&proj).await;
+        let task = engine.create_task(create_input(&proj, "卡住任务"), None).await.unwrap();
+        let (_updated, q) = engine.add_question(&task.id, "是否继续？", None, true).await.unwrap();
+        let key = format!("question:{}:{}", task.id, q.id);
+        let view = engine.alerts_view().await.unwrap();
+        let alert = view.alerts.iter().find(|a| a.key == key).expect("blocking question alert");
+        assert_eq!(alert.severity, crate::alerts::AlertSeverity::Urgent);
+        assert_eq!(alert.notify_count, 1, "first tick delivered once");
+        assert_eq!(view.counts.urgent, 1);
+        let programs = rec.programs();
+        assert_eq!(
+            programs.iter().filter(|p| p.ends_with("pstool-desktop")).count(),
+            1,
+            "{programs:?}"
+        );
+        assert_eq!(programs.iter().filter(|p| p == &"notify-send").count(), 1, "{programs:?}");
+        let popup = rec.calls().into_iter().find(|c| c.program.ends_with("pstool-desktop")).unwrap();
+        assert!(popup.env.iter().any(|(k, v)| k == "WAYLAND_DISPLAY" && v == "wayland-1"));
+        assert!(popup.env_remove.iter().any(|k| k == "AGENT_DESKTOP"));
+        assert!(popup.args.iter().any(|a| a == "--seconds"));
+
+        // Immediate second tick must not notify again (repeat schedule + coalesce).
+        let tick = engine.notify_tick().await.unwrap();
+        assert_eq!(tick.delivered, 0, "no duplicate delivery: {tick:?}");
+        assert_eq!(rec.programs().len(), programs.len());
+
+        // Ack suppresses notifications but does not change task state.
+        assert!(engine.ack_alert(&key, Some("user")).is_ok());
+        let view2 = engine.alerts_view().await.unwrap();
+        let acked = view2.alerts.iter().find(|a| a.key == key).unwrap();
+        assert!(!acked.active);
+        assert!(acked.acked_at.is_some());
+        assert_eq!(view2.counts.urgent, 0);
+        let before = rec.programs().len();
+        let _ = engine.notify_tick().await.unwrap();
+        assert_eq!(rec.programs().len(), before, "acked alert must not notify again");
+        let still = engine.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(still.status, Status::Waiting, "ack is not resolution");
+
+        // Answering the question resolves the alert automatically.
+        engine.answer_question(&task.id, &q.id, "继续").await.unwrap();
+        let view3 = engine.alerts_view().await.unwrap();
+        assert!(view3.alerts.iter().all(|a| a.key != key), "resolved alerts disappear");
+        let states = engine.store.load_alert_states().unwrap();
+        assert!(
+            states.get(&key).and_then(|r| r.resolved_at).is_some(),
+            "history keeps resolved_at"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_new_alerts_coalesce_and_ack_all_clears() {
+        let (tmp, _bridge, engine, rec) = make_alert_engine();
+        let p1 = tmp.path().join("notify-p1");
+        let p2 = tmp.path().join("notify-p2");
+        init_git_repo(&p1).await;
+        init_git_repo(&p2).await;
+        let t1 = engine.create_task(create_input(&p1, "任务一"), None).await.unwrap();
+        let t2 = engine.create_task(create_input(&p2, "任务二"), None).await.unwrap();
+        engine.add_question(&t1.id, "问题一", None, true).await.unwrap();
+        engine.add_question(&t2.id, "问题二", None, true).await.unwrap();
+        let popups = rec.programs().iter().filter(|p| p.ends_with("pstool-desktop")).count();
+        assert_eq!(popups, 1, "coalesce window must prevent a second popup: {:?}", rec.programs());
+        let view = engine.alerts_view().await.unwrap();
+        let unacked = view
+            .alerts
+            .iter()
+            .filter(|a| a.active && a.severity == crate::alerts::AlertSeverity::Urgent)
+            .count();
+        assert_eq!(unacked, 2);
+        let acked = engine.ack_all_alerts(Some("user")).await.unwrap();
+        assert_eq!(acked, 2);
+        let view2 = engine.alerts_view().await.unwrap();
+        assert_eq!(view2.counts.unread, 0);
+    }
+
+    #[tokio::test]
+    async fn device_wait_on_and_push_status_derive_and_clear_offline_alert() {
+        let (tmp, _bridge, engine, _rec) = make_alert_engine();
+        let proj = tmp.path().join("notify-dev");
+        init_git_repo(&proj).await;
+        let proj_str = proj.to_string_lossy().to_string();
+        let task = engine.create_task(create_input(&proj, "等头显"), None).await.unwrap();
+        let now = now_ms();
+        engine
+            .set_task_wait_on(
+                &task.id,
+                Some(crate::models::DeviceWait {
+                    device_id: "pico".into(),
+                    label: "PICO 头显".into(),
+                    probe_kind: "none".into(),
+                    probe_target: "192.168.1.5:5555".into(),
+                    since: Some(now - 10 * 60_000),
+                    grace_minutes: Some(5),
+                    hint: None,
+                    urgent: true,
+                }),
+            )
+            .unwrap();
+        engine
+            .record_device_status(&DeviceStatusRow {
+                device_id: "pico".into(),
+                project: proj_str.clone(),
+                task_id: Some(task.id.clone()),
+                online: false,
+                note: None,
+                updated_at: now - 9 * 60_000,
+            })
+            .unwrap();
+        let view = engine.alerts_view().await.unwrap();
+        assert!(
+            view.alerts
+                .iter()
+                .any(|a| a.kind == crate::alerts::AlertKind::DeviceOffline
+                    && a.severity == crate::alerts::AlertSeverity::Urgent),
+            "offline device must alert: {:?}",
+            view.alerts
+        );
+        engine
+            .record_device_status(&DeviceStatusRow {
+                device_id: "pico".into(),
+                project: proj_str,
+                task_id: Some(task.id.clone()),
+                online: true,
+                note: Some("adb connected".into()),
+                updated_at: now,
+            })
+            .unwrap();
+        let view2 = engine.alerts_view().await.unwrap();
+        assert!(
+            !view2
+                .alerts
+                .iter()
+                .any(|a| a.kind == crate::alerts::AlertKind::DeviceOffline),
+            "online push must clear the device alert"
         );
     }
 }
