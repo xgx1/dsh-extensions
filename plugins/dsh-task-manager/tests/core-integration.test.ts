@@ -282,7 +282,7 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
       archivedIds: [],
       liveAgents: [],
     })
-    // Order follows millisecond-granularity `started_at`; assert membership rather than a timing-dependent order.
+    // Order follows millisecond-granularity `started_at` (covered by resume.rs unit tests); assert membership rather than a timing-dependent order.
     expect([...selected.resume].sort()).toEqual(['sess-r1', 'sess-sub'])
 
     expect(await client.call<{ needsResume: boolean }>('resume.check_live', { status: 'running' })).toEqual({ needsResume: false })

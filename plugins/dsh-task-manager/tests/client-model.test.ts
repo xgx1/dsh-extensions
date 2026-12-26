@@ -135,6 +135,12 @@ describe('Domain constants & i18n dictionary', () => {
     expect(resolveLocaleId({ id: 'zh-CN' })).toBe('zh')
     expect(resolveLocaleId(undefined)).toBe('zh')
     expect(lookupTranslation('en', 'missingKeyFallback')).toBe('missingKeyFallback')
+    for (const k of ['structureReviewBtn', 'structureReviewSent', 'structureReviewPending', 'structureReviewPendingCount', 'structureReviewLast', 'structureReviewCleared']) {
+      expect(DICTS.zh[k]?.trim(), `zh.${k}`).toBeTruthy()
+      expect(DICTS.en[k]?.trim(), `en.${k}`).toBeTruthy()
+    }
+    expect(lookupTranslation('zh', 'structureReviewBtn')).toBe('结构审视')
+    expect(lookupTranslation('en', 'structureReviewBtn')).toBe('Structure Review')
   })
 })
 

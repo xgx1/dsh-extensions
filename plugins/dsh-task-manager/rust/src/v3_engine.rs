@@ -1087,6 +1087,8 @@ impl TaskManagerEngine {
                 goals: Vec::new(),
                 gates: Vec::new(),
                 updated_at: stamp,
+
+                ..Default::default()
             });
         if !g.requirements.iter().any(|existing| existing.id == req.id) {
             g.requirements.push(req.clone());
@@ -1396,6 +1398,7 @@ mod tests {
         let t = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("T1".into()),
                     content: "work".into(),
                     project: proj.clone(),
@@ -1475,6 +1478,7 @@ mod tests {
         let t1 = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("Upstream".into()),
                     content: "core".into(),
                     project: proj.clone(),
@@ -1504,6 +1508,7 @@ mod tests {
         let t2 = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("Downstream".into()),
                     content: "ui".into(),
                     project: proj.clone(),
@@ -1645,6 +1650,7 @@ mod tests {
         let t = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("WT Task".into()),
                     content: "wt".into(),
                     project: repo.to_string_lossy().to_string(),
@@ -1725,6 +1731,7 @@ mod tests {
         let t = engine
             .create_task(
                 CreateTaskInput {
+                    skip_review: None,
                     title: Some("T".into()),
                     content: "x".into(),
                     project: proj.clone(),

@@ -198,6 +198,8 @@ struct CreateTaskBody {
     skip_test: Option<bool>,
     #[serde(default)]
     start_now: bool,
+    #[serde(default)]
+    skip_review: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -453,6 +455,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                         skip_test: body.skip_test,
                         start_now: body.start_now,
                         source: None,
+                        skip_review: body.skip_review,
                     },
                     None,
                 )

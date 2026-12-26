@@ -52,6 +52,8 @@ function formatErr(err: unknown): string {
 
 type GraphViewMode = 'metro' | 'gantt'
 const GRAPH_MODE_KEY = 'dsh-taskm-graph-mode'
+/** 新任务「先审视、后启动」hold 时长，与 Rust structure::STRUCTURE_REVIEW_HOLD_MS 一致。 */
+const STRUCTURE_HOLD_MS = 120_000
 
 function safeLocalStorage(): Storage | undefined {
   if (typeof window === 'undefined') return undefined
@@ -241,6 +243,18 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
     }
   }
 
+  const handleStructureReview = async (): Promise<void> => {
+    const res = await runGraphAction({ action: 'structure-review' }, 'structure-review')
+    if (res?.ok) {
+      setNotice({ text: t('structureReviewSent'), ...(res.managerSessionId ? { managerSessionId: res.managerSessionId } : {}) })
+    }
+  }
+
+  const pendingReviewCount = projectTasks.filter((x) =>
+    Boolean(x.structureReview?.pending) && Date.now() - (x.structureReview?.since ?? 0) < STRUCTURE_HOLD_MS,
+  ).length
+  const lastReview = graph?.lastStructureReview
+
   if (!project) {
     return <div className="dsh-taskm-empty">{t('graphSelectProject')}</div>
   }
@@ -321,11 +335,29 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
               {t('graphAiRefineBtn')}
             </button>
           ) : null}
+          {pendingReviewCount > 0 ? (
+            <span className="dsh-taskm-pill is-warn" data-structure-review-pending={pendingReviewCount}>
+              {t('structureReviewPendingCount').replace('{count}', String(pendingReviewCount))}
+            </span>
+          ) : null}
+          <button type="button" data-structure-review="" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void handleStructureReview() }}>
+            {t('structureReviewBtn')}
+          </button>
           <button type="button" data-request-refactor="" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={busy !== null} onClick={() => setRefactorOpen(true)}>
             {t('requestRefactor')}
           </button>
         </div>
       </div>
+
+      {lastReview ? (
+        <div className="dsh-taskm-banner is-notice" data-structure-review-summary="" role="status">
+          <span className="dsh-taskm-pill">{t('structureReviewLast')}</span>
+          <span className="dsh-taskm-banner-text" title={lastReview.summary}>{truncate(lastReview.summary, 120)}</span>
+          {lastReview.clearedReviewCount ? (
+            <span className="dsh-taskm-pill">{t('structureReviewCleared').replace('{count}', String(lastReview.clearedReviewCount))}</span>
+          ) : null}
+        </div>
+      ) : null}
 
       {err ? <div className="dsh-taskm-banner is-error" role="alert">{err}</div> : null}
       {notice ? (

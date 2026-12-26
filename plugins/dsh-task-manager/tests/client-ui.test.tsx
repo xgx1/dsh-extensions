@@ -18,6 +18,7 @@ import {
   mountSidebarBar,
   resetClientModuleState,
 } from '../src/client/index.tsx'
+import { ProjectGraphView } from '../src/client/ProjectGraphView.tsx'
 import {
   DICTS,
   MAX_TASK_ATTACHMENTS,
@@ -2243,6 +2244,117 @@ describe('Schema v3 unified 3-view UI, mode capsule, pending decisions & accepta
       expect(calls.some((c) => c.url.endsWith('/worktree/merge'))).toBe(true)
 
       await act(async () => { root.unmount() })
+    } finally {
+      globalThis.fetch = savedFetch
+    }
+  })
+})
+
+
+describe('Structure review UI (t-ms-impl)', () => {
+  const structureGraph = {
+    project: '/p', updatedAt: 10,
+    goals: [{ id: 'g1', title: '功能', dependsOn: [], finalized: true, paused: false, order: 1, createdAt: 1, updatedAt: 1 }],
+    gates: [],
+    lastStructureReview: {
+      at: 1_700_000_000_000,
+      summary: 'C1–C9 审视：拆分为 s1/s2，串行链变短',
+      changedTaskIds: ['s1', 's2'],
+      clearedReviewCount: 2,
+    },
+  }
+
+  it('renders structure review button, active pending badge and last review summary', () => {
+    const now = Date.now()
+    const tasks: TaskRecord[] = [
+      makeTask({ id: 'held-1', project: '/p', directory: '/p', structureReview: { pending: true, since: now - 1_000 } }),
+      makeTask({ id: 'held-expired', project: '/p', directory: '/p', structureReview: { pending: true, since: now - 500_000 } }),
+      makeTask({ id: 'other-proj', project: '/q', directory: '/q', structureReview: { pending: true, since: now - 1_000 } }),
+    ]
+    const html = renderToStaticMarkup(
+      <ProjectGraphView
+        project="/p"
+        graph={structureGraph}
+        tasks={tasks}
+        timeline={{}}
+        localeId="zh"
+        onOpenSession={() => {}}
+        onSelectTask={() => {}}
+        onRefresh={() => {}}
+        renderMarkdown={(t) => t}
+      />,
+    )
+    expect(html).toContain('data-structure-review=""')
+    expect(html).toContain('结构审视')
+    expect(html).toContain('data-structure-review-pending="1"')
+    expect(html).toContain('待审视 1')
+    expect(html).toContain('data-structure-review-summary=""')
+    expect(html).toContain('最近审视')
+    expect(html).toContain('拆分为 s1/s2')
+    expect(html).toContain('已放行 2')
+  })
+
+  it('sends structure-review graph action from the button and shows the notice', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = []
+    const savedFetch = globalThis.fetch
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      calls.push({ url, body })
+      if (url.endsWith('/graph/action')) return jsonResp({ ok: true, managerSessionId: 'sess-pm-1' })
+      return jsonResp({}, 404)
+    })
+    try {
+      const container = env.doc.createElement('div')
+      env.doc.body.appendChild(container)
+      const root = createRoot(container as unknown as HTMLElement)
+      cleanups.push(() => { act(() => { root.unmount() }) })
+      let refreshed = 0
+      await act(async () => {
+        root.render(
+          <ProjectGraphView
+            project="/p"
+            graph={structureGraph}
+            tasks={[]}
+            timeline={{}}
+            localeId="zh"
+            onOpenSession={() => {}}
+            onSelectTask={() => {}}
+            onRefresh={() => { refreshed += 1 }}
+            renderMarkdown={(t) => t}
+          />,
+        )
+      })
+      const btn = container.querySelector('[data-structure-review]')
+      expect(btn).not.toBeNull()
+      await clickNode(btn as StubNode)
+      await act(async () => { await new Promise((r) => setTimeout(r, 10)) })
+      expect(calls.some((c) => c.url.endsWith('/graph/action') && c.body.action === 'structure-review' && c.body.project === '/p')).toBe(true)
+      expect(refreshed).toBeGreaterThan(0)
+      expect(container.textContent).toContain('已发送结构审视请求给项目管理器')
+    } finally {
+      globalThis.fetch = savedFetch
+    }
+  })
+
+  it('shows pending structure review light badge on held task cards', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const savedFetch = globalThis.fetch
+    const heldTask = makeTask({ id: 't-held', title: 'Held Task', status: 'queued', structureReview: { pending: true, since: Date.now() } })
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/state')) return jsonResp({ tasks: [heldTask], projects: [], console: { global: undefined, projects: {} } })
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p', workspaces: [] })
+      return jsonResp({}, 404)
+    })
+    try {
+      const container = env.doc.createElement('div')
+      env.doc.body.appendChild(container)
+      const root = createRoot(container as unknown as HTMLElement)
+      cleanups.push(() => { act(() => { root.unmount() }) })
+      await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={() => {}} />) })
+      await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+      expect(container.querySelector('[data-task-id="t-held"] [data-structure-review-pending="true"]')).not.toBeNull()
+      expect(container.textContent).toContain('待结构审视')
     } finally {
       globalThis.fetch = savedFetch
     }

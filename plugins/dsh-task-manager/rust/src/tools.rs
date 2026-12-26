@@ -1,17 +1,21 @@
 //! Exact 8 LLM tools (including task_refactor and task_acceptance_submit), JSON schemas, role filtering, and hard role checks.
 
+use crate::git;
 use crate::graph;
 use crate::models::{
-    ErrorCode, GateVerdict, OrchestratorError, ProjectGraph, Result, RunMode, Status,
-    TaskAttachment, TaskRecord, ToolRole, summarize_projects,
+    ErrorCode, GateVerdict, MAX_CONCURRENT_PER_PROJECT, OrchestratorError, ProjectGraph, Result,
+    RunMode, Status, StructureDiagnostics, TaskAttachment, TaskRecord, ToolRole,
+    summarize_projects,
 };
 use crate::orchestrator::RoutingView;
 use crate::orchestrator::{
     AcceptanceSubmitInput, CreateTaskInput, DispatchProjectInput, RefactorPlanInput,
     TaskManagerEngine,
 };
+use crate::structure;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +94,7 @@ fn all_specs() -> Vec<ToolSpec> {
                     "dependsOn": { "type": "array", "items": { "type": "string" }, "description": "前置依赖任务 ID 列表" },
                     "model": { "type": "string", "description": "可选执行模型路由（provider/model，开启 AI 自动选模时生效）" },
                     "skipTest": { "type": "boolean", "description": "仅纯文档/配置类任务传 true 跳过独立测试会话；代码任务请保持默认 false" },
+                    "skipReview": { "type": "boolean", "description": "为 true 时跳过新任务「先审视、后启动」hold（仅已审视过的任务传 true）" },
                     "attachments": {
                         "type": "array",
                         "description": "可选任务附件引用（来自上传接口/简报的 {kind:'image'|'file', attachment:{...}, addedAt} 对象数组，最多 20 个，按 attachmentId 去重）",
@@ -115,7 +120,7 @@ fn all_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_refactor".into(),
-            description: "自主重构项目编排图与任务清单：新增/更新/删除功能目标圆圈(goals)与中途/最终验收圈(gates)，合并重复任务、调整先后依赖与插队顺序、拆成多执行对话并自动拉起就绪任务。".into(),
+            description: "自主重构项目编排图与任务清单：新增/更新/删除功能目标圆圈(goals)与中途/最终验收圈(gates)，合并重复任务(依赖并集)、拆分任务(splitTasks 并重连下游)、调整先后依赖与插队顺序(priority/order)、拆成多执行对话并自动拉起就绪任务；传 reviewSummary 记录结构审视留痕并放行待审视 hold（只允许调整未开始任务）。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -202,8 +207,10 @@ fn all_specs() -> Vec<ToolSpec> {
                                 "needsReview": { "type": "boolean" },
                                 "paused": { "type": "boolean" },
                                 "pauseReason": { "type": "string" },
-                                "model": { "type": "string", "description": "可选执行模型路由（provider/model）" },
+                                "model": { "type": "string", "description": "可选执行模型路由（provider/model）；显式传入总会校验并生效" },
                                 "skipTest": { "type": "boolean", "description": "仅纯文档/配置任务传 true 跳过独立测试会话" },
+                                "priority": { "type": "string", "enum": ["p0", "p1", "p2", "p3"], "description": "排队优先级 P0 最高；未设的排在显式优先级之后" },
+                                "order": { "type": "integer", "description": "同优先级内的排序号（越小越先）" },
                                 "attachments": {
                                     "type": "array",
                                     "description": "可选任务附件引用（提供则替换该任务附件列表，按 attachmentId 去重；不传则保留原附件）",
@@ -238,6 +245,21 @@ fn all_specs() -> Vec<ToolSpec> {
                         }
                     },
                     "removeTaskIds": { "type": "array", "items": { "type": "string" } },
+                    "splitTasks": {
+                        "type": "array",
+                        "description": "把未开始 queued 任务拆成多张可独立验收的子任务并重连下游依赖（源任务归档删除）；into 每项字段同 upsertTasks（id/title/content/goalId/batch/dependsOn/runMode/needsReview/paused/pauseReason/model/skipTest/priority/order），每项都需要 content，未填字段继承源任务",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "taskId": { "type": "string" },
+                                "into": { "type": "array", "items": { "type": "object" } },
+                                "linkDownstream": { "type": "string", "enum": ["all", "any"], "description": "下游重连方式：all 依赖全部子任务(默认)，any 只依赖首个子任务" }
+                            },
+                            "required": ["taskId", "into"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "reviewSummary": { "type": "string", "description": "结构审视留痕（≤2000 字）：改了哪些/为什么/并行度变化；写入 lastStructureReview 并清掉本项目待审视 hold；无改动也传以留痕" },
                     "autoStart": { "type": "boolean", "description": "重构后是否自动拉起满足前置依赖的就绪任务（默认 true）" }
                 },
                 "required": ["project"],
@@ -249,7 +271,10 @@ fn all_specs() -> Vec<ToolSpec> {
                 "mergedCount": { "type": "integer" },
                 "autoStarted": { "type": "array" },
                 "prunedEmptyGoalIds": { "type": "array" },
-                "emptyGoalIds": { "type": "array" }
+                "emptyGoalIds": { "type": "array" },
+                "reviewSummary": { "type": "string" },
+                "warnings": { "type": "array" },
+                "diagnostics": { "type": "object" }
             })),
             roles: vec![ToolRole::Project, ToolRole::General],
         },
@@ -412,7 +437,8 @@ fn all_specs() -> Vec<ToolSpec> {
                 "count": { "type": "integer" },
                 "tasks": { "type": "array" },
                 "projects": { "type": "array" },
-                "graphs": { "type": "array" }
+                "graphs": { "type": "array" },
+                "structureDiagnostics": { "type": "object", "description": "按项目目录聚合的结构审视诊断（容量/就绪未启动/阻塞/孤儿/串行链/待审视等）" }
             })),
             roles: vec![ToolRole::Global, ToolRole::Project, ToolRole::Exec, ToolRole::General],
         },
@@ -491,6 +517,8 @@ struct CreateArgs {
     model: Option<String>,
     #[serde(default)]
     skip_test: Option<bool>,
+    #[serde(default)]
+    skip_review: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -627,6 +655,7 @@ pub async fn call(
             let task = engine
                 .create_task(
                     CreateTaskInput {
+                        skip_review: a.skip_review,
                         title: a.title,
                         content: a.text,
                         project: a.project,
@@ -682,6 +711,15 @@ pub async fn call(
                     res.empty_goal_ids.join(", ")
                 );
             }
+            if let Some(summary) = &res.review_summary {
+                let _ = write!(text, "\n结构审视留痕（reviewSummary）：{summary}");
+            }
+            for w in &res.warnings {
+                let _ = write!(text, "\n⚠ {w}");
+            }
+            if let Some(diag) = &res.diagnostics {
+                let _ = write!(text, "\n\n### 结构诊断（重构后）\n{}", diag.render());
+            }
             Ok(ToolOutput {
                 data: json!({
                     "text": text,
@@ -692,6 +730,9 @@ pub async fn call(
                     "autoStarted": res.auto_started,
                     "prunedEmptyGoalIds": res.pruned_empty_goal_ids,
                     "emptyGoalIds": res.empty_goal_ids,
+                    "reviewSummary": res.review_summary,
+                    "warnings": res.warnings,
+                    "diagnostics": res.diagnostics,
                 }),
             })
         }
@@ -815,7 +856,14 @@ pub async fn call(
                 tasks.clone()
             };
             let routing = engine.get_routing_view().await.ok();
-            let summary = format_task_list_text(&tasks, &graphs, &graph_tasks, routing.as_ref());
+            let diagnostics = build_structure_diagnostics(&graphs, &graph_tasks).await;
+            let summary = format_task_list_text(
+                &tasks,
+                &graphs,
+                &graph_tasks,
+                routing.as_ref(),
+                &diagnostics,
+            );
             Ok(ToolOutput {
                 data: json!({
                     "text": summary,
@@ -825,6 +873,7 @@ pub async fn call(
                     "graphs": graphs,
                     "routing": routing.as_ref().map(|r| &r.routing),
                     "availableModels": routing.as_ref().map(|r| &r.available_models),
+                    "structureDiagnostics": diagnostics,
                 }),
             })
         }
@@ -832,11 +881,45 @@ pub async fn call(
     }
 }
 
+/// 逐项目计算结构诊断（引擎事实；task_list 文本/数据与看板共用）。
+async fn build_structure_diagnostics(
+    graphs: &[ProjectGraph],
+    all_tasks: &[TaskRecord],
+) -> BTreeMap<String, StructureDiagnostics> {
+    let mut projects: Vec<String> = graphs.iter().map(|g| g.project.clone()).collect();
+    for task in all_tasks {
+        if !projects.contains(&task.project) {
+            projects.push(task.project.clone());
+        }
+    }
+    let mut out = BTreeMap::new();
+    for project in projects {
+        let proj_tasks: Vec<TaskRecord> = all_tasks
+            .iter()
+            .filter(|t| t.project == project)
+            .cloned()
+            .collect();
+        let graph = graphs.iter().find(|g| g.project == project);
+        let is_git = git::is_git_repo(std::path::Path::new(&project)).await;
+        let max_concurrent = if is_git {
+            MAX_CONCURRENT_PER_PROJECT
+        } else {
+            1
+        };
+        out.insert(
+            project.clone(),
+            structure::diagnose(graph, &proj_tasks, max_concurrent),
+        );
+    }
+    out
+}
+
 fn format_task_list_text(
     tasks: &[TaskRecord],
     graphs: &[ProjectGraph],
     all_tasks: &[TaskRecord],
     routing: Option<&RoutingView>,
+    diagnostics: &BTreeMap<String, StructureDiagnostics>,
 ) -> String {
     if tasks.is_empty() && graphs.is_empty() {
         return "当前无匹配任务。".to_string();
@@ -859,6 +942,18 @@ fn format_task_list_text(
             format!(" [附件:{}]", t.attachments.len())
         };
         let _ = write!(out, "{attach_tag}");
+        if let Some(pr) = t.priority {
+            let _ = write!(out, " [{}]", pr.as_str());
+        }
+        if t.order != 0 {
+            let _ = write!(out, " [order:{}]", t.order);
+        }
+        if !t.depends_on.is_empty() {
+            let _ = write!(out, " [deps:{}]", t.depends_on.join(","));
+        }
+        if crate::structure::review_hold_active(t, crate::models::now_ms()) {
+            let _ = write!(out, " [待结构审视]");
+        }
     }
     for g in graphs {
         let proj_tasks: Vec<TaskRecord> = all_tasks
@@ -966,6 +1061,15 @@ fn format_task_list_text(
                 String::new()
             };
             let _ = write!(out, "\n可用模型：[{}]{}", routes[..shown].join(", "), extra);
+        }
+    }
+    if !diagnostics.is_empty() {
+        out.push_str(
+            "\n\n### 结构审视诊断（引擎计算；按此过 C1–C9 清单后一次 task_refactor 落地）",
+        );
+        for (project, diag) in diagnostics {
+            let _ = write!(out, "\n#### {project}");
+            let _ = write!(out, "\n{}", diag.render());
         }
     }
     out
@@ -1495,5 +1599,153 @@ mod tests {
         assert!(spec.output_schema["properties"]["attachmentWarning"].is_object());
         let req = spec.output_schema["required"].as_array().unwrap();
         assert!(!req.iter().any(|v| v == "attachmentWarning"));
+    }
+
+    #[tokio::test]
+    async fn task_list_and_refactor_surface_structure_diagnostics_and_review_summary() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let engine = TaskManagerEngine::new(
+            store,
+            Arc::new(DummyBridge(AtomicUsize::new(0))),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: None,
+            },
+        );
+        let proj = tmp.path().join("diag").to_string_lossy().to_string();
+
+        // 新任务落库进入待审视 hold + 无目标无依赖 → 孤儿 queued
+        let created = call(
+            &engine,
+            "task_create",
+            json!({ "project": proj, "text": "等待审视的新任务", "title": "待审视任务" }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        let held_id = created.data["taskId"].as_str().unwrap().to_string();
+
+        let ref_out = call(
+            &engine,
+            "task_refactor",
+            json!({
+                "project": proj,
+                "autoStart": false,
+                "upsertGoals": [{ "id": "g1", "title": "功能", "finalized": true, "order": 1 }],
+                "upsertTasks": [
+                    { "id": "src", "title": "大任务", "content": "跨模块", "goalId": "g1", "priority": "p1", "order": 2 }
+                ]
+            }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        assert!(ref_out.data["diagnostics"].is_object());
+        let split_out = call(
+            &engine,
+            "task_refactor",
+            json!({
+                "project": proj,
+                "autoStart": false,
+                "splitTasks": [{
+                    "taskId": "src",
+                    "into": [
+                        { "id": "s1", "title": "接口", "content": "实现接口" },
+                        { "id": "s2", "title": "界面", "content": "补界面", "dependsOn": ["s1"] }
+                    ]
+                }],
+                "reviewSummary": "C1–C9：拆分 src 为 s1/s2，串行链变短"
+            }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        let split_text = split_out.data["text"].as_str().unwrap();
+        assert!(
+            split_text.contains("结构审视留痕（reviewSummary）"),
+            "{split_text}"
+        );
+        assert!(split_text.contains("拆分 src"), "{split_text}");
+        assert!(split_text.contains("结构诊断（重构后）"), "{split_text}");
+        assert_eq!(
+            split_out.data["reviewSummary"].as_str(),
+            Some("C1–C9：拆分 src 为 s1/s2，串行链变短")
+        );
+        let last = &split_out.data["graph"]["lastStructureReview"];
+        assert_eq!(
+            last["summary"].as_str(),
+            Some("C1–C9：拆分 src 为 s1/s2，串行链变短")
+        );
+        assert_eq!(last["clearedReviewCount"], 1);
+        let split_ids: Vec<&str> = split_out.data["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert!(split_ids.contains(&"s1") && split_ids.contains(&"s2"));
+        assert!(!split_ids.contains(&"src"));
+
+        let listed = call(
+            &engine,
+            "task_list",
+            json!({ "project": proj }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        let list_text = listed.data["text"].as_str().unwrap();
+        assert!(list_text.contains("结构审视诊断"), "{list_text}");
+        assert!(list_text.contains("并发容量"), "{list_text}");
+        assert!(list_text.contains("串行链最长"), "{list_text}");
+        assert!(list_text.contains("待结构审视"), "{list_text}");
+        assert!(list_text.contains("孤儿"), "{list_text}");
+        assert!(list_text.contains("[P1]"), "{list_text}");
+        assert!(
+            list_text.contains("[deps:") || list_text.contains("s1"),
+            "{list_text}"
+        );
+        let diags = &listed.data["structureDiagnostics"][&proj];
+        assert_eq!(
+            diags["capacity"], 1,
+            "non-git project has one concurrent slot"
+        );
+        assert_eq!(
+            diags["queuedUnstarted"], 3,
+            "held task + s1/s2 are all unstarted: {diags}"
+        );
+        assert_eq!(
+            diags["pendingReviewCount"], 0,
+            "reviewSummary cleared hold: {diags}"
+        );
+        assert_eq!(
+            diags["lastReviewSummary"].as_str(),
+            Some("C1–C9：拆分 src 为 s1/s2，串行链变短")
+        );
+        let tasks = listed.data["tasks"].as_array().unwrap();
+        let s1 = tasks.iter().find(|t| t["id"] == "s1").unwrap();
+        assert_eq!(s1["priority"].as_str(), Some("p1"));
+        let held = tasks.iter().find(|t| t["id"] == held_id.as_str()).unwrap();
+        assert_eq!(
+            held["structureReview"]["pending"], false,
+            "reviewSummary cleared hold"
+        );
+
+        // 工具 schema 暴露新字段
+        let spec = specs(ToolRole::Project)
+            .into_iter()
+            .find(|s| s.name == "task_refactor")
+            .unwrap();
+        let props = &spec.parameters["properties"];
+        assert!(props["splitTasks"].is_object());
+        assert!(props["reviewSummary"].is_object());
+        let upsert_props = &props["upsertTasks"]["items"]["properties"];
+        assert!(upsert_props["priority"].is_object());
+        assert!(upsert_props["order"].is_object());
     }
 }
