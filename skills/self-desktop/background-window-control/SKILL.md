@@ -51,6 +51,12 @@ description: 在不打断人的前提下操作另一批 GUI 应用：把别人�
   `PROD_DISPLAY` / `PROD_WAYLAND_DISPLAY`。`PROD_NIRI_SOCKET` 指向**当前活着的**生产 socket，
   不要用从 dsh-web 进程继承下来的旧值（可能停在已结束的会话上）。
 - 单条命令要留在人的桌面：`AGENT_DESKTOP=0 <命令>`。
+- **例外（最高优先）**：用户说「打开程序 / 我来验收 / 我自己看 / 自己点」→ 开在**生产桌面并聚焦**：
+  `env -u AGENT_DESKTOP WAYLAND_DISPLAY=$PROD_WAYLAND_DISPLAY DISPLAY=$PROD_DISPLAY NIRI_SOCKET=$PROD_NIRI_SOCKET setsid nohup <命令> &`，
+  再 `prod-niri move-window-to-workspace` → `fullscreen-window` → `focus-window`。
+- **兜底与禁忌**：钩子起不来时 fail-closed（清空变量 + stderr 告警），绝不退回生产桌面；
+  `cwd=$HOME` 时 `AGENT_DESKTOP=0`；不要把 `NIRI_SOCKET=$PROD_NIRI_SOCKET` 塞进进程；开错桌面的窗口不会自动搬。
+  看 ue 窗口只抓单窗（scoped-shot / window_shot），不整屏 `grim`；`open-focused false` 已压 activation 请求。
 - **会话工具（2026-12-17 起）**：`dsh-scoped-input` 插件挂在 `all` / `task-exec` / `task-console-global` /
   `task-console-project`，提供 `desktop_list`、`window_list`、`window_info`、`window_shot`、`window_pin`、
   `window_unpin`、`seat_input`；默认操作本会话的 agent 桌面，`desktop:"prod"` 显式才碰生产；不暴露剪贴板/前台/杀应用。
