@@ -386,6 +386,9 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     wtMergeBtn: '合入主干并清理分支/worktree', wtCleanBadge: '无冲突可安全合入', wtConflictBadge: '检测到冲突',
     readerFontLabel: '阅读字号',
     pauseSourceUser: '人工暂停', pauseSourceManager: '主控暂缓', pauseSourceEngine: '安全门/引擎暂停',
+    autoPausedBanner: '有 {n} 个任务被自动暂停，等待你确认是否恢复', autoPausedView: '查看暂停任务',
+    autoPausedTag: '自动暂停', pauseReasonLabel: '暂停原因', pauseSourceLabel: '暂停来源',
+    pauseSourceUnknown: '自动暂停（旧记录）',
     stuckTitle: '重大卡死阻断告警',
     alertCenterTitle: '任务台提醒', alertUrgent: '紧急', alertAttention: '关注', alertInfo: '提示',
     alertUnreadUnit: '项待处理', alertAck: '知道了', alertAckAll: '全部已读', alertSnooze: '稍后 30 分',
@@ -510,6 +513,9 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     wtMergeBtn: 'Merge & Cleanup Branch/Worktree', wtCleanBadge: 'Clean merge', wtConflictBadge: 'Conflicts detected',
     readerFontLabel: 'Reader Font',
     pauseSourceUser: 'Paused by user', pauseSourceManager: 'Paused by owner', pauseSourceEngine: 'Paused by safety gate/engine',
+    autoPausedBanner: '{n} task(s) auto-paused; confirm whether to resume', autoPausedView: 'View paused tasks',
+    autoPausedTag: 'Auto-paused', pauseReasonLabel: 'Pause reason', pauseSourceLabel: 'Paused by',
+    pauseSourceUnknown: 'Auto-paused (legacy record)',
     stuckTitle: 'Blocking Stuck Alert',
     alertCenterTitle: 'Task Alerts', alertUrgent: 'Urgent', alertAttention: 'Attention', alertInfo: 'Info',
     alertUnreadUnit: 'pending', alertAck: 'Got it', alertAckAll: 'Ack all', alertSnooze: 'Snooze 30m',
@@ -527,6 +533,18 @@ export function lookupTranslation(locale: LocaleId, key: string): string {
 }
 export function statusLabel(t: Translate, status: Status): string {
   return t(`status${status.charAt(0).toUpperCase()}${status.slice(1)}`)
+}
+
+/// A paused task needs the user's decision when it was not manually paused by them.
+/// Legacy rows have no pauseSource: treat a persisted pauseReason (other than the old
+/// manual placeholder) as an automatic pause so the notice still reaches the user.
+export function isAutoPausedTask(task: TaskRecord): boolean {
+  if (task.status !== 'paused') return false
+  if (task.pauseSource === 'user') return false
+  if (task.pauseSource === 'manager' || task.pauseSource === 'engine') return true
+  const reason = (task.pauseReason ?? '').trim()
+  if (!reason) return false
+  return reason !== '用户手动暂停'
 }
 
 // --- Sidebar Session Classification & Done Persistence (dsh-sidebar-taskbar parity) ---

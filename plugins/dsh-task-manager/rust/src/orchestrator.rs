@@ -22,11 +22,11 @@ use crate::models::{
     GLOBAL_MANAGER_PRESET, GateDecision, GateVerdict, GoalNode, MAX_ACCEPTANCE_ROUNDS,
     MAX_AUTO_RETRIES, MAX_CONCURRENT_PER_PROJECT, MAX_TEST_ROUNDS, MAX_VERDICT_NUDGES,
     ManagerEntry, ManualAcceptanceGuide, ModelAttempt, ModelCatalogEntry, ModelRoutingConfig,
-    OrchestratorError, PROJECT_MANAGER_PRESET, ProjectGraph, QuestionAnswer, ReadingItem, Result,
-    RunMode, SidebarDoneState, StateSnapshot, Status, TaskAttachment, TaskPhase, TaskQuestion,
-    TaskRecord, TaskReport, ToolRole, auto_title, merge_task_attachments, normalize_routing_config,
-    now_ms, split_model_route, strip_done_title_suffix, summarize_projects, validate_session_ids,
-    validate_task_attachments,
+    OrchestratorError, PROJECT_MANAGER_PRESET, PauseSource, ProjectGraph, QuestionAnswer,
+    ReadingItem, Result, RunMode, SidebarDoneState, StateSnapshot, Status, TaskAttachment,
+    TaskPhase, TaskQuestion, TaskRecord, TaskReport, ToolRole, auto_title, merge_task_attachments,
+    normalize_routing_config, now_ms, split_model_route, strip_done_title_suffix,
+    summarize_projects, validate_session_ids, validate_task_attachments,
 };
 use crate::models::{
     AutoDecision, LastStructureReview, Priority, SafetyGateLevel, StructureDiagnostics,
@@ -995,18 +995,29 @@ impl TaskManagerEngine {
             && !active_turns.is_empty()
         {
             let active_set: HashSet<&str> = active_turns.iter().map(String::as_str).collect();
-            let mut healed_sids: Vec<String> = Vec::new();
+            let mut started_by_sid: BTreeMap<String, i64> = BTreeMap::new();
+            for sid in &active_turns {
+                let started = self
+                    .store
+                    .get_turn_started_at(sid)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                started_by_sid.insert(sid.clone(), started);
+            }
+            let mut healed_sids: Vec<(String, i64)> = Vec::new();
             for t in &tasks {
                 if let Some(sid) = t.exec_session_id.as_deref()
                     && active_set.contains(sid)
-                    && Self::should_reopen_on_active_turn(t)
+                    && let Some(&started) = started_by_sid.get(sid)
+                    && Self::should_reopen_on_active_turn(t, started)
                 {
-                    healed_sids.push(sid.to_string());
+                    healed_sids.push((sid.to_string(), started));
                 }
             }
             if !healed_sids.is_empty() {
-                for sid in healed_sids {
-                    self.reopen_tasks_for_active_session(&sid);
+                for (sid, started) in healed_sids {
+                    self.reopen_tasks_for_active_session(&sid, started);
                 }
                 tasks = self.store.list_tasks()?;
             }
@@ -2218,7 +2229,7 @@ impl TaskManagerEngine {
                 .await?;
             let updated = self.store.mutate_task(&task.id, |t| {
                 t.status = Status::Running;
-                t.pause_reason = None;
+                t.clear_pause();
                 t.acknowledged = false;
                 t.title = strip_done_title_suffix(&t.title);
                 Ok(())
@@ -2351,6 +2362,7 @@ impl TaskManagerEngine {
         let updated = self.store.mutate_task(&task.id, |t| {
             t.status = Status::Running;
             t.phase = TaskPhase::Dev;
+            t.clear_pause();
             t.run_mode = run_mode;
             t.directory = exec_dir;
             t.worktree_branch = wt_branch;
@@ -2532,14 +2544,14 @@ impl TaskManagerEngine {
                                 | Status::Queued
                         ) {
                             t.status = Status::Running;
-                            t.pause_reason = None;
+                            t.clear_pause();
                             t.test_nudge_count = 0;
                             t.acknowledged = false;
                             t.title = strip_done_title_suffix(&t.title);
                             reopened_from_done = was_done;
                         }
                     } else if t.status == Status::Waiting {
-                        t.pause_reason = None;
+                        t.clear_pause();
                         t.status = Status::Queued;
                         t.title = strip_done_title_suffix(&t.title);
                     }
@@ -2756,7 +2768,7 @@ impl TaskManagerEngine {
             if force_new_session {
                 t.auto_retries = 0;
             }
-            t.pause_reason = None;
+            t.clear_pause();
             t.acknowledged = false;
             t.pending_acceptance_feedback = fb_owned.clone();
             t.title = strip_done_title_suffix(&t.title);
@@ -2916,7 +2928,7 @@ impl TaskManagerEngine {
                         }
                         t.test_nudge_count = 0;
                         t.pending_acceptance_feedback = None;
-                        t.pause_reason = None;
+                        t.clear_pause();
                         t.acknowledged = false;
                         t.title = strip_done_title_suffix(&t.title);
                         Ok(())
@@ -2944,11 +2956,10 @@ impl TaskManagerEngine {
                     let report_clone = report.clone();
                     let updated = self.store.mutate_task(tid, |t| {
                         t.push_report(report_clone);
-                        t.status = Status::Paused;
+                        t.mark_paused(reason.clone(), PauseSource::Engine);
                         t.phase = TaskPhase::Testing;
                         t.test_nudge_count = 0;
                         t.pending_acceptance_feedback = None;
-                        t.pause_reason = Some(reason.clone());
                         t.acknowledged = false;
                         t.questions.push(TaskQuestion {
                             id: uuid::Uuid::new_v4().to_string(),
@@ -2963,6 +2974,7 @@ impl TaskManagerEngine {
                         });
                         Ok(())
                     })?;
+                    notify_user_auto_paused(&updated);
                     let msg = format!(
                         "测试打回触发熔断上限（{} 轮），任务 {} 已暂停并挂阻塞问题等待人工介入。",
                         MAX_TEST_ROUNDS, updated.id
@@ -3024,7 +3036,7 @@ impl TaskManagerEngine {
                         t.test_round = next_round;
                         t.test_nudge_count = 0;
                         t.pending_acceptance_feedback = None;
-                        t.pause_reason = None;
+                        t.clear_pause();
                         t.acknowledged = false;
                         t.escalation_index = next_idx;
                         if let Some(ref m) = escalated_route {
@@ -3056,7 +3068,7 @@ impl TaskManagerEngine {
                     t.push_report(report_clone);
                     t.status = Status::Running;
                     t.acknowledged = false;
-                    t.pause_reason = None;
+                    t.clear_pause();
                     t.title = strip_done_title_suffix(&t.title);
                     Ok(())
                 })?;
@@ -3084,7 +3096,7 @@ impl TaskManagerEngine {
                     t.title = strip_done_title_suffix(&t.title);
                     if status == Status::Done {
                         t.phase = TaskPhase::Done;
-                        t.pause_reason = None;
+                        t.clear_pause();
                     }
                     Ok(())
                 })?;
@@ -3197,7 +3209,7 @@ impl TaskManagerEngine {
                     t.status = Status::Done;
                     t.phase = TaskPhase::Done;
                     t.acknowledged = true;
-                    t.pause_reason = None;
+                    t.clear_pause();
                     Ok(())
                 })?;
                 self.clear_sidebar_shown(updated.exec_session_id.as_deref());
@@ -3220,7 +3232,7 @@ impl TaskManagerEngine {
                 self.store.mutate_task(tid, |t| {
                     t.test_round = t.test_round.saturating_sub(1);
                     t.test_nudge_count = 0;
-                    t.pause_reason = None;
+                    t.clear_pause();
                     for q in &mut t.questions {
                         if q.blocking && q.answer.is_none() {
                             q.answer = Some(QuestionAnswer {
@@ -3260,7 +3272,7 @@ impl TaskManagerEngine {
                     t.skip_test = true;
                     t.status = Status::Done;
                     t.phase = TaskPhase::Done;
-                    t.pause_reason = None;
+                    t.clear_pause();
                     t.acknowledged = false;
                     t.test_nudge_count = 0;
                     for q in &mut t.questions {
@@ -3294,11 +3306,11 @@ impl TaskManagerEngine {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
                 let updated = self.store.mutate_task(tid, |t| {
-                    t.status = Status::Paused;
+                    t.mark_paused(
+                        reason_text.unwrap_or_else(|| "用户手动暂停".into()),
+                        PauseSource::User,
+                    );
                     t.workflow_stage = Some(crate::models::TaskWorkflowStage::Paused);
-                    t.pause_reason = reason_text.or_else(|| Some("用户手动暂停".into()));
-                    t.pause_source = Some(crate::models::PauseSource::User);
-                    t.paused_at = Some(now_ms());
                     Ok(())
                 })?;
                 Ok(StatusActionResult {
@@ -3353,7 +3365,7 @@ impl TaskManagerEngine {
                             if t.status == Status::Paused {
                                 t.status = Status::Done;
                             }
-                            t.pause_reason = None;
+                            t.clear_pause();
                             Ok(())
                         })?;
                         drop(_task_guard);
@@ -3462,7 +3474,7 @@ impl TaskManagerEngine {
                         t.test_round = 0;
                         t.test_nudge_count = 0;
                         t.acknowledged = false;
-                        t.pause_reason = None;
+                        t.clear_pause();
                         t.escalation_index = next_idx;
                         if let Some(ref m) = escalated_route {
                             t.model = Some(m.clone());
@@ -3800,6 +3812,7 @@ impl TaskManagerEngine {
         let project_root = git::git_root_of(Path::new(&dir)).await;
         let stamp = now_ms();
 
+        let mut auto_paused_ids: Vec<String> = Vec::new();
         let (
             saved_graph,
             saved_tasks,
@@ -4337,6 +4350,23 @@ impl TaskManagerEngine {
                     }
                 }
             }
+            // Manager pauses are automatic pauses: they must explain themselves
+            // and are surfaced to the user instead of silently stopping work.
+            for t_in in &input.upsert_tasks {
+                if t_in.paused == Some(true) {
+                    let has_reason = t_in
+                        .pause_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    if !has_reason {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidInput,
+                            "自动暂停必须提供明确的 pauseReason（写清暂停原因与恢复条件），系统会把它展示给用户确认；能用依赖表达阻塞请改用 dependsOn，需要用户决策请改用 task_question。",
+                        ));
+                    }
+                }
+            }
 
             // 7. Upsert tasks（只允许对未开始任务改依赖/目标/暂停/模型；已开始任务整批拒绝）
             for t_in in input.upsert_tasks {
@@ -4429,12 +4459,25 @@ impl TaskManagerEngine {
                                     ),
                                 ));
                             }
-                            existing.status = Status::Paused;
-                            existing.pause_reason = t_in
+                            let was_paused = existing.status == Status::Paused;
+                            let reason = t_in
                                 .pause_reason
                                 .clone()
                                 .and_then(trim_opt)
-                                .or_else(|| Some("项目管理器重构暂缓".into()));
+                                .unwrap_or_else(|| {
+                                    if was_paused {
+                                        existing
+                                            .pause_reason
+                                            .clone()
+                                            .unwrap_or_else(|| "项目管理器重构暂缓".into())
+                                    } else {
+                                        "项目管理器重构暂缓".into()
+                                    }
+                                });
+                            existing.mark_paused(reason, PauseSource::Manager);
+                            if !was_paused {
+                                auto_paused_ids.push(existing.id.clone());
+                            }
                         } else if existing.status == Status::Paused {
                             if existing.exec_session_id.is_some() {
                                 return Err(OrchestratorError::new(
@@ -4444,7 +4487,7 @@ impl TaskManagerEngine {
                                     ),
                                 ));
                             }
-                            existing.pause_reason = None;
+                            existing.clear_pause();
                             existing.status = Status::Queued;
                         }
                     }
@@ -4475,6 +4518,9 @@ impl TaskManagerEngine {
                     };
                     let is_paused = t_in.paused.unwrap_or(false);
                     let model = t_in.model.as_deref().and_then(Self::canonical_model_route);
+                    if is_paused {
+                        auto_paused_ids.push(tid.clone());
+                    }
                     proj_tasks.insert(
                         tid.clone(),
                         TaskRecord {
@@ -4522,6 +4568,12 @@ impl TaskManagerEngine {
                             } else {
                                 None
                             },
+                            pause_source: if is_paused {
+                                Some(PauseSource::Manager)
+                            } else {
+                                None
+                            },
+                            paused_at: if is_paused { Some(stamp) } else { None },
                             model,
                             escalation_index: 0,
                             model_history: Vec::new(),
@@ -4893,6 +4945,11 @@ impl TaskManagerEngine {
             )
         };
 
+        for tid in &auto_paused_ids {
+            if let Ok(Some(task)) = self.store.get_task(tid) {
+                notify_user_auto_paused(&task);
+            }
+        }
         let auto_started = if input.auto_start.unwrap_or(true) {
             self.schedule_ready_tasks(&project_root).await
         } else {
@@ -5644,9 +5701,11 @@ impl TaskManagerEngine {
             } => {
                 for (tid, reason) in task_ids {
                     let _task_guard = self.task_locks.lock(&tid).await;
-                    let _ = self.store.mutate_task(&tid, |t| {
-                        t.status = Status::Paused;
-                        t.pause_reason = Some(format!("验收圈「{gate_title}」外环打回达到上限（{MAX_ACCEPTANCE_ROUNDS} 轮），等待人工介入"));
+                    if let Ok(updated) = self.store.mutate_task(&tid, |t| {
+                        t.mark_paused(
+                            format!("验收圈「{gate_title}」外环打回达到上限（{MAX_ACCEPTANCE_ROUNDS} 轮），等待人工介入"),
+                            PauseSource::Engine,
+                        );
                         t.acknowledged = false;
                         t.questions.push(TaskQuestion {
                             id: uuid::Uuid::new_v4().to_string(),
@@ -5657,7 +5716,9 @@ impl TaskManagerEngine {
                             answer: None,
                         });
                         Ok(())
-                    });
+                    }) {
+                        notify_user_auto_paused(&updated);
+                    }
                 }
                 Ok(AcceptanceSubmitResult {
                     gate_id: gate_id.to_string(),
@@ -5684,7 +5745,7 @@ impl TaskManagerEngine {
                     let _ = self.store.mutate_task(&tid, |t| {
                         t.test_round = 0;
                         t.test_nudge_count = 0;
-                        t.pause_reason = None;
+                        t.clear_pause();
                         t.acknowledged = false;
                         Ok(())
                     });
@@ -5875,15 +5936,17 @@ impl TaskManagerEngine {
                                 .map(ToString::to_string)
                                 .or_else(|| Some("目标已暂停".into()));
                             let _ = self.store.mutate_task(&t.id, |rec| {
-                                rec.status = Status::Paused;
-                                rec.pause_reason = reason;
+                                rec.mark_paused(
+                                    reason.unwrap_or_else(|| "目标已暂停".into()),
+                                    PauseSource::User,
+                                );
                                 Ok(())
                             });
                         } else if matches!(action, "resume" | "start-goal")
                             && t.status == Status::Paused
                         {
                             let _ = self.store.mutate_task(&t.id, |rec| {
-                                rec.pause_reason = None;
+                                rec.clear_pause();
                                 rec.status = if rec.exec_session_id.is_some() {
                                     Status::Running
                                 } else {
@@ -6185,7 +6248,7 @@ impl TaskManagerEngine {
                             t.test_round = 0;
                             t.test_nudge_count = 0;
                             t.acknowledged = false;
-                            t.pause_reason = None;
+                            t.clear_pause();
                             t.escalation_index = next_idx;
                             if let Some(ref m) = escalated_model {
                                 t.model = Some(m.clone());
@@ -6390,7 +6453,7 @@ impl TaskManagerEngine {
             let _ = self.store.mutate_task(&t.id, |rec| {
                 if rec.status == Status::Paused && rec.phase == TaskPhase::Done {
                     rec.status = Status::Done;
-                    rec.pause_reason = None;
+                    rec.clear_pause();
                     for q in &mut rec.questions {
                         if q.answer.is_none()
                             && (q.text.starts_with("[验收外环熔断]")
@@ -6962,9 +7025,11 @@ impl TaskManagerEngine {
                             .map(|tk| tk.id)
                     {
                         let _tg = self.task_locks.lock(&tid).await;
-                        let _ = self.store.mutate_task(&tid, |rec| {
-                            rec.status = Status::Paused;
-                            rec.pause_reason = Some(format!("验收圈「{gate_title}」在最高档模型重试上限后仍失败，等待人工介入"));
+                        if let Ok(updated) = self.store.mutate_task(&tid, |rec| {
+                            rec.mark_paused(
+                                format!("验收圈「{gate_title}」在最高档模型重试上限后仍失败，等待人工介入"),
+                                PauseSource::Engine,
+                            );
                             rec.acknowledged = false;
                             rec.questions.push(TaskQuestion {
                                 id: uuid::Uuid::new_v4().to_string(),
@@ -6975,7 +7040,9 @@ impl TaskManagerEngine {
                                 answer: None,
                             });
                             Ok(())
-                        });
+                        }) {
+                            notify_user_auto_paused(&updated);
+                        }
                     }
                     failed += 1;
                 }
@@ -7218,7 +7285,13 @@ impl TaskManagerEngine {
             EventDecision::Kept => {
                 self.clear_session_error(sid);
                 self.store.track_turn(sid)?;
-                self.reopen_tasks_for_active_session(sid);
+                let started = self
+                    .store
+                    .get_turn_started_at(sid)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(now_ms);
+                self.reopen_tasks_for_active_session(sid, started);
             }
             EventDecision::Dropped => {
                 let started_at = self
@@ -7320,9 +7393,11 @@ impl TaskManagerEngine {
                         })
                         .await;
                 } else {
-                    let _ = self.store.mutate_task(&fresh.id, |rec| {
-                        rec.status = Status::Paused;
-                        rec.pause_reason = Some("测试会话结束回复但未提交正式裁决（pass/reject），已暂停等待人工处理".into());
+                    if let Ok(updated) = self.store.mutate_task(&fresh.id, |rec| {
+                        rec.mark_paused(
+                            "测试会话结束回复但未提交正式裁决（pass/reject），已暂停等待人工处理",
+                            PauseSource::Engine,
+                        );
                         rec.acknowledged = false;
                         rec.questions.push(TaskQuestion {
                             id: uuid::Uuid::new_v4().to_string(),
@@ -7333,7 +7408,9 @@ impl TaskManagerEngine {
                             answer: None,
                         });
                         Ok(())
-                    });
+                    }) {
+                        notify_user_auto_paused(&updated);
+                    }
                 }
             }
         }
@@ -7550,17 +7627,25 @@ impl TaskManagerEngine {
         }
     }
 
-    fn should_reopen_on_active_turn(task: &TaskRecord) -> bool {
+    fn should_reopen_on_active_turn(task: &TaskRecord, turn_started_at: i64) -> bool {
         if task.locked_done {
             return false;
         }
-        matches!(
-            task.status,
-            Status::Done | Status::Failed | Status::Paused | Status::Queued
-        ) || (task.status == Status::Waiting && !task.has_open_questions())
+        // Pausing is an explicit user/manager/engine decision: a live session or a /state
+        // poll must never quietly flip a paused task back to running.
+        if task.status == Status::Paused {
+            return false;
+        }
+        // Only heal a stale terminal/queued status predating the active turn; a task
+        // finished during the turn must stay done or reconcile reopens it forever.
+        if task.updated_at > turn_started_at {
+            return false;
+        }
+        matches!(task.status, Status::Done | Status::Failed | Status::Queued)
+            || (task.status == Status::Waiting && !task.has_open_questions())
     }
 
-    fn reopen_tasks_for_active_session(&self, session_id: &str) {
+    fn reopen_tasks_for_active_session(&self, session_id: &str, turn_started_at: i64) {
         let Ok(tasks) = self.store.list_tasks() else {
             return;
         };
@@ -7570,12 +7655,12 @@ impl TaskManagerEngine {
             let matches_test =
                 t.phase == TaskPhase::Testing && t.test_session_id.as_deref() == Some(session_id);
             if (matches_exec || matches_test)
-                && Self::should_reopen_on_active_turn(&t)
+                && Self::should_reopen_on_active_turn(&t, turn_started_at)
                 && self
                     .store
                     .mutate_task(&t.id, |rec| {
                         rec.status = Status::Running;
-                        rec.pause_reason = None;
+                        rec.clear_pause();
                         rec.test_nudge_count = 0;
                         rec.acknowledged = false;
                         rec.title = strip_done_title_suffix(&rec.title);
@@ -7624,7 +7709,7 @@ impl TaskManagerEngine {
                 if had_prior_report && rec.skip_test && !rec.has_open_questions() {
                     rec.status = Status::Done;
                     rec.phase = TaskPhase::Done;
-                    rec.pause_reason = None;
+                    rec.clear_pause();
                 }
                 Ok(())
             });
@@ -7670,6 +7755,46 @@ impl TaskManagerEngine {
         resume::live_agent_needs_resume(status)
     }
 }
+
+/// Best-effort desktop notification for an automatic pause. The task panel always shows
+/// the pause reason banner; this is an extra push so the user does not miss it.
+pub(crate) fn notify_user_auto_paused(task: &TaskRecord) {
+    if task.status == Status::Paused {
+        notify_user_auto_paused_platform(task);
+    }
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn notify_user_auto_paused_platform(task: &TaskRecord) {
+    if std::env::var_os("DSH_TASK_MANAGER_NO_DESKTOP_NOTIFY").is_some() {
+        return;
+    }
+    let reason = task.pause_reason.as_deref().unwrap_or("未提供原因");
+    let source = match task.pause_source {
+        Some(PauseSource::Manager) => "项目管理器",
+        Some(PauseSource::Engine) => "系统",
+        _ => "系统",
+    };
+    let title = format!("任务被{source}自动暂停：{}", task.title);
+    let body = format!(
+        "{reason}\n项目：{}\n打开任务台可查看原因并恢复。",
+        task.project
+    );
+    let _ = std::process::Command::new("notify-send")
+        .arg("-a")
+        .arg("dsh-task-manager")
+        .arg("-u")
+        .arg("normal")
+        .arg(&title)
+        .arg(&body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(not(all(target_os = "linux", not(test))))]
+fn notify_user_auto_paused_platform(_task: &TaskRecord) {}
 
 fn trim_opt(raw: String) -> Option<String> {
     let t = raw.trim();
@@ -11132,6 +11257,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tripped.task.status, Status::Paused);
+        assert_eq!(tripped.task.pause_source, Some(PauseSource::Engine));
+        assert!(
+            tripped
+                .task
+                .pause_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("熔断上限")),
+            "engine circuit breaker must persist an explicit reason: {:?}",
+            tripped.task.pause_reason
+        );
         assert!(tripped.task.has_open_blocking_questions());
 
         // Escape hatch `continue_test` grants one fresh round and wakes Test.
@@ -11141,6 +11276,8 @@ mod tests {
             .unwrap();
         let t_cont = cont.task.unwrap();
         assert_eq!(t_cont.status, Status::Running);
+        assert_eq!(t_cont.pause_source, None);
+        assert_eq!(t_cont.pause_reason, None);
         assert_eq!(t_cont.phase, TaskPhase::Testing);
         assert!(!t_cont.has_open_blocking_questions());
 
@@ -11455,6 +11592,17 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .has_open_blocking_questions()
+        );
+        let blocked_task = engine.store.get_task(&tid).unwrap().unwrap();
+        assert_eq!(blocked_task.status, Status::Paused);
+        assert_eq!(blocked_task.pause_source, Some(PauseSource::Engine));
+        assert!(
+            blocked_task
+                .pause_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("外环打回达到上限")),
+            "acceptance outer-loop breaker must persist an explicit reason: {:?}",
+            blocked_task.pause_reason
         );
 
         // Escape hatch `rerun_acceptance` resumes acceptance, then `pass` with full guide notifies PM (NOT Dev)!
@@ -11781,6 +11929,15 @@ mod tests {
             .unwrap();
         let after2 = engine.store.get_task(&t.id).unwrap().unwrap();
         assert_eq!(after2.status, Status::Paused);
+        assert_eq!(after2.pause_source, Some(PauseSource::Engine));
+        assert!(
+            after2
+                .pause_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("未提交正式裁决")),
+            "missing verdict pause must persist its reason: {:?}",
+            after2.pause_reason
+        );
         assert!(after2.has_open_blocking_questions());
 
         // Now skip_test to enter Acceptance Session, then test zero-silent-pass on Acceptance too!
@@ -11788,6 +11945,9 @@ mod tests {
             .update_status(&t.id, "skip_test", None)
             .await
             .unwrap();
+        let skipped = engine.load_task(&t.id).unwrap();
+        assert_eq!(skipped.pause_source, None);
+        assert_eq!(skipped.pause_reason, None);
         let g = engine.store.get_graph(&proj).unwrap().unwrap();
         let acc_sid = g.gates[0].acceptance_session_id.clone().unwrap();
         bridge.delivered.lock().unwrap().clear();
@@ -12036,6 +12196,17 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .has_open_blocking_questions()
+        );
+        let top_task = engine.store.get_task(&t.id).unwrap().unwrap();
+        assert_eq!(top_task.status, Status::Paused);
+        assert_eq!(top_task.pause_source, Some(PauseSource::Engine));
+        assert!(
+            top_task
+                .pause_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("最高档模型重试上限")),
+            "ladder-top block must persist an explicit reason: {:?}",
+            top_task.pause_reason
         );
     }
 
@@ -12290,8 +12461,16 @@ mod tests {
                         .await
                         .unwrap();
                     let res = engine.load_task(&t.id).unwrap();
-                    assert_eq!(res.status, Status::Running);
-                    assert_eq!(res.test_nudge_count, 0);
+                    assert_eq!(
+                        res.status,
+                        Status::Paused,
+                        "turn/start 不得静默解除自动暂停"
+                    );
+                    assert_eq!(res.test_nudge_count, 1);
+                    assert_eq!(
+                        res.pause_reason.as_deref(),
+                        Some("测试会话结束回复但未提交正式裁决（pass/reject），已暂停等待人工处理")
+                    );
                 }
             }
             let _ = bridge.delivered.lock().unwrap().len();
@@ -12398,6 +12577,421 @@ mod tests {
         let delivered = bridge.delivered.lock().unwrap();
         assert_eq!(delivered.len(), 2);
         assert!(delivered.iter().any(|req| req.session_id == testing_sid));
+    }
+
+    #[tokio::test]
+    async fn state_snapshot_keeps_report_done_and_paused_untouched() {
+        let (dir, _bridge, engine) = make_engine();
+        let proj = dir.path().join("reopen-race-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let t = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("盘点任务".into()),
+                    content: "检查磁盘".into(),
+                    project: proj_str,
+                    run_mode: None,
+                    needs_review: None,
+                    source: None,
+                    start_now: true,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    skip_test: Some(true),
+                    attachments: Vec::new(),
+                    skip_review: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let exec_sid = t.exec_session_id.clone().unwrap();
+        // The turn started first; task_report finishes the task inside that same turn.
+        engine
+            .record_session_event(&exec_sid, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        engine
+            .submit_report(&t.id, Status::Done, "完成", None, None, Some(&exec_sid))
+            .await
+            .unwrap();
+        let started = engine
+            .store
+            .get_turn_started_at(&exec_sid)
+            .unwrap()
+            .unwrap();
+        engine
+            .store
+            .mutate_task(&t.id, |rec| {
+                rec.updated_at = started + 1000;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            engine.store.get_task(&t.id).unwrap().unwrap().status,
+            Status::Done
+        );
+        let snap = engine.state_snapshot().await.unwrap();
+        let after_report = snap.tasks.iter().find(|x| x.id == t.id).unwrap();
+        assert_eq!(
+            after_report.status,
+            Status::Done,
+            "/state must not reopen a task that reported done after this turn started"
+        );
+
+        // A manager pause stays paused across /state and even a newer tracked turn.
+        engine
+            .store
+            .mutate_task(&t.id, |rec| {
+                rec.mark_paused("等待用户确认是否恢复", PauseSource::Manager);
+                Ok(())
+            })
+            .unwrap();
+        engine.store.track_turn(&exec_sid).unwrap();
+        let snap = engine.state_snapshot().await.unwrap();
+        let after_pause = snap.tasks.iter().find(|x| x.id == t.id).unwrap();
+        assert_eq!(after_pause.status, Status::Paused);
+        assert_eq!(
+            after_pause.pause_reason.as_deref(),
+            Some("等待用户确认是否恢复")
+        );
+        assert_eq!(after_pause.pause_source, Some(PauseSource::Manager));
+    }
+
+    #[tokio::test]
+    async fn manager_auto_pause_requires_reason_and_pause_source_is_attributed() {
+        let (dir, _bridge, engine) = make_engine();
+        let proj = dir.path().join("pause-source-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let input = |paused: bool, reason: Option<&str>| RefactorPlanInput {
+            project: proj_str.clone(),
+            upsert_tasks: vec![TaskUpsertInput {
+                id: Some("pt1".into()),
+                title: Some("审计任务".into()),
+                content: Some("检查项目的暂停任务".into()),
+                attachments: None,
+                goal_id: None,
+                batch: None,
+                depends_on: None,
+                run_mode: None,
+                needs_review: None,
+                paused: Some(paused),
+                pause_reason: reason.map(ToString::to_string),
+                model: None,
+                skip_test: Some(true),
+                ..Default::default()
+            }],
+            auto_start: Some(false),
+            ..Default::default()
+        };
+
+        let err = engine
+            .refactor_project_plan(input(true, None), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("pauseReason"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            engine.store.get_task("pt1").unwrap().is_none(),
+            "a rejected refactor must not create a task silently"
+        );
+
+        engine
+            .refactor_project_plan(input(true, Some("等管理员确认后再继续审计")), None)
+            .await
+            .unwrap();
+        let paused = engine.store.get_task("pt1").unwrap().unwrap();
+        assert_eq!(paused.status, Status::Paused);
+        assert_eq!(paused.pause_source, Some(PauseSource::Manager));
+        assert_eq!(
+            paused.pause_reason.as_deref(),
+            Some("等管理员确认后再继续审计")
+        );
+        let json = serde_json::to_value(&paused).unwrap();
+        assert_eq!(
+            json.get("pauseSource").and_then(Value::as_str),
+            Some("manager")
+        );
+
+        let resumed = engine
+            .update_status("pt1", "resume", None)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        assert_ne!(resumed.status, Status::Paused);
+        assert_eq!(resumed.pause_source, None);
+        assert_eq!(resumed.pause_reason, None);
+
+        let user_paused = engine
+            .update_status("pt1", "pause", Some("手动暂停核实数据"))
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(user_paused.status, Status::Paused);
+        assert_eq!(user_paused.pause_source, Some(PauseSource::User));
+        assert_eq!(
+            user_paused.pause_reason.as_deref(),
+            Some("手动暂停核实数据")
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_pause_on_existing_task_requires_reason_records_source_and_resume_clears() {
+        let (dir, _bridge, engine) = make_engine();
+        let proj = dir.path().join("pause-existing-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let input = |paused: Option<bool>, reason: Option<&str>| RefactorPlanInput {
+            project: proj_str.clone(),
+            upsert_tasks: vec![TaskUpsertInput {
+                id: Some("pt-existing".into()),
+                title: Some("既有任务".into()),
+                content: Some("检查既有任务的暂停迁移".into()),
+                attachments: None,
+                goal_id: None,
+                batch: None,
+                depends_on: None,
+                run_mode: None,
+                needs_review: None,
+                paused,
+                pause_reason: reason.map(ToString::to_string),
+                model: None,
+                skip_test: Some(true),
+                ..Default::default()
+            }],
+            auto_start: Some(false),
+            ..Default::default()
+        };
+
+        engine
+            .refactor_project_plan(input(Some(false), None), None)
+            .await
+            .unwrap();
+        let created = engine.store.get_task("pt-existing").unwrap().unwrap();
+        assert_eq!(created.status, Status::Queued);
+        assert_eq!(created.pause_source, None);
+        assert_eq!(created.pause_reason, None);
+
+        // Blank reason must be rejected before any mutation touches the existing task.
+        let err = engine
+            .refactor_project_plan(input(Some(true), Some("   ")), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("pauseReason"),
+            "unexpected error: {}",
+            err.message
+        );
+        let after_err = engine.store.get_task("pt-existing").unwrap().unwrap();
+        assert_eq!(after_err.status, Status::Queued);
+        assert_eq!(after_err.pause_source, None);
+        assert_eq!(after_err.pause_reason, None);
+
+        engine
+            .refactor_project_plan(
+                input(Some(true), Some("等待管理员确认磁盘清理范围后再继续")),
+                None,
+            )
+            .await
+            .unwrap();
+        let paused = engine.store.get_task("pt-existing").unwrap().unwrap();
+        assert_eq!(paused.status, Status::Paused);
+        assert_eq!(paused.pause_source, Some(PauseSource::Manager));
+        assert_eq!(
+            paused.pause_reason.as_deref(),
+            Some("等待管理员确认磁盘清理范围后再继续")
+        );
+
+        // Re-pausing with a newer explanation refreshes both reason and source.
+        engine
+            .refactor_project_plan(input(Some(true), Some("改成等用户恢复原任务后继续")), None)
+            .await
+            .unwrap();
+        let repaused = engine.store.get_task("pt-existing").unwrap().unwrap();
+        assert_eq!(repaused.status, Status::Paused);
+        assert_eq!(repaused.pause_source, Some(PauseSource::Manager));
+        assert_eq!(
+            repaused.pause_reason.as_deref(),
+            Some("改成等用户恢复原任务后继续")
+        );
+
+        // Explicit manager resume clears the pause metadata.
+        engine
+            .refactor_project_plan(input(Some(false), None), None)
+            .await
+            .unwrap();
+        let resumed = engine.store.get_task("pt-existing").unwrap().unwrap();
+        assert_eq!(resumed.status, Status::Queued);
+        assert_eq!(resumed.pause_source, None);
+        assert_eq!(resumed.pause_reason, None);
+    }
+
+    #[tokio::test]
+    async fn manager_upsert_paused_true_requires_reason_even_when_already_paused() {
+        let (dir, _bridge, engine) = make_engine();
+        let proj = dir.path().join("user-pause-keep-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let input = |paused: Option<bool>, reason: Option<&str>| RefactorPlanInput {
+            project: proj_str.clone(),
+            upsert_tasks: vec![TaskUpsertInput {
+                id: Some("pt-user".into()),
+                title: Some("人工暂停任务".into()),
+                content: Some("验证主控无权把人工暂停改判为自动暂停".into()),
+                attachments: None,
+                goal_id: None,
+                batch: None,
+                depends_on: None,
+                run_mode: None,
+                needs_review: None,
+                paused,
+                pause_reason: reason.map(ToString::to_string),
+                model: None,
+                skip_test: Some(true),
+                ..Default::default()
+            }],
+            auto_start: Some(false),
+            ..Default::default()
+        };
+
+        engine
+            .refactor_project_plan(input(Some(false), None), None)
+            .await
+            .unwrap();
+        let paused = engine
+            .update_status("pt-user", "pause", Some("手动暂停核实数据"))
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(paused.pause_source, Some(PauseSource::User));
+        let paused_at = paused.paused_at.unwrap();
+
+        // Re-listing an already paused task still demands an explicit reason, so a routine
+        // refactor can never silently reclassify a human's own pause.
+        let err = engine
+            .refactor_project_plan(input(Some(true), None), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("pauseReason"),
+            "unexpected: {}",
+            err.message
+        );
+        let after = engine.store.get_task("pt-user").unwrap().unwrap();
+        assert_eq!(after.status, Status::Paused);
+        assert_eq!(after.pause_source, Some(PauseSource::User));
+        assert_eq!(after.pause_reason.as_deref(), Some("手动暂停核实数据"));
+        assert_eq!(after.paused_at, Some(paused_at));
+
+        // With an explicit reason the manager's own pause decision is attributed to it.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        engine
+            .refactor_project_plan(
+                input(Some(true), Some("等用户确认磁盘清理范围后再继续")),
+                None,
+            )
+            .await
+            .unwrap();
+        let reattributed = engine.store.get_task("pt-user").unwrap().unwrap();
+        assert_eq!(reattributed.status, Status::Paused);
+        assert_eq!(reattributed.pause_source, Some(PauseSource::Manager));
+        assert_eq!(
+            reattributed.pause_reason.as_deref(),
+            Some("等用户确认磁盘清理范围后再继续")
+        );
+        assert!(reattributed.paused_at.unwrap() > paused_at);
+    }
+
+    #[tokio::test]
+    async fn state_snapshot_only_heals_statuses_predating_the_active_turn() {
+        let (dir, _bridge, engine) = make_engine();
+        let proj = dir.path().join("heal-guard-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let t = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("陈旧状态自愈".into()),
+                    content: "验证自愈只针对上一轮遗留状态".into(),
+                    project: proj_str,
+                    run_mode: None,
+                    needs_review: None,
+                    source: None,
+                    start_now: true,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    skip_test: Some(true),
+                    attachments: Vec::new(),
+                    skip_review: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let exec_sid = t.exec_session_id.clone().unwrap();
+
+        // 1. A Failed status left over from an earlier turn still heals on a fresh active turn.
+        engine
+            .store
+            .mutate_task(&t.id, |rec| {
+                rec.status = Status::Failed;
+                Ok(())
+            })
+            .unwrap();
+        engine
+            .record_session_event(&exec_sid, None, "turn/start", None, None)
+            .await
+            .unwrap();
+        let healed = engine
+            .state_snapshot()
+            .await
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|x| x.id == t.id)
+            .unwrap();
+        assert_eq!(
+            healed.status,
+            Status::Running,
+            "stale failed status must still heal once a fresh turn is active"
+        );
+
+        // 2. A Failed status produced inside the active turn must not be resurrected by /state.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        engine
+            .store
+            .mutate_task(&t.id, |rec| {
+                rec.status = Status::Failed;
+                Ok(())
+            })
+            .unwrap();
+        let after = engine
+            .state_snapshot()
+            .await
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|x| x.id == t.id)
+            .unwrap();
+        assert_eq!(
+            after.status,
+            Status::Failed,
+            "/state must not reopen a failure recorded inside the active turn"
+        );
     }
 
     #[tokio::test]

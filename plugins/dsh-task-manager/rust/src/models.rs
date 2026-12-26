@@ -616,6 +616,22 @@ pub struct TaskRecord {
 }
 
 impl TaskRecord {
+    /// Clear every pause field when a task leaves the paused state.
+    pub fn clear_pause(&mut self) {
+        self.pause_reason = None;
+        self.pause_source = None;
+        self.paused_at = None;
+    }
+
+    /// Mark a task paused and record who paused it, so the panel can tell an automatic
+    /// pause (manager/engine) from a pause the user clicked.
+    pub fn mark_paused(&mut self, reason: impl Into<String>, source: PauseSource) {
+        self.status = Status::Paused;
+        self.pause_reason = Some(reason.into());
+        self.pause_source = Some(source);
+        self.paused_at = Some(now_ms());
+    }
+
     pub fn has_open_questions(&self) -> bool {
         self.questions.iter().any(|q| q.answer.is_none())
     }

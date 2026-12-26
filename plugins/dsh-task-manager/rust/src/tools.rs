@@ -120,7 +120,7 @@ fn all_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_refactor".into(),
-            description: "自主重构项目编排图与任务清单：新增/更新/删除功能目标圆圈(goals)与中途/最终验收圈(gates)，合并重复任务(依赖并集)、拆分任务(splitTasks 并重连下游)、调整先后依赖与插队顺序(priority/order)、拆成多执行对话并自动拉起就绪任务；传 reviewSummary 记录结构审视留痕并放行待审视 hold（只允许调整未开始任务）。".into(),
+            description: "自主重构项目编排图与任务清单：新增/更新/删除功能目标圆圈(goals)与中途/最终验收圈(gates)，合并重复任务(依赖并集)、拆分任务(splitTasks 并重连下游)、调整先后依赖与插队顺序(priority/order)、拆成多执行对话并自动拉起就绪任务；传 reviewSummary 记录结构审视留痕并放行待审视 hold（只允许调整未开始任务）。自动暂停任务必须填写 pauseReason，系统会通知用户确认；能用依赖表达阻塞请用 dependsOn，需要用户决策请用 task_question。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -193,7 +193,7 @@ fn all_specs() -> Vec<ToolSpec> {
                     "removeGateIds": { "type": "array", "items": { "type": "string" } },
                     "upsertTasks": {
                         "type": "array",
-                        "description": "新增或更新的任务卡片列表（绑定 goalId、batch、dependsOn 或暂缓/恢复）",
+                        "description": "新增或更新的任务卡片列表（绑定 goalId、batch、dependsOn 或暂缓/恢复）；paused=true 时必须同时提供 pauseReason",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -206,7 +206,7 @@ fn all_specs() -> Vec<ToolSpec> {
                                 "runMode": { "type": "string", "enum": ["cwd", "worktree"] },
                                 "needsReview": { "type": "boolean" },
                                 "paused": { "type": "boolean" },
-                                "pauseReason": { "type": "string" },
+                                "pauseReason": { "type": "string", "description": "自动暂停的明确原因与恢复条件（paused=true 时必填，会展示并通知用户）" },
                                 "model": { "type": "string", "description": "可选执行模型路由（provider/model）；显式传入总会校验并生效" },
                                 "skipTest": { "type": "boolean", "description": "仅纯文档/配置任务传 true 跳过独立测试会话" },
                                 "priority": { "type": "string", "enum": ["p0", "p1", "p2", "p3"], "description": "排队优先级 P0 最高；未设的排在显式优先级之后" },
@@ -936,6 +936,11 @@ fn format_task_list_text(
             "\n- [{}] {} ({}){} — {}",
             t.status, t.title, t.id, goal_tag, t.project
         );
+        if t.status == Status::Paused
+            && let Some(reason) = t.pause_reason.as_deref()
+        {
+            let _ = write!(out, "（暂停原因：{reason}）");
+        }
         let attach_tag = if t.attachments.is_empty() {
             String::new()
         } else {
@@ -1850,5 +1855,81 @@ mod tests {
         let upsert_props = &props["upsertTasks"]["items"]["properties"];
         assert!(upsert_props["priority"].is_object());
         assert!(upsert_props["order"].is_object());
+    }
+
+    #[tokio::test]
+    async fn task_refactor_rejects_reasonless_auto_pause_and_task_list_shows_its_reason() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("state")).unwrap());
+        let engine = TaskManagerEngine::new(
+            store,
+            Arc::new(DummyBridge(AtomicUsize::new(0))),
+            EngineConfig {
+                process_cwd: tmp.path().to_path_buf(),
+                home_dir: None,
+            },
+        );
+        let proj = tmp.path().join("demo").to_string_lossy().to_string();
+
+        // The manager tool itself rejects a pause with no explanation.
+        let err = call(
+            &engine,
+            "task_refactor",
+            json!({
+                "project": proj,
+                "autoStart": false,
+                "upsertTasks": [{ "id": "t-silent", "title": "静默暂停", "content": "等确认", "paused": true }]
+            }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("pauseReason"),
+            "unexpected: {}",
+            err.message
+        );
+
+        let paused = call(
+            &engine,
+            "task_refactor",
+            json!({
+                "project": proj,
+                "autoStart": false,
+                "upsertTasks": [{
+                    "id": "t-paused",
+                    "title": "等用户拍板",
+                    "content": "等确认",
+                    "paused": true,
+                    "pauseReason": "等用户确认是否恢复盘点任务"
+                }]
+            }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        assert_eq!(paused.data["tasks"][0]["pauseSource"], "manager");
+
+        let listed = call(
+            &engine,
+            "task_list",
+            json!({ "project": proj, "status": "paused" }),
+            None,
+            ToolRole::Project,
+        )
+        .await
+        .unwrap();
+        let text = listed.data["text"].as_str().unwrap();
+        assert!(
+            text.contains("（暂停原因：等用户确认是否恢复盘点任务）"),
+            "task_list text must surface the pause reason: {text}"
+        );
+        assert!(
+            !text.contains("t-silent"),
+            "a rejected reasonless pause must leave no task behind: {text}"
+        );
     }
 }

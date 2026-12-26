@@ -1232,6 +1232,68 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     expect(container.querySelector('button[data-action="resume-all-paused"]')).toBeNull()
   })
 
+  it('surfaces auto-paused tasks via banner, card subtitle and detail section, and jumps to the paused filter', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const tasks: TaskRecord[] = [
+      makeTask({ id: 't-engine', title: '引擎自动暂停', status: 'paused', pauseSource: 'engine', pauseReason: '测试会话未提交裁决', updatedAt: 400 }),
+      makeTask({ id: 't-manager', title: '管理自动暂停', status: 'paused', pauseSource: 'manager', pauseReason: '盘点成果已交付两轮', updatedAt: 390 }),
+      makeTask({ id: 't-legacy', title: '旧记录暂停', status: 'paused', pauseReason: '验收外环打回达到上限', updatedAt: 380 }),
+      makeTask({ id: 't-manual', title: '手动暂停任务', status: 'paused', pauseSource: 'user', pauseReason: '用户手动暂停', updatedAt: 370 }),
+      makeTask({ id: 't-bare', title: '旧版无因暂停', status: 'paused', updatedAt: 360 }),
+    ]
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (input: unknown) => {
+      const url = String(input)
+      if (url.endsWith('/state')) return jsonResp({ tasks, projects: [], console: { projects: {} }, graphs: [] })
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/demo', workspaces: [] })
+      return jsonResp({}, 404)
+    })
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+
+    const banner = container.querySelector('[data-auto-paused-banner="true"]')
+    expect(banner).not.toBeNull()
+    expect(banner?.textContent).toContain('有 3 个任务被自动暂停，等待你确认是否恢复')
+    expect(banner?.textContent).toContain('引擎自动暂停、管理自动暂停…')
+
+    expect(container.querySelector('[data-task-id="t-engine"] [data-pause-reason]')?.textContent).toBe('安全门/引擎暂停：测试会话未提交裁决')
+    expect(container.querySelector('[data-task-id="t-manager"] [data-pause-reason]')?.textContent).toBe('主控暂缓：盘点成果已交付两轮')
+    expect(container.querySelector('[data-task-id="t-legacy"] [data-pause-reason]')?.textContent).toBe('自动暂停（旧记录）：验收外环打回达到上限')
+    expect(container.querySelector('[data-task-id="t-manual"] [data-pause-reason]')?.textContent).toBe('人工暂停：用户手动暂停')
+    expect(container.querySelector('[data-task-id="t-bare"] [data-pause-reason]')?.textContent).toBe('人工暂停')
+
+    await clickNode(container.querySelector('[data-view-auto-paused="true"]')!)
+    expect(container.querySelector('button[data-filter-tab="paused"]')?.getAttribute('aria-selected')).toBe('true')
+    const detail = container.querySelector('[data-pause-reason-section="true"]')
+    expect(detail).not.toBeNull()
+    expect(detail?.textContent).toContain('测试会话未提交裁决')
+    expect(detail?.textContent).toContain('暂停来源: 安全门/引擎暂停')
+  })
+
+  it('keeps manual pauses quiet in the auto-pause banner', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const tasks: TaskRecord[] = [
+      makeTask({ id: 't-manual', title: '手动暂停任务', status: 'paused', pauseSource: 'user', pauseReason: '临时停一下', updatedAt: 400 }),
+    ]
+    ;(globalThis as Record<string, unknown>).fetch = vi.fn(async (input: unknown) => {
+      const url = String(input)
+      if (url.endsWith('/state')) return jsonResp({ tasks, projects: [], console: { projects: {} }, graphs: [] })
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/demo', workspaces: [] })
+      return jsonResp({}, 404)
+    })
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    expect(container.querySelector('[data-auto-paused-banner="true"]')).toBeNull()
+    expect(container.querySelector('[data-task-id="t-manual"] [data-pause-reason]')?.textContent).toBe('人工暂停：临时停一下')
+  })
+
   it('renders a one-click retry-all control for failed tasks and posts it with the current project filter', async () => {
     const env = installDomEnv(); cleanups.push(env.restore)
     const retryCalls: Array<Record<string, unknown>> = []

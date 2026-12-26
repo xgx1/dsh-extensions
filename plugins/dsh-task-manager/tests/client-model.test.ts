@@ -24,6 +24,7 @@ import {
   formatBytes,
   isVideoFileName,
   isAwaitingAcceptance,
+  isAutoPausedTask,
   isSafeHttpUrl,
   isSubagentSession,
   isUnreadDone,
@@ -331,6 +332,17 @@ describe('Task filtering, progress, PollGuard, and API errors', () => {
     expect(isAwaitingAcceptance(tasks[3]!)).toBe(true)
     expect(shortPath('/mnt/Storage/projects-legacy/MyAI/')).toBe('projects-legacy/MyAI')
     expect(formatRelativeTime(Date.now() - 120_000, 'en')).toContain('2')
+  })
+
+  it('marks automatically paused tasks for the notice banner without flagging manual pauses', () => {
+    expect(isAutoPausedTask(makeTask({ status: 'paused', pauseSource: 'engine', pauseReason: '测试会话未提交裁决' }))).toBe(true)
+    expect(isAutoPausedTask(makeTask({ status: 'paused', pauseSource: 'manager', pauseReason: '盘点已交付两轮' }))).toBe(true)
+    expect(isAutoPausedTask(makeTask({ status: 'paused', pauseSource: 'user', pauseReason: '用户手动暂停' }))).toBe(false)
+    expect(isAutoPausedTask(makeTask({ status: 'paused', pauseSource: 'user', pauseReason: '临时停一下' }))).toBe(false)
+    expect(isAutoPausedTask(makeTask({ status: 'paused', pauseReason: '盘点成果已交付两轮，停止重复重试' }))).toBe(true)
+    expect(isAutoPausedTask(makeTask({ status: 'paused', pauseReason: '用户手动暂停' }))).toBe(false)
+    expect(isAutoPausedTask(makeTask({ status: 'paused' }))).toBe(false)
+    expect(isAutoPausedTask(makeTask({ status: 'running', pauseSource: 'engine', pauseReason: 'x' }))).toBe(false)
   })
 
   it('includes tasks with open questions under waiting filter even when status is done/running, and separates awaitingAcceptance from acknowledged done', () => {
