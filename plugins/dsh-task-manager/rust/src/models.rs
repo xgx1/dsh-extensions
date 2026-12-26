@@ -804,6 +804,9 @@ pub struct TaskRecord {
     pub report: Option<TaskReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<TaskReport>,
+    /// 批量 AI 验收通过时提交的人工测试文档（一键启动 + 功能点 + 怎么测）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_guide: Option<ManualAcceptanceGuide>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1064,6 +1067,16 @@ pub struct ManualAcceptanceGuide {
     pub user_steps: Option<String>,
 }
 
+/// 空话判定：用户拿着它没法对照检查的验收文案（太短，或只有一句浮夸结论）。
+fn copy_is_vague(text: &str, min_chars: usize) -> bool {
+    const VAGUE: &[&str] = &[
+        "正常", "一切正常", "功能正常", "无异常", "未发现异常", "符合预期", "符合要求",
+        "全部通过", "通过", "ok", "ok了", "没问题", "是",
+    ];
+    let t = text.trim();
+    t.chars().count() < min_chars || VAGUE.iter().any(|v| t.eq_ignore_ascii_case(v))
+}
+
 /// 校验「阅读清单 + 通过标准」这两项用户验收必读内容，返回缺失字段列表。
 pub fn review_brief_missing(reading_list: &[ReadingItem], pass_criteria: &[String]) -> Vec<String> {
     let mut missing: Vec<String> = Vec::new();
@@ -1111,11 +1124,22 @@ impl ManualAcceptanceGuide {
                     missing.push(format!("features[{i}].{name}"));
                 }
             }
+            if !f.how_to_test.trim().is_empty() && copy_is_vague(&f.how_to_test, 8) {
+                missing.push(format!("features[{i}].howToTest（要写点哪/按什么键/输入什么，不能只写空话）"));
+            }
+            if !f.expected.trim().is_empty() && copy_is_vague(&f.expected, 6) {
+                missing.push(format!("features[{i}].expected（要写看到什么：具体文案/数字/退出码）"));
+            }
         }
         missing.extend(review_brief_missing(
             &self.reading_list,
             &self.pass_criteria,
         ));
+        for (i, c) in self.pass_criteria.iter().enumerate() {
+            if !c.trim().is_empty() && copy_is_vague(c, 8) {
+                missing.push(format!("passCriteria[{i}]（要写可核对的判定条件，不能只写空话）"));
+            }
+        }
         for (name, val) in [
             ("changedFiles（改动的文件清单）", &self.changed_files),
             ("notDone（未做项清单）", &self.not_done),
@@ -1127,7 +1151,7 @@ impl ManualAcceptanceGuide {
         if !missing.is_empty() {
             return Err(OrchestratorError::new(
                 ErrorCode::InvalidInput,
-                format!("人工测试文档缺少必填项：{}", missing.join("、")),
+                format!("人工测试文档不合格：{}", missing.join("、")),
             ));
         }
         Ok(())

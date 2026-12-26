@@ -478,6 +478,51 @@ pub struct ManualGuideInput {
     pub changed_files: String,
     pub not_done: String,
 }
+impl ManualGuideInput {
+    /// 收下验收会话提交的人工测试文档：去空白、丢空项、盖提交时间（验收圈与任务卡两条路径共用）。
+    pub fn into_guide(self) -> ManualAcceptanceGuide {
+        ManualAcceptanceGuide {
+            launch: self
+                .launch
+                .iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect(),
+            device_notes: self.device_notes.trim().to_string(),
+            features: self
+                .features
+                .into_iter()
+                .map(|f| FeaturePoint {
+                    name: f.name.trim().to_string(),
+                    how_to_test: f.how_to_test.trim().to_string(),
+                    expected: f.expected.trim().to_string(),
+                })
+                .collect(),
+            reading_list: self
+                .reading_list
+                .into_iter()
+                .map(|item| ReadingItem {
+                    title: item.title.trim().to_string(),
+                    location: item.location.trim().to_string(),
+                    focus: item.focus.trim().to_string(),
+                })
+                .collect(),
+            pass_criteria: self
+                .pass_criteria
+                .iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect(),
+            changed_files: self.changed_files.trim().to_string(),
+            not_done: self.not_done.trim().to_string(),
+            startup: None,
+            running_services: None,
+            restart_guide: None,
+            user_steps: None,
+            updated_at: now_ms(),
+        }
+    }
+}
 
 /// task_refactor 上给验收圈配置的「人工评审指南」（阅读清单 + 通过标准）。
 #[derive(Debug, Clone, Deserialize)]
@@ -517,7 +562,7 @@ pub struct AcceptanceSubmitResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuideLaunchResult {
-    pub gate_id: String,
+    pub target_id: String,
     pub ok: bool,
     pub output: String,
 }
@@ -5841,6 +5886,37 @@ impl TaskManagerEngine {
                     format!("验收圈 {gate_id} 没有人工测试文档"),
                 )
             })?;
+        self.run_guide_launch(&project_root, gate_id, guide).await
+    }
+
+    /// 批量 AI 验收通过的任务卡人工测试文档一键启动（与验收圈共用同一套命令执行器）。
+    pub async fn launch_task_guide(
+        &self,
+        project: &str,
+        task_id: &str,
+    ) -> Result<GuideLaunchResult> {
+        let project_root = self.resolve_path(project)?;
+        let task = self.store.find_task_any_id(task_id.trim())?.ok_or_else(|| {
+            OrchestratorError::new(
+                ErrorCode::TaskNotFound,
+                format!("task {} not found", task_id.trim()),
+            )
+        })?;
+        let guide = task.manual_guide.as_ref().ok_or_else(|| {
+            OrchestratorError::new(
+                ErrorCode::TaskNotFound,
+                format!("任务 {} 还没有人工测试文档", task.id),
+            )
+        })?;
+        self.run_guide_launch(&project_root, &task.id, guide).await
+    }
+
+    async fn run_guide_launch(
+        &self,
+        project_root: &Path,
+        target_id: &str,
+        guide: &ManualAcceptanceGuide,
+    ) -> Result<GuideLaunchResult> {
         let commands: Vec<&str> = guide
             .launch
             .iter()
@@ -5863,7 +5939,7 @@ impl TaskManagerEngine {
             let spawned = Command::new("bash")
                 .arg("-lc")
                 .arg(format!("{GUIDE_LAUNCH_PRELUDE}; {cmd}"))
-                .current_dir(&project_root)
+                .current_dir(project_root)
                 .env("AGENT_DESKTOP", "0")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -5924,7 +6000,7 @@ impl TaskManagerEngine {
             tokio::spawn(reveal_launched_window(before));
         }
         Ok(GuideLaunchResult {
-            gate_id: gate_id.to_string(),
+            target_id: target_id.to_string(),
             ok,
             output: output.trim_end().to_string(),
         })
@@ -5979,46 +6055,7 @@ impl TaskManagerEngine {
                     "验收通过（pass）必须提交完整的 manualGuide（启动命令 + 功能点清单 + 阅读清单 + 验收通过标准 + 改动文件 + 未做项）",
                 )
             })?;
-            let guide = ManualAcceptanceGuide {
-                launch: raw_guide
-                    .launch
-                    .iter()
-                    .map(|c| c.trim().to_string())
-                    .filter(|c| !c.is_empty())
-                    .collect(),
-                device_notes: raw_guide.device_notes.trim().to_string(),
-                features: raw_guide
-                    .features
-                    .into_iter()
-                    .map(|f| FeaturePoint {
-                        name: f.name.trim().to_string(),
-                        how_to_test: f.how_to_test.trim().to_string(),
-                        expected: f.expected.trim().to_string(),
-                    })
-                    .collect(),
-                reading_list: raw_guide
-                    .reading_list
-                    .into_iter()
-                    .map(|item| ReadingItem {
-                        title: item.title.trim().to_string(),
-                        location: item.location.trim().to_string(),
-                        focus: item.focus.trim().to_string(),
-                    })
-                    .collect(),
-                pass_criteria: raw_guide
-                    .pass_criteria
-                    .iter()
-                    .map(|c| c.trim().to_string())
-                    .filter(|c| !c.is_empty())
-                    .collect(),
-                changed_files: raw_guide.changed_files.trim().to_string(),
-                not_done: raw_guide.not_done.trim().to_string(),
-                startup: None,
-                running_services: None,
-                restart_guide: None,
-                user_steps: None,
-                updated_at: now_ms(),
-            };
+            let guide = raw_guide.into_guide();
             guide.validate()?;
 
             let (updated_graph, gate_snapshot) = {

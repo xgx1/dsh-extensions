@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  AcceptanceWorkbenchView,
   CLIENT_CSS,
   CreateTaskModal,
   MarkdownView,
@@ -1282,7 +1283,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
       if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p/demo', workspaces: [] })
       if (url.endsWith('/status')) { statusActions.push(body); return jsonResp({ ok: true, task: tasks[1] }) }
       if (url.endsWith('/graph/action')) { graphActions.push(body); return jsonResp({ ok: true, graph: graphs[0] }) }
-      if (url.endsWith('/guide/launch')) { launchCalls.push(body); return jsonResp({ gateId: 'gate-1', ok: true, output: '$ systemctl --user start demo.service\nstarted' }) }
+      if (url.endsWith('/guide/launch')) { launchCalls.push(body); return jsonResp({ targetId: 'gate-1', ok: true, output: '$ systemctl --user start demo.service\nstarted' }) }
       return jsonResp({}, 404)
     })
 
@@ -2802,5 +2803,37 @@ describe('Autonomous orchestration UI: auto decisions, needsAttention, override 
     } finally {
       globalThis.fetch = savedFetch
     }
+  })
+
+  it('renders the batch-accepted task manual guide in the human checklist (launch + how-to-test)', () => {
+    const task: TaskRecord = {
+      id: 't-guide', displayCode: 'TASK-G', title: '设置页保存', content: 'x', status: 'done', phase: 'done',
+      workflowStage: 'waiting_human_acceptance', project: '/p/demo', directory: '/p/demo', runMode: 'cwd',
+      needsReview: false, acknowledged: false, autoRetries: 0, questions: [], createdAt: 1, updatedAt: 2,
+      manualGuide: {
+        launch: ['xdg-open http://127.0.0.1:5199'],
+        deviceNotes: '',
+        features: [{ name: '设置页保存', howToTest: '点开设置页，改一项后点保存', expected: '右上角提示「保存成功」' }],
+        readingList: [{ title: '改动说明', location: 'docs/guide.md', focus: '核对保存按钮绑定' }],
+        passCriteria: ['点保存后右上角出现「保存成功」提示'],
+        changedFiles: 'src/settings.tsx', notDone: '无', updatedAt: 3,
+      },
+    }
+    const html = renderToStaticMarkup(
+      <AcceptanceWorkbenchView
+        localeId="zh"
+        tasks={[task]}
+        batches={[]}
+        projectFilter=""
+        onRefresh={() => {}}
+        onOpenSession={() => {}}
+        onSelectTask={() => {}}
+        onNotice={() => {}}
+      />,
+    )
+    expect(html).toContain('data-task-manual-guide="t-guide"')
+    expect(html).toContain('xdg-open http://127.0.0.1:5199')
+    expect(html).toContain('点开设置页，改一项后点保存')
+    expect(html).toContain('右上角提示「保存成功」')
   })
 })

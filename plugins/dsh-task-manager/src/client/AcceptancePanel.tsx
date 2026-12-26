@@ -58,13 +58,15 @@ function acceptanceStatePillClass(state: AcceptanceState | undefined): string {
 export interface ManualGuideViewProps {
   readonly guide: ManualAcceptanceGuide
   readonly project: string
-  readonly gateId: string
+  /** 验收圈文档用 gateId，批量验收通过的任务卡文档用 taskId。 */
+  readonly gateId?: string
+  readonly taskId?: string
   readonly t: Translate
   readonly renderMarkdown: (text: string) => ReactNode
 }
 
 /** 人工测试文档：先读什么/怎样算通过 → 一键启动 → 设备说明 → 功能点清单（怎么测 / 应该看到）。 */
-export function ManualGuideView({ guide, project, gateId, t, renderMarkdown }: ManualGuideViewProps) {
+export function ManualGuideView({ guide, project, gateId, taskId, t, renderMarkdown }: ManualGuideViewProps) {
   const [launching, setLaunching] = useState(false)
   const [launchResult, setLaunchResult] = useState<GuideLaunchResult | null>(null)
   const [launchError, setLaunchError] = useState<string | null>(null)
@@ -72,7 +74,7 @@ export function ManualGuideView({ guide, project, gateId, t, renderMarkdown }: M
   const runLaunch = async (): Promise<void> => {
     setLaunching(true); setLaunchError(null); setLaunchResult(null)
     try {
-      setLaunchResult(await apiJson<GuideLaunchResult>('/guide/launch', { method: 'POST', body: JSON.stringify({ project, gateId }) }))
+      setLaunchResult(await apiJson<GuideLaunchResult>('/guide/launch', { method: 'POST', body: JSON.stringify({ project, gateId, taskId }) }))
     } catch (err) {
       setLaunchError(err instanceof Error ? err.message : String(err))
     } finally {

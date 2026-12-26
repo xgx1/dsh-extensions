@@ -46,7 +46,7 @@ export interface ManualAcceptanceGuide {
   // 旧版 6 段纯文本字段：升级前写入的文档还会带这些，新文档不再有
   startup?: string; runningServices?: string; restartGuide?: string; userSteps?: string
 }
-export interface GuideLaunchResult { gateId: string; ok: boolean; output: string }
+export interface GuideLaunchResult { targetId: string; ok: boolean; output: string }
 export type PauseSource = 'user' | 'manager' | 'engine'
 export type TaskWorkflowStage =
   | 'queued' | 'running' | 'waiting_ai_acceptance' | 'waiting_human_acceptance'
@@ -139,6 +139,7 @@ export interface TaskRecord {
   needsReview: boolean; acknowledged: boolean
   autoRetries: number
   questions: TaskQuestion[]; report?: TaskReport; reports?: TaskReport[]
+  manualGuide?: ManualAcceptanceGuide
   createdAt: number; updatedAt: number
 }
 export interface GoalNode {

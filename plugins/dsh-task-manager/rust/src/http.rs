@@ -6,7 +6,7 @@ use crate::models::{
     TaskAttachment, now_ms,
 };
 use crate::store::DeviceStatusRow;
-use crate::orchestrator::{CreateTaskInput, GraphActionInput, TaskManagerEngine};
+use crate::orchestrator::{CreateTaskInput, GraphActionInput, ManualGuideInput, TaskManagerEngine};
 use crate::v3_engine::{
     CreatePendingDecisionInput, CreateRequirementInput, ModeUpdateInput, ResolveDecisionItem,
 };
@@ -264,7 +264,11 @@ struct ReconcileBody {
 #[serde(rename_all = "camelCase")]
 struct GuideLaunchBody {
     project: String,
+    /// 验收圈文档的一键启动；批量验收通过的任务卡改用 `taskId`。
+    #[serde(default)]
     gate_id: String,
+    #[serde(default)]
+    task_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -301,6 +305,9 @@ struct AcceptanceBatchPostBody {
     batch_id: Option<String>,
     #[serde(default)]
     task_id: Option<String>,
+    /// verdict=pass 时随卡提交的人工测试文档（与工具参数同一套结构）。
+    #[serde(default)]
+    manual_guide: Option<ManualGuideInput>,
     #[serde(default)]
     passed: Option<bool>,
     #[serde(default)]
@@ -667,10 +674,13 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                 Ok(b) => b,
                 Err(res) => return res,
             };
-            match engine
-                .launch_acceptance_guide(&body.project, &body.gate_id)
-                .await
-            {
+            let launched = match body.task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(task_id) => engine.launch_task_guide(&body.project, task_id).await,
+                None => engine
+                    .launch_acceptance_guide(&body.project, &body.gate_id)
+                    .await,
+            };
+            match launched {
                 Ok(out) => json_response(200, &out),
                 Err(e) => orch_error_response(e),
             }
@@ -810,6 +820,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                                 .as_deref()
                                 .or(body.reason.as_deref())
                                 .unwrap_or(""),
+                            body.manual_guide.map(|g| g.into_guide()),
                         )
                         .await
                     {
@@ -1150,6 +1161,67 @@ mod tests {
         )
         .await;
         assert_eq!(r_launch.status, 404);
+        // 批量验收通过的任务卡（带人工测试文档）：guide/launch 按 taskId 执行启动命令。
+        let mut task = crate::models::TaskRecord {
+            id: "t-guide-launch".into(),
+            title: "带文档的任务".into(),
+            content: "x".into(),
+            project: tmp.path().to_string_lossy().to_string(),
+            directory: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        task.manual_guide = Some(crate::models::ManualAcceptanceGuide {
+            launch: vec!["echo launch-ok".into()],
+            device_notes: String::new(),
+            features: vec![crate::models::FeaturePoint {
+                name: "示例功能".into(),
+                how_to_test: "点一下示例按钮".into(),
+                expected: "页面出现「示例」".into(),
+            }],
+            reading_list: vec![crate::models::ReadingItem {
+                title: "说明".into(),
+                location: "README.md".into(),
+                focus: "核对示例按钮".into(),
+            }],
+            pass_criteria: vec!["点示例按钮后页面出现「示例」字样".into()],
+            changed_files: "README.md".into(),
+            not_done: "无".into(),
+            startup: None,
+            running_services: None,
+            restart_guide: None,
+            user_steps: None,
+            updated_at: 1,
+        });
+        engine.store.upsert_task(&task).unwrap();
+        let r_task_launch = handle_http(
+            &engine,
+            req(
+                "POST",
+                "/plugins/dsh-task-manager/guide/launch",
+                &format!(
+                    r#"{{"project":"{}","taskId":"t-guide-launch"}}"#,
+                    tmp.path().to_string_lossy()
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(r_task_launch.status, 200);
+        let body = &r_task_launch.body;
+        assert!(body.contains("launch-ok"), "unexpected body: {body}");
+        // 没有人工测试文档的任务 -> 404（不崩、不误跑命令）
+        let r_task_missing = handle_http(
+            &engine,
+            req(
+                "POST",
+                "/plugins/dsh-task-manager/guide/launch",
+                &format!(
+                    r#"{{"project":"{}","taskId":"nope"}}"#,
+                    tmp.path().to_string_lossy()
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(r_task_missing.status, 404);
 
         // 404 unknown
         let r404 = handle_http(&engine, req("GET", "/plugins/dsh-task-manager/nope", "")).await;

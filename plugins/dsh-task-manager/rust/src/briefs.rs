@@ -11,6 +11,15 @@ use std::fmt::Write;
 /// `task_report` / `task_acceptance_submit`, so the chat reply itself must not repeat it as a summary.
 const NO_SUMMARY_RULE: &str = "最终答复不要在对话正文写「结论」「总结」「回顾」「小结」之类的收尾段落或客套句；任务结果只通过 `task_report` / `task_acceptance_submit` 写回任务卡片，对话正文非必要不输出文字，需要时只写一句极简说明";
 
+/// 用户验收时唯一会看的东西：人工测试文档（manualGuide）的硬要求，验收圈简报与批量验收简报共用。
+const MANUAL_GUIDE_RUBRIC: &str = r#"「人工测试文档」（`manualGuide`，`verdict: "pass"` 时必填）是用户验收时唯一会看的材料：用户不看代码、不读日志，要能照着它自己启动、自己动手测、自己判断过没过。逐字段写清：
+- `launch`（必填，字符串数组，至少 1 条）：用户点「一键启动」时逐条执行的命令，一个程序/服务一条，写你冒烟时实际跑通的那条，**必须可重复执行**。网页用 `xdg-open <地址>`，常驻服务用 `systemctl --user start <unit>`，后台程序用 `setsid nohup <命令> &`；命令由后台自动在项目目录里执行（不用写 cd），也不用写桌面环境变量、sleep 或窗口聚焦（启动后新窗口会自动切到前台并聚焦）。**禁止用「跑门禁脚本 / 跑单测 / 打开报告」充当启动命令**——用户要点得到能上手的东西。
+- `features`（必填，数组，至少 1 项，本次做了哪些功能就写几项）：每项三个字段都必填——`name` 用用户语言写功能名（不要写类名、文件名、commit）；`howToTest` 写用户怎么操作（点哪个按钮、按什么键、输入什么、打开哪个地址；纯用户视角，禁止编译/单测等 AI 内部操作）；`expected` 写操作后应该看到什么（具体文案、数字、退出码、文件名）。禁止「符合预期」「全部通过」「功能正常」这类空话。
+- `passCriteria`（必填，字符串数组，至少 1 条）：逐条可核对的判定条件，用具体数字或文案写死，全部满足才算通过。
+- `readingList`（必填，数组，至少 1 项）：验收前要先读的材料，每项必填：`title` 材料名称；`location` 在哪读（项目相对/绝对路径+行号或小节、URL、任务卡片或汇报标题）；`focus` 重点看什么 / 读完要核对哪些信息。
+- `changedFiles`：本次改动了哪些文件；`notDone`：本次没做或没覆盖的范围（没有就写「无」）。
+- `deviceNotes`：需要用户亲手连的设备（接什么、怎么接、接好怎么确认）；不需要就填空串。"#;
+
 /// Shorter variant used by one-shot verdict nudges.
 const NO_SUMMARY_NUDGE: &str =
     "提交后立即结束本轮，不要写「结论」「总结」等收尾段落或客套句；对话正文只作必要说明。";
@@ -586,17 +595,10 @@ pub fn acceptance_session_brief(
         1. **不跑单元测试**：前置测试会话已完成单测与补测，本会话专注按真实用户路径逐模块冒烟。\n\
         2. **逐模块简单点一遍**：针对上面每个新增/改动模块，在隔离的 **agent 桌面**（网页优先 `ego-browser`，原生窗口用 `agent-seat-probe`/`scoped-shot`；纯后端/CLI 做黑盒命令冒烟）把核心用户入口简单点一遍、跑一遍，确认无报错、无明显断链即可，不必重复做细粒度全覆盖测试。\n\
         3. **若发现任何问题**：立即调用 `task_acceptance_submit`（`project: \"{project}\"`, `gateId: \"{}\"`, `verdict: \"reject\"`, `rejectGoals: [{{ \"goalId\": \"...\", \"reason\": \"清晰的问题描述与复现操作\" }}]`），系统会自动打回对应测试会话补复现用例并返工开发。\n\
-        4. **若全部模块冒烟通过**：调用 `task_acceptance_submit`（`project: \"{project}\"`, `gateId: \"{}\"`, `verdict: \"pass\"`, `manualGuide: {{ ... }}`）提交**人工测试文档**——这是用户验收时唯一会看的东西，只写用户看得懂、用得上的内容：\n\
-           - `launch`（必填，字符串数组）：用户点「一键启动」时逐条执行的命令，写你冒烟时实际跑通的那条启动命令，一条一个程序/服务。**必须可重复执行**（用户可能关掉窗口后再点一次）：后台程序用 `setsid nohup … &`，服务用 `systemctl --user start …`，网页用 `xdg-open <地址>`；不要写会一直占着不退出的命令。按钮由后台服务在用户生产桌面执行，会自动切到生产桌面，命令里不用写桌面环境变量；启动后新出现的窗口会自动切到前台并聚焦，命令里也不要再写聚焦/sleep 等待。\n\
-           - `deviceNotes`（必填字符串，不需要就填空串）：需要用户亲手连接或操作的设备说明（接什么、怎么接、接好怎么确认）。\n\
-           - `features`（必填，数组，至少 1 项）：要用户验收的功能点，每项三个字段都必填：`name` 功能点名称；`howToTest` 用户怎么操作（点哪里、按什么键、输入什么）；`expected` 操作后应该看到什么。\n\
-           - `readingList`（必填，数组，至少 1 项）：**要阅读哪些内容**——给用户验收前先读的材料，每项必填三个字段：`title` 材料名称；`location` 在哪读（项目相对/绝对路径+行号或小节、URL、任务卡片或汇报标题）；`focus` 重点看什么/读完要核对哪些信息。\n\
-           - `passCriteria`（必填，字符串数组，至少 1 条）：**验收通过标准**——逐条可核对的判定条件（用户/评审者能直接对照检查），全部满足才算通过。\n\
-           - `changedFiles`：本次改动了哪些文件。\n\
-           - `notDone`：本次哪些东西没有做或存在未覆盖范围（若无请明确写「无」）。\n\
+        4. **若全部模块冒烟通过**：调用 `task_acceptance_submit`（`project: \"{project}\"`, `gateId: \"{}\"`, `verdict: \"pass\"`, `manualGuide: {{ ... }}`）提交**人工测试文档**（结构硬要求见文末）。\n\
            **不要**提前在用户生产桌面启动待验收程序：用户在验收面板点「一键启动」自己启动（也是意外关闭后的重启方式）。\n\
         5. **严禁**只发文字而不调用 `task_acceptance_submit`。\n\
-        6. **最终答复不写结尾总结**：{}。",
+        6. **最终答复不写结尾总结**：{}。\n\n## 人工测试文档（manualGuide）硬要求\n{MANUAL_GUIDE_RUBRIC}\n",
         gate.id, gate.id, NO_SUMMARY_RULE
     );
     out
@@ -681,17 +683,24 @@ pub fn batch_acceptance_brief(
             .map(|p| format!(" | worktree={p}"))
             .unwrap_or_default();
         lines.push(format!("- [{code}] ({}) {}{wt}", t.id, t.title));
+        let content = t.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !content.is_empty() {
+            lines.push(format!("  任务内容：{}", content.chars().take(300).collect::<String>()));
+        }
     }
     lines.push(String::new());
     lines.push("判定与提交方式（逐卡调用 `task_acceptance_submit`）：".into());
     lines.push(format!(
-        "1. 通过：`task_acceptance_submit({{ taskId: \"<任务ID>\", batchId: \"{batch_id}\", verdict: \"pass\", summary: \"核验要点、关键证据与人工验收步骤\" }})` — 通过后自动推入人工勾选清单。"
+        "1. 通过：`task_acceptance_submit({{ taskId: \"<任务ID>\", batchId: \"{batch_id}\", verdict: \"pass\", summary: \"核验要点与关键证据\", manualGuide: {{ ... }} }})` — 通过后自动推入人工勾选清单。`summary` 只写核验结论与证据；用户手要动的东西写进 `manualGuide`（结构硬要求见文末）。"
     ));
     lines.push(format!(
         "2. 打回：`task_acceptance_submit({{ taskId: \"<任务ID>\", batchId: \"{batch_id}\", verdict: \"reject\", summary: \"具体失败原因与复现步骤\" }})` — 自动通知原开发会话原地续修并级联暂停未完成下游。"
     ));
     lines.push("3. 严禁自动执行 git merge；若任务位于 worktree，请核验 diff 后保持 verified_unmerged 等待人类一键合入。".into());
     lines.push(format!("4. {}", NO_SUMMARY_RULE));
+    lines.push(String::new());
+    lines.push("## 人工测试文档（manualGuide）硬要求".into());
+    lines.push(MANUAL_GUIDE_RUBRIC.to_string());
     lines.join("\n")
 }
 

@@ -6,6 +6,7 @@
  * - StuckAlertBanner & PauseSourceBanner
  */
 import { useState } from 'react'
+import { ManualGuideView } from './AcceptancePanel.tsx'
 import {
   apiJson, formatRelativeTime, lookupTranslation, shortPath,
   type AcceptanceBatchRecord, type AutoDecision, type LocaleId, type MergeExecuteResult, type MergePreviewResult,
@@ -511,6 +512,17 @@ export function AcceptanceWorkbenchView({
                 {t('humanRejectBtn')}
               </button>
             </div>
+            {task.manualGuide ? (
+              <div data-task-manual-guide={task.id}>
+                <ManualGuideView
+                  guide={task.manualGuide}
+                  project={task.project}
+                  taskId={task.id}
+                  t={t}
+                  renderMarkdown={(md) => <div className="dsh-taskm-content">{md}</div>}
+                />
+              </div>
+            ) : null}
           </div>
         ))}
       </section>

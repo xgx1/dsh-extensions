@@ -359,7 +359,28 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
                 "name": "task_acceptance_submit",
                 "role": "exec",
                 "callerSessionId": exec_sid,
-                "args": { "taskId": tid, "verdict": "pass", "summary": "定时批量验收通过" }
+                "args": {
+                    "taskId": tid,
+                    "verdict": "pass",
+                    "summary": "定时批量验收通过",
+                    "manualGuide": {
+                        "launch": ["xdg-open http://127.0.0.1:5199"],
+                        "deviceNotes": "",
+                        "features": [{
+                            "name": "设置页保存",
+                            "howToTest": "点开设置页，改一项后点保存",
+                            "expected": "右上角提示「保存成功」"
+                        }],
+                        "readingList": [{
+                            "title": "改动说明",
+                            "location": "docs/guide.md",
+                            "focus": "核对保存按钮绑定"
+                        }],
+                        "passCriteria": ["点保存后右上角出现「保存成功」提示"],
+                        "changedFiles": "src/settings.tsx",
+                        "notDone": "无"
+                    }
+                }
             }),
         )
         .await

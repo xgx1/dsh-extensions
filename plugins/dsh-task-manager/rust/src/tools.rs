@@ -9,7 +9,7 @@ use crate::models::{
 };
 use crate::orchestrator::RoutingView;
 use crate::orchestrator::{
-    AcceptanceSubmitInput, CreateTaskInput, DispatchProjectInput, RefactorPlanInput,
+    AcceptanceSubmitInput, CreateTaskInput, DispatchProjectInput, ManualGuideInput, RefactorPlanInput,
     TaskManagerEngine,
     QuestionInput,
 };
@@ -916,8 +916,14 @@ pub async fn call(
                     } else {
                         "批量 AI 验收未通过"
                     });
+                let guide = match args.get("manualGuide") {
+                    Some(v) if !v.is_null() => Some(
+                        parse_args::<ManualGuideInput>(tool_name, v.clone())?.into_guide(),
+                    ),
+                    _ => None,
+                };
                 let res = engine
-                    .submit_batch_task_verdict(batch_id, &tid, passed, note)
+                    .submit_batch_task_verdict(batch_id, &tid, passed, note, guide)
                     .await?;
                 let stage = res
                     .task
@@ -1470,11 +1476,42 @@ mod tests {
         assert_eq!(rep.data["task"]["workflowStage"], "waiting_ai_acceptance");
         assert_eq!(rep.data["notifiedProjectManager"], true);
 
-        // Batch acceptance verdict via task_acceptance_submit(taskId).
-        let acc = call(
+        // Batch acceptance verdict via task_acceptance_submit(taskId): 通过必须带人工测试文档。
+        let no_guide = call(
             &engine,
             "task_acceptance_submit",
             json!({ "taskId": tid, "verdict": "pass", "summary": "固定时段批量验收通过" }),
+            Some(&exec_sid),
+            ToolRole::Exec,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(no_guide.code, ErrorCode::InvalidInput);
+        let acc = call(
+            &engine,
+            "task_acceptance_submit",
+            json!({
+                "taskId": tid,
+                "verdict": "pass",
+                "summary": "固定时段批量验收通过",
+                "manualGuide": {
+                    "launch": ["xdg-open http://127.0.0.1:5199"],
+                    "deviceNotes": "",
+                    "features": [{
+                        "name": "设置页保存",
+                        "howToTest": "点开设置页，改一项后点保存",
+                        "expected": "右上角提示「保存成功」"
+                    }],
+                    "readingList": [{
+                        "title": "改动说明",
+                        "location": "docs/guide.md",
+                        "focus": "核对保存按钮绑定"
+                    }],
+                    "passCriteria": ["点保存后右上角出现「保存成功」提示"],
+                    "changedFiles": "src/settings.tsx",
+                    "notDone": "无"
+                }
+            }),
             Some(&exec_sid),
             ToolRole::Exec,
         )

@@ -14,7 +14,8 @@ use crate::git;
 use crate::graph;
 use crate::models::{
     AcceptanceBatchRecord, AutoDecision, DecisionRiskLevel, DocFingerprint, EffectiveMode,
-    ErrorCode, MergeExecuteResult, MergePreviewResult, OrchestratorError, OwnerSessionRecord,
+    ErrorCode, ManualAcceptanceGuide, MergeExecuteResult, MergePreviewResult, OrchestratorError,
+    OwnerSessionRecord,
     PROJECT_MANAGER_PRESET, PauseSource, PendingDecision, PendingDecisionStatus, RequirementGroup,
     Result, SafetyGateLevel, SelfCheckResult, Status, StructureReviewReport, StuckAlert,
     SystemModeKind, SystemModeView, TaskEvidence, TaskRecord, TaskWorkflowStage,
@@ -587,12 +588,14 @@ impl TaskManagerEngine {
         })
     }
 
+    /// 批量 AI 验收单卡裁决：通过时必须带一份用户能照着验收的人工测试文档（manualGuide）。
     pub async fn submit_batch_task_verdict(
         &self,
         batch_id: Option<&str>,
         task_id: &str,
         passed: bool,
         note: &str,
+        guide: Option<ManualAcceptanceGuide>,
     ) -> Result<BatchVerdictResult> {
         let task = self.store.find_task_any_id(task_id)?.ok_or_else(|| {
             OrchestratorError::new(ErrorCode::TaskNotFound, format!("task {task_id} not found"))
@@ -603,6 +606,19 @@ impl TaskManagerEngine {
                 "task is locked_done and immutable; create a rework_of task instead",
             ));
         }
+        // 用户只看得懂人工测试文档：通过必须先通过它的完整性/具体性校验，再改任何状态。
+        let guide = if passed {
+            let g = guide.ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::InvalidInput,
+                    "验收通过（pass）必须提交 manualGuide：launch（一键启动命令）+ features（做了哪些功能、howToTest 怎么测、expected 看到什么）+ passCriteria（可核对的通过标准）+ readingList（验收前读什么）+ changedFiles + notDone",
+                )
+            })?;
+            g.validate()?;
+            Some(g)
+        } else {
+            None
+        };
         let stamp = now_ms();
         let ev = TaskEvidence {
             id: format!("ev-ai-{}", uuid::Uuid::new_v4().simple()),
@@ -636,6 +652,7 @@ impl TaskManagerEngine {
                 t.acknowledged = false;
                 t.clear_pause();
                 t.verified_unmerged = has_wt;
+                t.manual_guide = guide.clone();
                 t.workflow_stage = Some(if has_wt {
                     TaskWorkflowStage::VerifiedUnmerged
                 } else {
@@ -806,7 +823,7 @@ impl TaskManagerEngine {
                 "rejection reason is required",
             ));
         }
-        self.submit_batch_task_verdict(None, task_id, false, trimmed)
+        self.submit_batch_task_verdict(None, task_id, false, trimmed, None)
             .await
     }
 
@@ -1169,7 +1186,9 @@ mod tests {
         EnsureWorkspaceSeatRequest, HostBridge, ProbeSessionResponse,
     };
     use crate::http::{HttpRequest, handle_http};
-    use crate::models::{ManagerEntry, RunMode, TaskReport};
+    use crate::models::{
+        FeaturePoint, ManualAcceptanceGuide, ManagerEntry, ReadingItem, RunMode, TaskReport,
+    };
     use crate::orchestrator::{CreateTaskInput, EngineConfig};
     use crate::resume::StoredHeader;
     use crate::store::{LEGACY_REQUIREMENT_CODE, LEGACY_REQUIREMENT_ID, Store};
@@ -1178,6 +1197,32 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
+
+    /// 一份合格的人工测试文档夹具（用户能照着启动、照着测）。
+    fn sample_guide() -> ManualAcceptanceGuide {
+        ManualAcceptanceGuide {
+            launch: vec!["bash /p/demo/run.sh".into()],
+            device_notes: String::new(),
+            features: vec![FeaturePoint {
+                name: "设置页保存".into(),
+                how_to_test: "点开设置页，改一项后点保存".into(),
+                expected: "右上角提示「保存成功」".into(),
+            }],
+            reading_list: vec![ReadingItem {
+                title: "改动说明".into(),
+                location: "docs/guide.md".into(),
+                focus: "核对保存按钮绑定".into(),
+            }],
+            pass_criteria: vec!["点保存后右上角出现「保存成功」提示".into()],
+            changed_files: "src/settings.tsx".into(),
+            not_done: "无".into(),
+            startup: None,
+            running_services: None,
+            restart_guide: None,
+            user_steps: None,
+            updated_at: 1,
+        }
+    }
 
     struct RecordingBridge {
         seq: AtomicUsize,
@@ -1552,7 +1597,7 @@ mod tests {
         let bid = trig.batches[0].id.clone();
 
         let fail_v = engine
-            .submit_batch_task_verdict(Some(&bid), &t1.id, false, "missing edge case")
+            .submit_batch_task_verdict(Some(&bid), &t1.id, false, "missing edge case", None)
             .await
             .unwrap();
         assert_eq!(fail_v.woken_dev_session.as_deref(), Some("dev-tk-1"));
@@ -1567,13 +1612,33 @@ mod tests {
             .submit_self_check_gate(&t1.id, 0, vec!["cargo test".into()], "fixed".into())
             .await
             .unwrap();
+        // 通过必须带一份合格的人工测试文档：缺文档或写空话都被拒，且不改任何状态。
+        let no_guide = engine
+            .submit_batch_task_verdict(Some(&bid), &t1.id, true, "LGTM", None)
+            .await
+            .unwrap_err();
+        assert_eq!(no_guide.code, ErrorCode::InvalidInput);
+        let vague = ManualAcceptanceGuide {
+            pass_criteria: vec!["全部通过".into()],
+            ..sample_guide()
+        };
+        let vague_err = engine
+            .submit_batch_task_verdict(Some(&bid), &t1.id, true, "LGTM", Some(vague))
+            .await
+            .unwrap_err();
+        assert_eq!(vague_err.code, ErrorCode::InvalidInput);
+        assert!(vague_err.message.contains("passCriteria[0]"));
         let pass_v = engine
-            .submit_batch_task_verdict(Some(&bid), &t1.id, true, "LGTM")
+            .submit_batch_task_verdict(Some(&bid), &t1.id, true, "LGTM", Some(sample_guide()))
             .await
             .unwrap();
         assert_eq!(
             pass_v.task.workflow_stage,
             Some(TaskWorkflowStage::WaitingHumanAcceptance)
+        );
+        assert_eq!(
+            pass_v.task.manual_guide.map(|g| g.launch),
+            Some(vec!["bash /p/demo/run.sh".to_string()])
         );
 
         let locked = engine
@@ -1879,7 +1944,24 @@ mod tests {
                 "taskId": t.id,
                 "batchId": batch_id,
                 "verdict": "pass",
-                "summary": "端到端核验通过"
+                "summary": "端到端核验通过",
+                "manualGuide": {
+                    "launch": ["bash /p/demo/run.sh"],
+                    "deviceNotes": "",
+                    "features": [{
+                        "name": "设置页保存",
+                        "howToTest": "点开设置页，改一项后点保存",
+                        "expected": "右上角提示「保存成功」"
+                    }],
+                    "readingList": [{
+                        "title": "改动说明",
+                        "location": "docs/guide.md",
+                        "focus": "核对保存按钮绑定"
+                    }],
+                    "passCriteria": ["点保存后右上角出现「保存成功」提示"],
+                    "changedFiles": "src/settings.tsx",
+                    "notDone": "无"
+                }
             }),
             None,
             crate::models::ToolRole::Exec,
