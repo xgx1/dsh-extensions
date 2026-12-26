@@ -7,15 +7,16 @@
 //! - `sidebar_done(session_id, shown, unread)`
 //! - `active_turns(session_id, started_at)`
 //! - `processed_triggers(fingerprint, processed_at)`
+//! - `dispatch_bundles(id, session_id, text_hash, attachments, created_at)` — 快速派发附件暂存
 //!
 //! When opening a legacy v0.7 database (missing schema_version=2), legacy tables
 //! (`docs`) are dropped cleanly so old tasks are wiped per ADR-0017.
 
 use crate::models::{
-    AcceptanceBatchRecord, AutoDecision, ConsoleState, DocFingerprint, ErrorCode, ManagerEntry,
-    ModelRoutingConfig, OrchestratorError, OwnerSessionRecord, PendingDecision, ProjectGraph,
-    RequirementGroup, Result, SidebarDoneState, Status, SystemModeKind, SystemModeState,
-    TaskEvidence, TaskRecord, TaskWorkflowStage, now_ms,
+    AcceptanceBatchRecord, AutoDecision, ConsoleState, DispatchBundle, DocFingerprint, ErrorCode,
+    ManagerEntry, ModelRoutingConfig, OrchestratorError, OwnerSessionRecord, PendingDecision,
+    ProjectGraph, RequirementGroup, Result, SidebarDoneState, Status, SystemModeKind, SystemModeState,
+    TaskAttachment, TaskEvidence, TaskRecord, TaskWorkflowStage, now_ms,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,6 +174,15 @@ CREATE TABLE IF NOT EXISTS owner_sessions (
   body TEXT NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS dispatch_bundles (
+  id TEXT PRIMARY KEY,
+  session_id TEXT,
+  text_hash TEXT,
+  attachments TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_dispatch_bundles_match ON dispatch_bundles(session_id, text_hash, created_at DESC);
+
 CREATE TRIGGER IF NOT EXISTS trg_tasks_locked_done_immutable
 BEFORE UPDATE ON tasks
 WHEN OLD.locked_done = 1 AND (NEW.status != 'done' OR NEW.locked_done != 1)
@@ -191,6 +201,8 @@ pub struct Store {
     state_dir: PathBuf,
     conn: Mutex<Connection>,
 }
+
+type DispatchBundleRow = (String, Option<String>, Option<String>, String, i64);
 
 impl Store {
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self> {
@@ -1312,6 +1324,113 @@ impl Store {
             .map_err(|e| db_err("count_pending_decisions", e))?;
         Ok(cnt.max(0) as usize)
     }
+
+    // --- Dispatch Bundles (fast-dispatch attachment handoff) ---
+
+    pub fn insert_dispatch_bundle(&self, bundle: &DispatchBundle) -> Result<()> {
+        let attachments = serde_json::to_string(&bundle.attachments).map_err(|e| {
+            OrchestratorError::new(
+                ErrorCode::InternalError,
+                format!("serialize dispatch bundle: {e}"),
+            )
+        })?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO dispatch_bundles (id, session_id, text_hash, attachments, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                bundle.id,
+                bundle.session_id,
+                bundle.text_hash,
+                attachments,
+                bundle.created_at
+            ],
+        )
+        .map_err(|e| db_err("insert_dispatch_bundle", e))?;
+        Ok(())
+    }
+
+    pub fn take_dispatch_bundle(&self, id: &str) -> Result<Option<DispatchBundle>> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err("begin take_dispatch_bundle", e))?;
+        let row: Option<DispatchBundleRow> = tx
+            .query_row(
+                "SELECT id, session_id, text_hash, attachments, created_at FROM dispatch_bundles WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| db_err("query take_dispatch_bundle", e))?;
+        let Some((id, session_id, text_hash, raw, created_at)) = row else {
+            return Ok(None);
+        };
+        tx.execute("DELETE FROM dispatch_bundles WHERE id = ?1", params![id])
+            .map_err(|e| db_err("delete dispatch_bundle", e))?;
+        tx.commit()
+            .map_err(|e| db_err("commit take_dispatch_bundle", e))?;
+        Ok(Some(decode_dispatch_bundle(
+            id, session_id, text_hash, raw, created_at,
+        )?))
+    }
+
+    pub fn take_matching_dispatch_bundle(
+        &self,
+        session_id: &str,
+        text_hash: &str,
+        since_ms: i64,
+    ) -> Result<Option<DispatchBundle>> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_err("begin take_matching_dispatch_bundle", e))?;
+        let row: Option<DispatchBundleRow> = tx
+            .query_row(
+                "SELECT id, session_id, text_hash, attachments, created_at FROM dispatch_bundles \
+                 WHERE session_id = ?1 AND text_hash = ?2 AND created_at >= ?3 \
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                params![session_id, text_hash, since_ms],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| db_err("query take_matching_dispatch_bundle", e))?;
+        let Some((id, session_id, text_hash, raw, created_at)) = row else {
+            return Ok(None);
+        };
+        tx.execute("DELETE FROM dispatch_bundles WHERE id = ?1", params![id])
+            .map_err(|e| db_err("delete matching dispatch_bundle", e))?;
+        tx.commit()
+            .map_err(|e| db_err("commit take_matching_dispatch_bundle", e))?;
+        Ok(Some(decode_dispatch_bundle(
+            id, session_id, text_hash, raw, created_at,
+        )?))
+    }
+
+    /// 只读查最近一条同会话同文本的派发批次（用于超窗/漏传时给模型提示，不消费）。
+    pub fn find_matching_dispatch_bundle(
+        &self,
+        session_id: &str,
+        text_hash: &str,
+    ) -> Result<Option<DispatchBundle>> {
+        let conn = self.lock_conn();
+        let row: Option<DispatchBundleRow> = conn
+            .query_row(
+                "SELECT id, session_id, text_hash, attachments, created_at FROM dispatch_bundles \
+                 WHERE session_id = ?1 AND text_hash = ?2 \
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                params![session_id, text_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| db_err("query find_matching_dispatch_bundle", e))?;
+        match row {
+            Some((id, session_id, text_hash, raw, created_at)) => Ok(Some(decode_dispatch_bundle(
+                id, session_id, text_hash, raw, created_at,
+            )?)),
+            None => Ok(None),
+        }
+    }
 }
 
 fn alloc_display_code_tx(tx: &Transaction<'_>, prefix: &str) -> Result<String> {
@@ -1783,6 +1902,28 @@ fn db_err(action: &str, err: rusqlite::Error) -> OrchestratorError {
     )
 }
 
+fn decode_dispatch_bundle(
+    id: String,
+    session_id: Option<String>,
+    text_hash: Option<String>,
+    raw: String,
+    created_at: i64,
+) -> Result<DispatchBundle> {
+    let attachments: Vec<TaskAttachment> = serde_json::from_str(&raw).map_err(|e| {
+        OrchestratorError::new(
+            ErrorCode::InternalError,
+            format!("corrupt dispatch bundle attachments: {e}"),
+        )
+    })?;
+    Ok(DispatchBundle {
+        id,
+        session_id,
+        text_hash: text_hash.unwrap_or_default(),
+        attachments,
+        created_at,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1899,5 +2040,64 @@ mod tests {
         assert!(store.mark_trigger_seen("fp1").unwrap());
         assert!(!store.mark_trigger_seen("fp1").unwrap());
         store.checkpoint_truncate();
+    }
+
+    #[test]
+    fn dispatch_bundles_take_by_id_match_window_and_find_without_consuming() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let file = TaskAttachment::File {
+            attachment: crate::models::FileAttachmentRef {
+                attachment_id: format!("sha256:{}", "b".repeat(64)),
+                name: "demo.mp4".into(),
+                bytes: 52_428_800,
+            },
+            added_at: 200,
+        };
+        let bundle = |id: &str, sid: &str, hash: &str, created: i64| DispatchBundle {
+            id: id.into(),
+            session_id: Some(sid.into()),
+            text_hash: hash.into(),
+            attachments: vec![file.clone()],
+            created_at: created,
+        };
+        store
+            .insert_dispatch_bundle(&bundle("dsp-1", "sg", "hash-a", 1_000))
+            .unwrap();
+        store
+            .insert_dispatch_bundle(&bundle("dsp-2", "sg", "hash-a", 2_000))
+            .unwrap();
+        store
+            .insert_dispatch_bundle(&bundle("dsp-3", "sg-other", "hash-b", 3_000))
+            .unwrap();
+
+        assert!(store.take_dispatch_bundle("missing").unwrap().is_none());
+        let taken = store.take_dispatch_bundle("dsp-3").unwrap().unwrap();
+        assert_eq!(taken.attachments.len(), 1);
+        assert!(store.take_dispatch_bundle("dsp-3").unwrap().is_none());
+
+        let matched = store
+            .take_matching_dispatch_bundle("sg", "hash-a", 1_500)
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched.id, "dsp-2");
+        assert!(
+            store
+                .take_matching_dispatch_bundle("sg", "hash-a", 1_500)
+                .unwrap()
+                .is_none()
+        );
+        let stale = store
+            .find_matching_dispatch_bundle("sg", "hash-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale.id, "dsp-1");
+        assert!(store.take_dispatch_bundle("dsp-1").unwrap().is_some());
+        assert!(
+            store
+                .find_matching_dispatch_bundle("sg", "hash-a")
+                .unwrap()
+                .is_none()
+        );
     }
 }

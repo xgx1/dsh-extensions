@@ -12,7 +12,7 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
   src/tools-entry.ts  -- tool.call   ->  tools.rs           8 个角色鉴权工具
   src/host-bridge.ts  <- host_req    --  orchestrator.rs    两层路由/重构/自动链式调度/模型升级/续跑
                                          graph.rs           纯 DAG 校验/级联暂停/软硬验收门禁
-  src/client/         -- HTTP API     ->  http.rs            13 条 Rust 路由 + 2 条 TS 附件流式路由
+  src/client/         -- HTTP API     ->  http.rs            26 条 Rust 路由 + 2 条 TS 附件流式路由
                                          store.rs           SQLite WAL STRICT (v2 + project_graphs)
 ```
 
@@ -33,7 +33,9 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
 | `task_acceptance_submit` | `exec`, `project`, `general` | 验收圈独立验收会话提交逐模块冒烟裁决：`pass` 硬校验必填人工测试文档（`launch` 启动命令 / `deviceNotes` 设备说明 / `features` 功能点清单 / `changedFiles` / `notDone`）并直通人工验收面板，`reject` 打回测试会话补复现用例再返工开发（外环上限 2 轮） |
 | `task_list` | 全部角色 | 查询任务清单、项目编排图、模型路由配置与管理器注册表 |
 
-## 12 条 HTTP 路由（`/plugins/dsh-task-manager`）
+## 26 条 HTTP 路由（`/plugins/dsh-task-manager`）
+
+（完整清单见 `http.rs` 的 `ROUTES`；以下为常用入口，其余为 v3 工作台与运维路由）
 
 - `GET /state`、`GET /context`
 - `POST /dispatch`、`POST /tasks`、`POST /start`、`POST /answer`、`POST /status`
@@ -66,7 +68,15 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
 
 ## 任务附件（Rust 数据模型）
 
-`rust/src/models.rs`：`TaskAttachment`（tag=`kind`，`image`/`file` 两态）、`ImageAttachmentRef`、`FileAttachmentRef`、`MAX_TASK_ATTACHMENTS = 20`、`validate_task_attachments` 与 `merge_task_attachments`。RPC 新增 `task.attachment_ref { taskId, attachmentId }`（兼容 `id` 别名）→ `{ attachment: TaskAttachment | null }`。
+`rust/src/models.rs`：`TaskAttachment`（tag=`kind`，`image`/`file` 两态）、`ImageAttachmentRef`、`FileAttachmentRef`、`MAX_TASK_ATTACHMENTS = 20`、`validate_task_attachments`、`merge_task_attachments` 与 `DispatchBundle`（快速派发附件暂存包）。RPC 新增 `task.attachment_ref { taskId, attachmentId }`（兼容 `id` 别名）→ `{ attachment: TaskAttachment | null }`。
+
+### 附件下发链路（派发 / 执行 / 测试 / 验收）
+
+- `POST /dispatch` 收 `attachments` 后把附件包写进 `dispatch_bundles(session_id, text_hash, attachments, created_at)`，并在推荐给大管理器的简报里写出 `dispatchId` 与附件清单（`## 任务附件（N 个，已随本消息以附件块送达）`）；一次派发的附件也作为 `image`/`file` 内容块随消息送达。没有附件时不产生 `dispatchId`，简报字节级不变。
+- `task_dispatch` 接受 `dispatchId`：显式传入则取走并消费该批次（`session_id` 不属于调用会话/全局会话时 `Forbidden` 且批次放回）；未传时按 `caller session + 文本 sha256 + 5 分钟窗口` 兜底匹配；批次不存在/已用或超窗漏传时在返回文本与 `attachmentWarning` 里提示，附件不挂卡片。
+- 附件合并进任务卡片：新建任务直接带上；复用已有卡片时 `merge_task_attachments` 并集去重。
+- 执行（`task_start`）、测试会话、验收会话的简报与首条消息都带该任务附件；验收会话汇总验收圈目标下**全部任务**附件并集去重（截断到 `MAX_TASK_ATTACHMENTS`）。
+- `host-bridge.ts` 把 `attachments` 里的 `image`/`file` 转成 DSH `content` 块（文本模型把图片投影成占位、文件投影成只读句柄路径；未知 `kind` 忽略），其余提醒/问答/汇报类消息不带附件。
 
 ## 构建与测试
 

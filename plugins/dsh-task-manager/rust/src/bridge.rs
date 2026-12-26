@@ -1,7 +1,7 @@
 //! Async DSH host boundary: exact 8 callbacks defined in contracts.md Section 6.
 
 use crate::models::{
-    ErrorCode, ModelCatalogEntry, OrchestratorError, Result, TimelineSessionSummary,
+    ErrorCode, ModelCatalogEntry, OrchestratorError, Result, TaskAttachment, TimelineSessionSummary,
 };
 use crate::resume::StoredHeader;
 use crate::workspaces::RawWorkspace;
@@ -39,6 +39,8 @@ pub struct DeliverMessageRequest {
     pub session_id: String,
     pub text: String,
     pub source: MessageSourceKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<TaskAttachment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

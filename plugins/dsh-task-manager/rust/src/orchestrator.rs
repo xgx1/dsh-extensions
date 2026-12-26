@@ -13,7 +13,8 @@ use crate::briefs;
 use crate::git;
 use crate::graph;
 use crate::models::{
-    AcceptanceGate, AcceptanceState, ContextInfo, EXEC_PRESET, ErrorCode, FeaturePoint,
+    AcceptanceGate, AcceptanceState, ContextInfo, DispatchBundle, EXEC_PRESET, ErrorCode,
+    FeaturePoint,
     GLOBAL_MANAGER_PRESET, GateDecision, GateVerdict, GoalNode, MAX_ACCEPTANCE_ROUNDS,
     MAX_AUTO_RETRIES, MAX_CONCURRENT_PER_PROJECT, MAX_TEST_ROUNDS, MAX_VERDICT_NUDGES,
     ManagerEntry, ManualAcceptanceGuide, ModelAttempt, ModelCatalogEntry, ModelRoutingConfig,
@@ -28,6 +29,7 @@ use crate::store::Store;
 use crate::workspaces;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -39,6 +41,12 @@ use tokio::process::Command;
 const DEFAULT_RECONCILE_IDLE_MS: i64 = 180_000;
 const ERROR_RETRY_COOLDOWN_MS: i64 = 15_000;
 const DEFAULT_RECONCILE_LIMIT: usize = 50;
+const DISPATCH_BUNDLE_FALLBACK_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 const EMPTY_GOAL_NUDGE_COOLDOWN_MS: i64 = 600_000;
 const MAX_EMPTY_GOAL_NUDGES_PER_SNAPSHOT: u32 = 2;
 const GUIDE_LAUNCH_TIMEOUT_SECS: u64 = 120;
@@ -84,6 +92,10 @@ pub struct DispatchProjectInput {
     pub source: Option<String>,
     pub run_mode: Option<RunMode>,
     pub needs_review: Option<bool>,
+    /// 派发批次 ID（来自 global_manager_brief，用于取回 `POST /dispatch` 暂存的附件）
+    pub dispatch_id: Option<String>,
+    /// 直接传入的附件（工具侧目前走派发批次，测试/内部调用可直接给）
+    pub attachments: Vec<TaskAttachment>,
 }
 
 #[derive(Debug, Clone)]
@@ -348,6 +360,8 @@ fn routing_warnings(routing: &ModelRoutingConfig, catalog: &[ModelCatalogEntry])
 pub struct ConsoleDispatchResult {
     pub manager_session_id: String,
     pub delivered: DeliveryTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -357,6 +371,8 @@ pub struct ProjectDispatchResult {
     pub manager_session_id: String,
     pub delivered: DeliveryTransport,
     pub reused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1447,6 +1463,7 @@ impl TaskManagerEngine {
         text: &str,
         project_hint: Option<&str>,
         source: Option<&str>,
+        attachments: &[TaskAttachment],
     ) -> Result<ConsoleDispatchResult> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1455,6 +1472,7 @@ impl TaskManagerEngine {
                 "dispatch text is required",
             ));
         }
+        let attachments = validate_task_attachments(attachments.to_vec())?;
         let hint = project_hint.map(str::trim).filter(|s| !s.is_empty());
         let src = source.map(str::trim).filter(|s| !s.is_empty());
         let console_dir = self.console_dir();
@@ -1467,18 +1485,41 @@ impl TaskManagerEngine {
             )
             .await?;
         let ctx = self.context_info().await?;
-        let brief = briefs::global_manager_brief(trimmed, hint, src, &ctx.workspaces);
+        let dispatch_id = if attachments.is_empty() {
+            None
+        } else {
+            let id = format!("dsp-{}", uuid::Uuid::new_v4());
+            let bundle = DispatchBundle {
+                id: id.clone(),
+                session_id: Some(manager.session_id.clone()),
+                text_hash: sha256_hex(trimmed.as_bytes()),
+                attachments: attachments.clone(),
+                created_at: now_ms(),
+            };
+            self.store.insert_dispatch_bundle(&bundle)?;
+            Some(id)
+        };
+        let brief = briefs::global_manager_brief(
+            trimmed,
+            hint,
+            src,
+            &ctx.workspaces,
+            &attachments,
+            dispatch_id.as_deref(),
+        );
         let delivered = self
             .bridge
             .deliver_message(DeliverMessageRequest {
                 session_id: manager.session_id.clone(),
                 text: brief,
                 source: MessageSourceKind::User,
+                attachments,
             })
             .await?;
         Ok(ConsoleDispatchResult {
             manager_session_id: manager.session_id,
             delivered: delivered.transport,
+            dispatch_id,
         })
     }
 
@@ -1521,6 +1562,54 @@ impl TaskManagerEngine {
                     .and_then(|c| c.global.map(|g| g.session_id))
             });
 
+        let text_hash = sha256_hex(content.as_bytes());
+        let mut attachments = validate_task_attachments(input.attachments)?;
+        let mut attachment_warning: Option<String> = None;
+        let explicit_dispatch_id = input
+            .dispatch_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(raw_id) = explicit_dispatch_id.as_deref() {
+            match self.store.take_dispatch_bundle(raw_id)? {
+                Some(bundle) => {
+                    let owner = bundle.session_id.as_deref();
+                    let expected = caller_session_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or(global_sid.as_deref());
+                    if owner.is_some() && expected.is_some() && owner != expected {
+                        let _ = self.store.insert_dispatch_bundle(&bundle);
+                        return Err(OrchestratorError::new(
+                            ErrorCode::Forbidden,
+                            "dispatchId belongs to another session",
+                        ));
+                    }
+                    attachments = merge_task_attachments(&attachments, &bundle.attachments)?;
+                }
+                None => {
+                    attachment_warning = Some(format!(
+                        "派发批次 `{raw_id}` 不存在或已被使用，附件未挂到任务卡片。"
+                    ));
+                }
+            }
+        } else if let Some(sid) = caller_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(bundle) = self.store.take_matching_dispatch_bundle(
+                sid,
+                &text_hash,
+                now_ms() - DISPATCH_BUNDLE_FALLBACK_WINDOW_MS,
+            )? {
+                attachments = merge_task_attachments(&attachments, &bundle.attachments)?;
+            } else if let Some(stale) = self.store.find_matching_dispatch_bundle(sid, &text_hash)? {
+                attachment_warning = Some(format!(
+                    "派发批次 `{}` 含 {} 个附件，但未传 dispatchId，附件未挂到任务卡片。",
+                    stale.id,
+                    stale.attachments.len()
+                ));
+            }
+        }
+
         let existing = self.store.list_tasks()?.into_iter().find(|t| {
             matches!(t.status, Status::Queued | Status::Running | Status::Waiting)
                 && t.project == project_root
@@ -1534,6 +1623,9 @@ impl TaskManagerEngine {
                 }
                 if t.global_session_id.is_none() {
                     t.global_session_id = global_sid.clone();
+                }
+                if !attachments.is_empty() {
+                    t.attachments = merge_task_attachments(&t.attachments, &attachments)?;
                 }
                 Ok(())
             })?;
@@ -1551,7 +1643,7 @@ impl TaskManagerEngine {
                 id: uuid::Uuid::new_v4().to_string(),
                 title,
                 content: content.to_string(),
-                attachments: Vec::new(),
+                attachments: attachments.clone(),
                 status: Status::Queued,
                 project: project_root.clone(),
                 directory: dir,
@@ -1613,6 +1705,7 @@ impl TaskManagerEngine {
                 session_id: manager.session_id.clone(),
                 text: brief,
                 source: MessageSourceKind::TaskManager,
+                attachments: task.attachments.clone(),
             })
             .await?;
 
@@ -1621,6 +1714,7 @@ impl TaskManagerEngine {
             manager_session_id: manager.session_id,
             delivered: delivered.transport,
             reused,
+            attachment_warning,
         })
     }
 
@@ -1811,6 +1905,7 @@ impl TaskManagerEngine {
                     session_id: existing_sid.clone(),
                     text: brief,
                     source: MessageSourceKind::TaskManager,
+                    attachments: task.attachments.clone(),
                 })
                 .await?;
             let updated = self.store.mutate_task(&task.id, |t| {
@@ -1933,6 +2028,7 @@ impl TaskManagerEngine {
                 session_id: created.session_id.clone(),
                 text: brief,
                 source: MessageSourceKind::TaskManager,
+                attachments: prospective.attachments.clone(),
             })
             .await
         {
@@ -2191,6 +2287,7 @@ impl TaskManagerEngine {
                             session_id: target.to_string(),
                             text: brief.clone(),
                             source: MessageSourceKind::User,
+                            attachments: Vec::new(),
                         })
                         .await
                     {
@@ -2333,6 +2430,7 @@ impl TaskManagerEngine {
                 session_id: test_sid.clone(),
                 text: brief,
                 source: MessageSourceKind::TaskManager,
+                attachments: prospective.attachments.clone(),
             })
             .await?;
         let fb_owned = acceptance_feedback
@@ -2604,6 +2702,7 @@ impl TaskManagerEngine {
                             session_id: dev_sid.clone(),
                             text: brief,
                             source: MessageSourceKind::TaskManager,
+                            attachments: Vec::new(),
                         })
                         .await?;
                     let report_clone = report.clone();
@@ -2714,6 +2813,7 @@ impl TaskManagerEngine {
                             session_id: proj_sid.to_string(),
                             text: note,
                             source: MessageSourceKind::TaskManager,
+                            attachments: Vec::new(),
                         })
                         .await
                         .is_ok()
@@ -2735,6 +2835,7 @@ impl TaskManagerEngine {
                             session_id: proj_sid.to_string(),
                             text: note,
                             source: MessageSourceKind::TaskManager,
+                            attachments: Vec::new(),
                         })
                         .await
                         .is_ok()
@@ -3041,6 +3142,7 @@ impl TaskManagerEngine {
                             session_id: exec_sid.to_string(),
                             text: brief,
                             source: MessageSourceKind::User,
+                            attachments: Vec::new(),
                         })
                         .await?;
                     let updated = self.store.mutate_task(tid, |t| {
@@ -4096,6 +4198,7 @@ impl TaskManagerEngine {
             unique_dirs,
             acc_model,
             is_followup,
+            acceptance_attachments,
         ) = {
             let _graph_guard = self.graph_locks.lock(&project_root).await;
             let graph = self.store.get_graph(&project_root)?.ok_or_else(|| {
@@ -4171,6 +4274,16 @@ impl TaskManagerEngine {
                 (project_root.clone(), wt_lines)
             };
             let resolved_model = self.resolve_acceptance_model(&gate_tasks)?;
+            let mut attachment_union: Vec<TaskAttachment> = Vec::new();
+            let mut seen_attachments: HashSet<String> = HashSet::new();
+            for t in &gate_tasks {
+                for a in &t.attachments {
+                    if seen_attachments.insert(a.attachment_id().to_string()) {
+                        attachment_union.push(a.clone());
+                    }
+                }
+            }
+            attachment_union.truncate(crate::models::MAX_TASK_ATTACHMENTS);
             let acc_model = match model_override {
                 Some(m) => match Self::canonical_model_route(&m) {
                     Some(route)
@@ -4208,6 +4321,7 @@ impl TaskManagerEngine {
                 dir_order,
                 acc_model,
                 is_followup,
+                attachment_union,
             )
         };
 
@@ -4244,6 +4358,7 @@ impl TaskManagerEngine {
             &worktree_notes,
             &diff_summaries,
             is_followup,
+            &acceptance_attachments,
         );
         let brief = match handoff_note {
             Some(note) => format!("{note}\n\n{base_brief}"),
@@ -4254,6 +4369,7 @@ impl TaskManagerEngine {
                 session_id: acc_sid.clone(),
                 text: brief,
                 source: MessageSourceKind::TaskManager,
+                attachments: acceptance_attachments,
             })
             .await?;
 
@@ -4528,6 +4644,7 @@ impl TaskManagerEngine {
                         session_id: pm.session_id.clone(),
                         text: note,
                         source: MessageSourceKind::TaskManager,
+                        attachments: Vec::new(),
                     })
                     .await;
             }
@@ -4761,6 +4878,7 @@ impl TaskManagerEngine {
                                 session_id: dev_sid.to_string(),
                                 text: brief,
                                 source: MessageSourceKind::TaskManager,
+                                attachments: Vec::new(),
                             })
                             .await;
                         let _ = self.store.mutate_task(&tid, |t| {
@@ -4812,6 +4930,7 @@ impl TaskManagerEngine {
                         session_id: manager.session_id.clone(),
                         text: brief,
                         source: MessageSourceKind::User,
+                        attachments: Vec::new(),
                     })
                     .await?;
                 Ok(GraphActionResult {
@@ -4948,6 +5067,7 @@ impl TaskManagerEngine {
                                 session_id: manager.session_id.clone(),
                                 text: brief,
                                 source: MessageSourceKind::User,
+                                attachments: Vec::new(),
                             })
                             .await?;
                         manager_session_id = Some(manager.session_id);
@@ -5193,6 +5313,7 @@ impl TaskManagerEngine {
                                 session_id: exec_sid.to_string(),
                                 text: brief,
                                 source: MessageSourceKind::User,
+                                attachments: Vec::new(),
                             })
                             .await?;
                         let _task_guard = self.task_locks.lock(&task.id).await;
@@ -5463,7 +5584,7 @@ impl TaskManagerEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("trigger");
-        self.assign_to_console(text, project, Some(src)).await
+        self.assign_to_console(text, project, Some(src), &[]).await
     }
 
     pub async fn scan_inbox(&self) -> Result<(usize, usize)> {
@@ -5571,7 +5692,7 @@ impl TaskManagerEngine {
             }
 
             match self
-                .assign_to_console(&text, project.as_deref(), Some(&source))
+                .assign_to_console(&text, project.as_deref(), Some(&source), &[])
                 .await
             {
                 Ok(_) => {
@@ -6090,6 +6211,7 @@ impl TaskManagerEngine {
                 session_id: manager.session_id.clone(),
                 text: brief,
                 source: MessageSourceKind::TaskManager,
+                attachments: Vec::new(),
             })
             .await
             .is_err()
@@ -6233,6 +6355,7 @@ impl TaskManagerEngine {
                             session_id: session_id.to_string(),
                             text: nudge,
                             source: MessageSourceKind::TaskManager,
+                            attachments: Vec::new(),
                         })
                         .await;
                 } else {
@@ -6334,6 +6457,7 @@ impl TaskManagerEngine {
                                 session_id: session_id.to_string(),
                                 text: nudge,
                                 source: MessageSourceKind::TaskManager,
+                                attachments: Vec::new(),
                             })
                             .await;
                     } else if let Some(tid) = blocked_task_id {
@@ -6868,11 +6992,11 @@ mod tests {
         });
 
         let first = engine
-            .assign_to_console("修复首页", None, Some("panel"))
+            .assign_to_console("修复首页", None, Some("panel"), &[])
             .await
             .unwrap();
         let second = engine
-            .assign_to_console("再来一条", None, None)
+            .assign_to_console("再来一条", None, None, &[])
             .await
             .unwrap();
         assert_eq!(first.manager_session_id, second.manager_session_id);
@@ -6888,6 +7012,8 @@ mod tests {
                     source: Some("panel".into()),
                     run_mode: None,
                     needs_review: Some(true),
+                    dispatch_id: None,
+                    attachments: Vec::new(),
                 },
                 Some(&first.manager_session_id),
             )
@@ -6912,6 +7038,8 @@ mod tests {
                     source: None,
                     run_mode: None,
                     needs_review: None,
+                    dispatch_id: None,
+                    attachments: Vec::new(),
                 },
                 Some(&first.manager_session_id),
             )
@@ -6920,6 +7048,598 @@ mod tests {
         assert!(d2.reused);
         assert_eq!(d2.task.id, d1.task.id);
         assert_eq!(engine.state_snapshot().await.unwrap().tasks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_bundles_attach_by_id_fallback_and_report_warning() {
+        let (tmp, bridge, engine) = make_engine();
+        let project_path = tmp.path().join("bundle-proj");
+        init_git_repo(&project_path).await;
+        let project = project_path.to_string_lossy().to_string();
+        let image = TaskAttachment::Image {
+            attachment: ImageAttachmentRef {
+                attachment_id: format!("sha256:{}", "a".repeat(64)),
+                media_type: "image/png".into(),
+                bytes: 12_345,
+                width: 800,
+                height: 600,
+                name: Some("shot.png".into()),
+            },
+            added_at: 100,
+        };
+        let file = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{}", "b".repeat(64)),
+                name: "demo.mp4".into(),
+                bytes: 52_428_800,
+            },
+            added_at: 200,
+        };
+        let make_input = {
+            let project = project.clone();
+            move |text: &str, dispatch_id: Option<String>| DispatchProjectInput {
+                project: project.clone(),
+                text: text.to_string(),
+                title: None,
+                source: Some("panel".into()),
+                run_mode: None,
+                needs_review: None,
+                dispatch_id,
+                attachments: Vec::new(),
+            }
+        };
+
+        // 1. explicit dispatchId: global brief carries attachment blocks + id; created task gets it.
+        let first = engine
+            .assign_to_console(
+                "任务甲",
+                Some(&project),
+                Some("panel"),
+                std::slice::from_ref(&image),
+            )
+            .await
+            .unwrap();
+        let first_id = first.dispatch_id.clone().expect("dispatchId");
+        assert!(first_id.starts_with("dsp-"));
+        {
+            let delivered = bridge.delivered.lock().unwrap();
+            let last = delivered.last().unwrap();
+            assert_eq!(last.session_id, first.manager_session_id);
+            assert_eq!(last.attachments, vec![image.clone()]);
+            assert!(last.text.contains(&first_id));
+            assert!(
+                last.text
+                    .contains("## 任务附件（1 个，已随本消息以附件块送达）")
+            );
+        }
+        let d1 = engine
+            .dispatch_to_project(
+                make_input("任务甲", Some(first_id.clone())),
+                Some(&first.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert!(!d1.reused);
+        assert!(d1.attachment_warning.is_none());
+        assert_eq!(d1.task.attachments, vec![image.clone()]);
+        assert!(
+            engine
+                .store
+                .take_dispatch_bundle(&first_id)
+                .unwrap()
+                .is_none()
+        );
+        {
+            let delivered = bridge.delivered.lock().unwrap();
+            let last = delivered.last().unwrap();
+            assert_eq!(last.session_id, d1.manager_session_id);
+            assert_eq!(last.attachments, vec![image.clone()]);
+            assert!(
+                last.text
+                    .contains("## 任务附件（1 个，已随本消息以附件块送达）")
+            );
+        }
+
+        // 2. reused card merges the second dispatch bundle's attachment (dedup before merge).
+        let second = engine
+            .assign_to_console(
+                "任务甲",
+                Some(&project),
+                Some("panel"),
+                std::slice::from_ref(&file),
+            )
+            .await
+            .unwrap();
+        let d2 = engine
+            .dispatch_to_project(
+                make_input("任务甲", second.dispatch_id.clone()),
+                Some(&first.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert!(d2.reused);
+        assert_eq!(d2.task.id, d1.task.id);
+        assert_eq!(d2.task.attachments, vec![image.clone(), file.clone()]);
+
+        // 3. missing dispatchId falls back to same-session + same-text recent bundle.
+        let third = engine
+            .assign_to_console(
+                "任务乙",
+                Some(&project),
+                Some("panel"),
+                std::slice::from_ref(&file),
+            )
+            .await
+            .unwrap();
+        assert!(third.dispatch_id.is_some());
+        let d3 = engine
+            .dispatch_to_project(make_input("任务乙", None), Some(&third.manager_session_id))
+            .await
+            .unwrap();
+        assert_eq!(d3.task.attachments, vec![file.clone()]);
+        assert!(d3.attachment_warning.is_none());
+
+        // 4. unknown explicit dispatchId warns without consuming the pending bundle.
+        let fourth = engine
+            .assign_to_console(
+                "任务丙",
+                Some(&project),
+                Some("panel"),
+                std::slice::from_ref(&image),
+            )
+            .await
+            .unwrap();
+        let fourth_id = fourth.dispatch_id.clone().expect("dispatchId");
+        let d4 = engine
+            .dispatch_to_project(
+                make_input("任务丙", Some("dsp-missing".into())),
+                Some(&fourth.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert!(d4.task.attachments.is_empty());
+        assert!(
+            d4.attachment_warning
+                .as_deref()
+                .unwrap()
+                .contains("dsp-missing")
+        );
+        let d5 = engine
+            .dispatch_to_project(
+                make_input("任务丙", Some(fourth_id.clone())),
+                Some(&fourth.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert!(d5.reused);
+        assert_eq!(d5.task.attachments, vec![image.clone()]);
+        assert!(
+            engine
+                .store
+                .take_dispatch_bundle(&fourth_id)
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. dispatchId owned by another session is forbidden and stays available to its owner.
+        let fifth = engine
+            .assign_to_console(
+                "任务丁",
+                Some(&project),
+                Some("panel"),
+                std::slice::from_ref(&file),
+            )
+            .await
+            .unwrap();
+        let fifth_id = fifth.dispatch_id.clone().expect("dispatchId");
+        let err = engine
+            .dispatch_to_project(
+                make_input("任务丁", Some(fifth_id.clone())),
+                Some("intruder"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+        let d6 = engine
+            .dispatch_to_project(
+                make_input("任务丁", Some(fifth_id.clone())),
+                Some(&fifth.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d6.task.attachments, vec![file.clone()]);
+    }
+
+    /// 超窗未消费的派发批次只告警不消费；显式 dispatchId 只能用一次，重放要告警。
+    #[tokio::test]
+    async fn stale_dispatch_bundle_and_reused_dispatch_id_warn_without_attaching() {
+        let (tmp, bridge, engine) = make_engine();
+        let project_path = tmp.path().join("stale-bundle-proj");
+        init_git_repo(&project_path).await;
+        let project = project_path.to_string_lossy().to_string();
+        let file = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{}", "e".repeat(64)),
+                name: "clip.mp4".into(),
+                bytes: 4_096,
+            },
+            added_at: 10,
+        };
+        let make_input = {
+            let project = project.clone();
+            move |text: &str, dispatch_id: Option<String>| DispatchProjectInput {
+                project: project.clone(),
+                text: text.to_string(),
+                title: None,
+                source: Some("panel".into()),
+                run_mode: None,
+                needs_review: None,
+                dispatch_id,
+                attachments: Vec::new(),
+            }
+        };
+
+        // 1. bundle older than the 5-minute fallback window, dispatchId omitted: warn, keep bundle, no attachments.
+        let stale_text = "超窗任务";
+        let stale_id = "dsp-stale-window";
+        let stale_hash = sha256_hex(stale_text.as_bytes());
+        engine
+            .store
+            .insert_dispatch_bundle(&DispatchBundle {
+                id: stale_id.into(),
+                session_id: Some("sess-bundle".into()),
+                text_hash: stale_hash.clone(),
+                attachments: vec![file.clone()],
+                created_at: crate::models::now_ms() - DISPATCH_BUNDLE_FALLBACK_WINDOW_MS - 600_000,
+            })
+            .unwrap();
+        bridge.delivered.lock().unwrap().clear();
+        let stale = engine
+            .dispatch_to_project(make_input(stale_text, None), Some("sess-bundle"))
+            .await
+            .unwrap();
+        assert!(stale.task.attachments.is_empty());
+        let warning = stale.attachment_warning.clone().expect("stale warning");
+        assert!(warning.contains(stale_id), "{warning}");
+        assert!(warning.contains("未传 dispatchId"), "{warning}");
+        assert!(warning.contains("1 个附件"), "{warning}");
+        assert!(
+            engine
+                .store
+                .find_matching_dispatch_bundle("sess-bundle", &stale_hash)
+                .unwrap()
+                .is_some(),
+            "stale bundle must stay unconsumed"
+        );
+        {
+            let delivered = bridge.delivered.lock().unwrap();
+            let last = delivered.last().unwrap();
+            assert!(last.attachments.is_empty());
+            assert!(!last.text.contains("任务附件"));
+        }
+
+        // 2. explicit dispatchId is consumed once; a replay of the same id warns without attachments.
+        let fresh = engine
+            .assign_to_console(
+                "一次性任务",
+                Some(&project),
+                Some("panel"),
+                std::slice::from_ref(&file),
+            )
+            .await
+            .unwrap();
+        let fresh_id = fresh.dispatch_id.clone().expect("dispatchId");
+        let used = engine
+            .dispatch_to_project(
+                make_input("一次性任务", Some(fresh_id.clone())),
+                Some(&fresh.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(used.task.attachments, vec![file.clone()]);
+        assert!(used.attachment_warning.is_none());
+        let replay = engine
+            .dispatch_to_project(
+                make_input("重放任务", Some(fresh_id.clone())),
+                Some(&fresh.manager_session_id),
+            )
+            .await
+            .unwrap();
+        assert!(replay.task.attachments.is_empty());
+        let replay_warning = replay.attachment_warning.clone().expect("replay warning");
+        assert!(replay_warning.contains(&fresh_id), "{replay_warning}");
+        assert!(replay_warning.contains("不存在或已被使用"), "{replay_warning}");
+    }
+
+    #[tokio::test]
+    async fn task_attachments_follow_execution_test_and_acceptance_deliveries() {
+        let (tmp, bridge, engine) = make_engine();
+        let repo = tmp.path().join("att-follow-proj");
+        init_git_repo(&repo).await;
+        let proj = repo.to_string_lossy().to_string();
+        let image = TaskAttachment::Image {
+            attachment: ImageAttachmentRef {
+                attachment_id: format!("sha256:{}", "a".repeat(64)),
+                media_type: "image/png".into(),
+                bytes: 12_345,
+                width: 800,
+                height: 600,
+                name: Some("shot.png".into()),
+            },
+            added_at: 100,
+        };
+        let file = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{}", "b".repeat(64)),
+                name: "demo.mp4".into(),
+                bytes: 52_428_800,
+            },
+            added_at: 200,
+        };
+        let file2 = TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{}", "c".repeat(64)),
+                name: "notes.pdf".into(),
+                bytes: 4_096,
+            },
+            added_at: 300,
+        };
+
+        let disp = engine
+            .dispatch_to_project(
+                DispatchProjectInput {
+                    project: proj.clone(),
+                    text: "任务A".into(),
+                    title: Some("A".into()),
+                    source: None,
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: Some(true),
+                    dispatch_id: None,
+                    attachments: vec![image.clone(), file.clone()],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let tid_a = disp.task.id.clone();
+        let goal_id = disp.task.goal_id.clone().expect("auto goal");
+
+        // 1. Dev execution brief + delivery carry the task's attachments.
+        bridge.delivered.lock().unwrap().clear();
+        let started_a = engine.start_execution(&tid_a, None).await.unwrap();
+        let dev_a = started_a.session_id.clone();
+        {
+            let delivered = bridge.delivered.lock().unwrap();
+            let last = delivered.last().unwrap();
+            assert_eq!(last.session_id, dev_a);
+            assert_eq!(last.attachments, vec![image.clone(), file.clone()]);
+            assert!(
+                last.text
+                    .contains("## 任务附件（2 个，已随本消息以附件块送达）")
+            );
+            assert!(last.text.contains("shot.png"));
+            assert!(last.text.contains("demo.mp4"));
+        }
+
+        // 2. Dev report hands off to the Test Session with the same attachments.
+        bridge.delivered.lock().unwrap().clear();
+        let dev_report = engine
+            .submit_report(&tid_a, Status::Done, "A 写完", None, None, Some(&dev_a))
+            .await
+            .unwrap();
+        let test_a = dev_report.task.test_session_id.clone().expect("test session");
+        {
+            let delivered = bridge.delivered.lock().unwrap();
+            let to_test = delivered
+                .iter()
+                .find(|m| m.session_id == test_a)
+                .expect("test session delivery");
+            assert_eq!(to_test.attachments, vec![image.clone(), file.clone()]);
+            assert!(
+                to_test
+                    .text
+                    .contains("## 任务附件（2 个，已随本消息以附件块送达）")
+            );
+            assert!(to_test.text.contains("demo.mp4"));
+        }
+
+        // 3. A second task in the same goal adds a duplicate image and a new file; it skips
+        //    testing so the goal is not done until A's test passes.
+        bridge.delivered.lock().unwrap().clear();
+        let b = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("B".into()),
+                    content: "任务B".into(),
+                    project: proj.clone(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: Some(true),
+                    goal_id: Some(goal_id.clone()),
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    skip_test: Some(true),
+                    start_now: true,
+                    source: None,
+                    attachments: vec![image.clone(), file2.clone()],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(b.goal_id.as_deref(), Some(goal_id.as_str()));
+        let dev_b = b.exec_session_id.clone().expect("B exec session");
+        {
+            let delivered = bridge.delivered.lock().unwrap();
+            let to_b = delivered
+                .iter()
+                .rev()
+                .find(|m| m.session_id == dev_b)
+                .expect("B execution delivery");
+            assert_eq!(to_b.attachments, vec![image.clone(), file2.clone()]);
+            assert!(to_b.text.contains("notes.pdf"));
+        }
+        engine
+            .submit_report(&b.id, Status::Done, "B 写完", None, None, Some(&dev_b))
+            .await
+            .unwrap();
+        let gate_before = engine.store.get_graph(&proj).unwrap().unwrap();
+        assert!(
+            gate_before
+                .gates
+                .iter()
+                .all(|g| g.acceptance_state == AcceptanceState::Idle),
+            "acceptance must wait until A's test passes"
+        );
+
+        // 4. Test pass completes the goal and starts Acceptance; its delivery carries the
+        //    deduped union of both tasks' attachments.
+        bridge.delivered.lock().unwrap().clear();
+        engine
+            .submit_report(
+                &tid_a,
+                Status::Done,
+                "测试通过",
+                None,
+                Some("pass"),
+                Some(&test_a),
+            )
+            .await
+            .unwrap();
+        let graph = engine.store.get_graph(&proj).unwrap().unwrap();
+        let gate = graph
+            .gates
+            .iter()
+            .find(|g| g.id == graph::AUTO_GATE_ID)
+            .expect("auto gate");
+        assert_eq!(gate.acceptance_state, AcceptanceState::Running);
+        let acc_sid = gate
+            .acceptance_session_id
+            .clone()
+            .expect("acceptance session");
+        {
+            let delivered = bridge.delivered.lock().unwrap();
+            let to_acc = delivered
+                .iter()
+                .find(|m| m.session_id == acc_sid)
+                .expect("acceptance delivery");
+            assert_eq!(
+                to_acc.attachments,
+                vec![image.clone(), file.clone(), file2.clone()]
+            );
+            assert!(
+                to_acc
+                    .text
+                    .contains("## 任务附件（3 个，已随本消息以附件块送达）")
+            );
+            assert!(to_acc.text.contains("shot.png"));
+            assert!(to_acc.text.contains("demo.mp4"));
+            assert!(to_acc.text.contains("notes.pdf"));
+        }
+    }
+
+    /// 验收会话聚合目标下全部任务附件：按 attachmentId 去重并截断到 MAX_TASK_ATTACHMENTS。
+    #[tokio::test]
+    async fn acceptance_attachment_union_truncates_to_max_task_attachments() {
+        let (tmp, bridge, engine) = make_engine();
+        let repo = tmp.path().join("att-union-proj");
+        init_git_repo(&repo).await;
+        let proj = repo.to_string_lossy().to_string();
+        let file = |n: u64| TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{n:064x}"),
+                name: format!("f{n}.bin"),
+                bytes: 1_024,
+            },
+            added_at: 10,
+        };
+        // 第 1 个任务走 dispatch_to_project 建卡，自动生成目标与验收圈。
+        let first = engine
+            .dispatch_to_project(
+                DispatchProjectInput {
+                    project: proj.clone(),
+                    text: "附件并集任务 0".into(),
+                    title: Some("附件 0".into()),
+                    source: None,
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: Some(true),
+                    dispatch_id: None,
+                    attachments: vec![file(0)],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let goal_id = first.task.goal_id.clone().expect("auto goal");
+        let mut all_ids: HashSet<String> = HashSet::new();
+        all_ids.insert(file(0).attachment_id().to_string());
+        // 再补 20 个同目标任务，合计 21 个互不相同的附件 > MAX_TASK_ATTACHMENTS(20)。
+        for n in 1..=20u64 {
+            let created = engine
+                .create_task(
+                    CreateTaskInput {
+                        title: Some(format!("附件 {n}")),
+                        content: format!("附件并集任务 {n}"),
+                        project: proj.clone(),
+                        run_mode: Some(RunMode::Cwd),
+                        needs_review: Some(true),
+                        goal_id: Some(goal_id.clone()),
+                        batch: None,
+                        depends_on: Vec::new(),
+                        model: None,
+                        skip_test: Some(true),
+                        start_now: false,
+                        source: None,
+                        attachments: vec![file(n)],
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(created.attachments, vec![file(n)]);
+            all_ids.insert(file(n).attachment_id().to_string());
+        }
+        assert_eq!(all_ids.len(), 21);
+
+        bridge.delivered.lock().unwrap().clear();
+        let graph_after = engine
+            .start_gate_acceptance(&proj, graph::AUTO_GATE_ID)
+            .await
+            .unwrap();
+        let gate = graph_after
+            .gates
+            .iter()
+            .find(|g| g.id == graph::AUTO_GATE_ID)
+            .expect("auto gate");
+        let acc_sid = gate
+            .acceptance_session_id
+            .clone()
+            .expect("acceptance session");
+        let delivered = bridge.delivered.lock().unwrap();
+        let to_acc = delivered
+            .iter()
+            .find(|m| m.session_id == acc_sid)
+            .expect("acceptance delivery");
+        let delivered_ids: Vec<&str> = to_acc
+            .attachments
+            .iter()
+            .map(|a| a.attachment_id())
+            .collect();
+        assert_eq!(
+            delivered_ids.len(),
+            crate::models::MAX_TASK_ATTACHMENTS,
+            "union must be truncated to MAX_TASK_ATTACHMENTS"
+        );
+        let unique: HashSet<&str> = delivered_ids.iter().copied().collect();
+        assert_eq!(unique.len(), delivered_ids.len(), "union must keep ids unique");
+        assert!(delivered_ids.iter().all(|id| all_ids.contains(*id)));
+        assert!(
+            to_acc
+                .text
+                .contains("## 任务附件（20 个，已随本消息以附件块送达）"),
+            "{}",
+            to_acc.text
+        );
     }
 
     #[tokio::test]
@@ -7800,6 +8520,8 @@ mod tests {
                     source: None,
                     run_mode: None,
                     needs_review: Some(true),
+                    dispatch_id: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -8863,6 +9585,8 @@ mod tests {
                     source: None,
                     run_mode: Some(RunMode::Cwd),
                     needs_review: Some(false),
+                    dispatch_id: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -9435,6 +10159,8 @@ mod tests {
                     source: None,
                     run_mode: Some(RunMode::Cwd),
                     needs_review: Some(true),
+                    dispatch_id: None,
+                    attachments: Vec::new(),
                 },
                 None,
             )
