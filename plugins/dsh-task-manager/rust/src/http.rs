@@ -205,7 +205,9 @@ struct CreateTaskBody {
     #[serde(default)]
     skip_test: Option<bool>,
     #[serde(default)]
-    start_now: bool,
+    start_now: Option<bool>,
+    #[serde(default)]
+    draft: bool,
     #[serde(default)]
     skip_review: Option<bool>,
 }
@@ -480,6 +482,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
             Ok(ctx) => json_response(200, &ctx),
             Err(e) => orch_error_response(e),
         },
+
         ("POST", "/plugins/dsh-task-manager/dispatch") => {
             let body: DispatchBody = match parse_json_body(&req.body) {
                 Ok(b) => b,
@@ -517,7 +520,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                         depends_on: body.depends_on,
                         model: body.model,
                         skip_test: body.skip_test,
-                        start_now: body.start_now,
+                        start_now: if body.draft { false } else { body.start_now.unwrap_or(false) },
                         source: None,
                         skip_review: body.skip_review,
                     },

@@ -1420,6 +1420,35 @@ impl Store {
         Ok(out)
     }
 
+    /// Append an autonomy/v3 decision into the unified `decisions_audit` table.
+    pub fn append_decision(&self, decision: &AutoDecision) -> Result<()> {
+        self.append_decision_audit(decision)
+    }
+
+    pub fn list_decisions(&self, limit: usize) -> Result<Vec<AutoDecision>> {
+        self.list_decision_audits(limit)
+    }
+
+    pub fn list_decisions_for_task(&self, task_id: &str, limit: usize) -> Result<Vec<AutoDecision>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT body FROM decisions_audit WHERE task_id = ?1 ORDER BY at DESC, id DESC LIMIT ?2")
+            .map_err(|e| db_err("prepare list_decisions_for_task", e))?;
+        let rows = stmt
+            .query_map(params![task_id, limit.clamp(1, 500) as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| db_err("list_decisions_for_task", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let body = row.map_err(|e| db_err("list_decisions_for_task row", e))?;
+            if let Ok(decision) = serde_json::from_str::<AutoDecision>(&body) {
+                out.push(decision);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn upsert_acceptance_batch(&self, batch: &AcceptanceBatchRecord) -> Result<()> {
         let body = serde_json::to_string(batch).map_err(|e| {
             OrchestratorError::new(

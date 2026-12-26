@@ -1388,6 +1388,10 @@ mod tests {
             acceptance_last_note: None,
             manual_guide: None,
             skip_acceptance: false,
+            auto_accept: false,
+            review_window_until: None,
+            risk_notes: Vec::new(),
+            safety_sensitive: false,
             created_at: 1,
             updated_at: 2,
         }
@@ -1420,6 +1424,10 @@ mod tests {
             blocking: true,
             at: 10,
             answer: None,
+            safety: None,
+            default_answer: None,
+            options: Vec::new(),
+            deadline_at: None,
         });
         let out = derive_alerts(&input(&[t], &[], &[], &BTreeMap::new(), 1_000_000));
         assert_eq!(out.len(), 1);
@@ -1438,6 +1446,10 @@ mod tests {
             blocking: false,
             at: 10,
             answer: None,
+            safety: None,
+            default_answer: None,
+            options: Vec::new(),
+            deadline_at: None,
         });
         let out = derive_alerts(&input(&[t], &[], &[], &BTreeMap::new(), 1000));
         assert_eq!(out[0].severity, AlertSeverity::Attention);
@@ -1453,10 +1465,11 @@ mod tests {
             recommendation: None,
             blocking: false,
             at: 10,
-            answer: Some(crate::models::QuestionAnswer {
-                text: "ok".into(),
-                at: 99,
-            }),
+            answer: Some(crate::models::QuestionAnswer::user("ok", 99)),
+            safety: None,
+            default_answer: None,
+            options: Vec::new(),
+            deadline_at: None,
         });
         let out = derive_alerts(&input(&[t], &[], &[], &BTreeMap::new(), 1000));
         assert!(out.is_empty());
@@ -1534,6 +1547,8 @@ mod tests {
                 verdict: GateVerdict::Accepted,
                 note: None,
                 at: 10,
+                source: None,
+                approved_by: None,
             },
         );
         let mut goal = GoalNode {

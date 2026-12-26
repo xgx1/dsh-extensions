@@ -11,6 +11,7 @@ use crate::orchestrator::RoutingView;
 use crate::orchestrator::{
     AcceptanceSubmitInput, CreateTaskInput, DispatchProjectInput, RefactorPlanInput,
     TaskManagerEngine,
+    QuestionInput,
 };
 use crate::structure;
 use serde::{Deserialize, Serialize};
@@ -80,7 +81,7 @@ fn all_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_create".into(),
-            description: "在指定项目目录下直接创建一张待执行任务卡片。".into(),
+            description: "在指定项目目录下直接创建一张待执行任务卡片；自治默认（L2+）会立即拉起就绪执行会话，传 startNow=false 或 draft=true 可只建卡不启动。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -95,6 +96,8 @@ fn all_specs() -> Vec<ToolSpec> {
                     "model": { "type": "string", "description": "可选执行模型路由（provider/model，开启 AI 自动选模时生效）" },
                     "skipTest": { "type": "boolean", "description": "仅纯文档/配置类任务传 true 跳过独立测试会话；代码任务请保持默认 false" },
                     "skipReview": { "type": "boolean", "description": "为 true 时跳过新任务「先审视、后启动」hold（仅已审视过的任务传 true）" },
+                    "startNow": { "type": "boolean", "description": "是否创建后立即启动；省略时默认 false（先排队等待结构审视/编排）" },
+                    "draft": { "type": "boolean", "description": "true 只建卡不启动（优先于 startNow）" },
                     "attachments": {
                         "type": "array",
                         "description": "可选任务附件引用（来自上传接口/简报的 {kind:'image'|'file', attachment:{...}, addedAt} 对象数组，最多 20 个，按 attachmentId 去重）",
@@ -301,14 +304,29 @@ fn all_specs() -> Vec<ToolSpec> {
 
         ToolSpec {
             name: "task_question".into(),
-            description: "登记任务决策问题并挂在任务卡片上。普通问题请给出 recommendation 作为默认答案（系统按默认自动答复并继续，不阻塞任务）；仅不可逆安全门/确需人工确认时传 blocking: true，不要用普通提问让用户拍板。".into(),
+            description: "登记任务决策问题并挂在任务卡片上。普通问题请带 recommendation/defaultAnswer/options 作为默认答案（自治 L2+ 会立即按默认自动答复并继续，不阻塞任务）；仅不可逆安全门/确需人工确认时传 safety 与 blocking: true，不要用普通提问让用户拍板。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "taskId": { "type": "string", "description": "任务 ID" },
                     "text": { "type": "string", "description": "需要决策的问题内容" },
                     "recommendation": { "type": "string", "description": "推荐选项/默认答案；系统按它自动答复并继续" },
-                    "blocking": { "type": "boolean", "description": "仅不可逆/安全门传 true：暂停当前任务并联动阻塞所有下游依赖，待人工确认后自动恢复；普通问题保持 false（按默认自动答复）" }
+                    "blocking": { "type": "boolean", "description": "仅不可逆/安全门传 true：暂停当前任务并联动阻塞所有下游依赖，待人工确认后自动恢复；普通问题保持 false（按默认自动答复）" },
+                    "safety": { "type": "string", "enum": ["irreversible", "data-loss", "credentials", "production", "external", "money", "system"], "description": "不可逆/安全门类别；命中后永不自动答复，标记需人工关注" },
+                    "defaultAnswer": { "type": "string", "description": "agent 给出的默认答案（无 recommendation 时作为自动默认）" },
+                    "options": {
+                        "type": "array",
+                        "description": "候选选项；isDefault=true 的项可作为自动默认",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": { "type": "string" },
+                                "isDefault": { "type": "boolean" }
+                            },
+                            "required": ["label"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
                 "required": ["taskId", "text"],
                 "additionalProperties": false
@@ -519,6 +537,10 @@ struct CreateArgs {
     skip_test: Option<bool>,
     #[serde(default)]
     skip_review: Option<bool>,
+    #[serde(default)]
+    start_now: Option<bool>,
+    #[serde(default)]
+    draft: bool,
 }
 
 #[derive(Deserialize)]
@@ -538,6 +560,12 @@ struct QuestionArgs {
     recommendation: Option<String>,
     #[serde(default)]
     blocking: bool,
+    #[serde(default)]
+    safety: Option<String>,
+    #[serde(default)]
+    default_answer: Option<String>,
+    #[serde(default)]
+    options: Vec<crate::models::QuestionOption>,
 }
 
 #[derive(Deserialize)]
@@ -667,7 +695,7 @@ pub async fn call(
                         depends_on: a.depends_on,
                         model: a.model,
                         skip_test: a.skip_test,
-                        start_now: false,
+                        start_now: if a.draft { false } else { a.start_now.unwrap_or(false) },
                         source: None,
                     },
                     caller_session_id,
@@ -766,12 +794,36 @@ pub async fn call(
         "task_question" => {
             let a: QuestionArgs = parse_args(tool_name, args)?;
             let (task, question) = engine
-                .add_question(&a.task_id, &a.text, a.recommendation.as_deref(), a.blocking)
+                .add_question_full(
+                    &a.task_id,
+                    QuestionInput {
+                        text: a.text,
+                        recommendation: a.recommendation,
+                        blocking: a.blocking,
+                        safety: a.safety,
+                        default_answer: a.default_answer,
+                        options: a.options,
+                    },
+                )
                 .await?;
-            let text = format!(
-                "已在任务 {} 上登记决策问题 {}。",
-                task.id, question.id
-            );
+            let text = match &question.answer {
+                Some(ans) if ans.source.is_auto() => format!(
+                    "已在任务 {} 上登记问题 {}，系统按默认自动答复（{}）：{}，任务继续推进。",
+                    task.id, question.id, ans.source.as_str(), ans.text
+                ),
+                Some(ans) => format!(
+                    "已在任务 {} 上登记问题 {}，已由用户答复：{}。",
+                    task.id, question.id, ans.text
+                ),
+                None if question.safety.is_some() => format!(
+                    "已在任务 {} 上登记问题 {}，命中安全门（{}），已标记需人工关注，不会自动答复。",
+                    task.id, question.id, question.safety.as_deref().unwrap_or("unknown")
+                ),
+                None => format!(
+                    "已在任务 {} 上登记问题 {}，等待用户答复（自治等级未开启自动默认）。",
+                    task.id, question.id
+                ),
+            };
             Ok(ToolOutput {
                 data: json!({
                     "text": text,

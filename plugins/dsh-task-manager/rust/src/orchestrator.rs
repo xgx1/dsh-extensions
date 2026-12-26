@@ -17,19 +17,19 @@ use crate::graph;
 use crate::notifier::{CommandRunner, Notifier};
 use crate::store::DeviceStatusRow;
 use crate::models::{
-    AcceptanceGate, AcceptanceState, ContextInfo, DispatchBundle, EXEC_PRESET, ErrorCode,
-    FeaturePoint,
-    GLOBAL_MANAGER_PRESET, GateDecision, GateVerdict, GoalNode, MAX_ACCEPTANCE_ROUNDS,
-    MAX_AUTO_RETRIES, MAX_CONCURRENT_PER_PROJECT, MAX_TEST_ROUNDS, MAX_VERDICT_NUDGES,
-    ManagerEntry, ManualAcceptanceGuide, ModelAttempt, ModelCatalogEntry, ModelRoutingConfig,
-    OrchestratorError, PROJECT_MANAGER_PRESET, PauseSource, ProjectGraph, QuestionAnswer,
+    AcceptanceGate, AcceptanceState, AnswerSource, AutoDecision, AutonomyConfig, AutonomyLevel,
+    ContextInfo, DispatchBundle, EXEC_PRESET, ErrorCode, FeaturePoint, GLOBAL_MANAGER_PRESET,
+    GateDecision, GateVerdict, GoalNode, MAX_ACCEPTANCE_ROUNDS, MAX_AUTO_RETRIES,
+    MAX_CONCURRENT_PER_PROJECT, MAX_TEST_ROUNDS, MAX_VERDICT_NUDGES, ManagerEntry,
+    ManualAcceptanceGuide, ModelAttempt, ModelCatalogEntry, ModelRoutingConfig, OrchestratorError,
+    PROJECT_MANAGER_PRESET, PauseSource, ProjectGraph, QuestionAnswer, QuestionOption,
     ReadingItem, Result, RunMode, SidebarDoneState, StateSnapshot, Status, TaskAttachment,
     TaskPhase, TaskQuestion, TaskRecord, TaskReport, ToolRole, auto_title, merge_task_attachments,
     normalize_routing_config, now_ms, split_model_route, strip_done_title_suffix,
     summarize_projects, validate_session_ids, validate_task_attachments,
 };
 use crate::models::{
-    AutoDecision, LastStructureReview, Priority, SafetyGateLevel, StructureDiagnostics,
+    LastStructureReview, Priority, SafetyGateLevel, StructureDiagnostics,
     StructureReviewHold,
 };
 use crate::resume::{self, EventDecision, LiveAgent, ResumeSelection, StoredHeader};
@@ -129,6 +129,17 @@ pub struct CreateTaskInput {
     pub skip_review: Option<bool>,
 }
 
+/// 登记问题时的完整输入（自治自动决策用：安全门、默认值、选项）。
+#[derive(Debug, Clone, Default)]
+pub struct QuestionInput {
+    pub text: String,
+    pub recommendation: Option<String>,
+    pub blocking: bool,
+    pub safety: Option<String>,
+    pub default_answer: Option<String>,
+    pub options: Vec<QuestionOption>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoalUpsertInput {
@@ -161,6 +172,10 @@ pub struct GateUpsertInput {
     pub blocking: Option<bool>,
     #[serde(default)]
     pub skip_acceptance: Option<bool>,
+    #[serde(default)]
+    pub auto_accept: Option<bool>,
+    #[serde(default)]
+    pub safety_sensitive: Option<bool>,
     #[serde(default)]
     pub order: Option<i32>,
     #[serde(default)]
@@ -1225,6 +1240,31 @@ impl TaskManagerEngine {
         ))
     }
 
+    /// 当前自治配置（默认 L2；读不到路由配置时按默认自治，不 fail-closed 阻断任务）。
+    pub fn autonomy(&self) -> AutonomyConfig {
+        self.store.load_routing().map(|r| r.autonomy).unwrap_or_default()
+    }
+
+    /// 手动建单是否默认自动开始（L2+）。
+    pub fn default_start_now(&self) -> bool {
+        self.autonomy().level.auto_starts_queued()
+    }
+
+    /// 最近的自动决策审计记录（倒序）。
+    pub fn list_decisions(&self, limit: usize) -> Result<Vec<AutoDecision>> {
+        self.store.list_decisions(limit)
+    }
+
+    /// 追加审计记录；审计写失败只记录日志，不阻断任务流程。
+    fn record_decision(&self, decision: AutoDecision) -> Option<AutoDecision> {
+        if let Err(e) = self.store.append_decision(&decision) {
+            eprintln!("[dsh-task-manager] append decision {} failed: {}", decision.action, e.message);
+            None
+        } else {
+            Some(decision)
+        }
+    }
+
     async fn apply_session_model(
         &self,
         session_id: &str,
@@ -1985,6 +2025,13 @@ impl TaskManagerEngine {
                 needs_review: input.needs_review.unwrap_or(false),
                 acknowledged: false,
                 auto_retries: 0,
+
+                needs_attention: false,
+                attention_reason: None,
+                risk_notes: Vec::new(),
+                assumptions: Vec::new(),
+                next_retry_at: None,
+                retry_budget_used: 0,
                 questions: Vec::new(),
                 report: None,
                 reports: Vec::new(),
@@ -2152,6 +2199,12 @@ impl TaskManagerEngine {
             needs_review: input.needs_review.unwrap_or(false),
             acknowledged: false,
             auto_retries: 0,
+            needs_attention: false,
+            attention_reason: None,
+            risk_notes: Vec::new(),
+            assumptions: Vec::new(),
+            next_retry_at: None,
+            retry_budget_used: 0,
             questions: Vec::new(),
             report: None,
             reports: Vec::new(),
@@ -2454,42 +2507,200 @@ impl TaskManagerEngine {
         recommendation: Option<&str>,
         blocking: bool,
     ) -> Result<(TaskRecord, TaskQuestion)> {
-        let trimmed = text.trim();
+        self.add_question_full(
+            task_id,
+            QuestionInput {
+                text: text.to_string(),
+                recommendation: recommendation.map(ToString::to_string),
+                blocking,
+                safety: None,
+                default_answer: None,
+                options: Vec::new(),
+            },
+        )
+        .await
+    }
+
+    /// 登记问题；按自治等级与安全门自动决策：
+    /// - 安全门（不可逆/数据删除/凭据/生产/对外/金钱/系统）：永不自动答复，标 needsAttention 等人工。
+    /// - 显式默认（recommendation > defaultAnswer > options[isDefault]）：L2+ 立即 auto 答复；L1 排期 timeout-default。
+    /// - 无显式默认：L2+ 采用保守默认并记假设；L1 排期超时默认；L0 只登记等人工。
+    pub async fn add_question_full(
+        &self,
+        task_id: &str,
+        input: QuestionInput,
+    ) -> Result<(TaskRecord, TaskQuestion)> {
+        let trimmed = input.text.trim();
         if trimmed.is_empty() {
             return Err(OrchestratorError::new(
                 ErrorCode::InvalidInput,
                 "question text is required",
             ));
         }
-        let rec = recommendation
+        let rec = input
+            .recommendation
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let autonomy = self.autonomy();
+        let now = now_ms();
+        let safety = autonomy.safety_category(input.safety.as_deref(), trimmed);
         let _task_guard = self.task_locks.lock(task_id).await;
-        let question = TaskQuestion {
+        let task = self.load_task(task_id)?;
+        let mut question = TaskQuestion {
             id: format!("q-{}", short_task_id(&uuid::Uuid::new_v4().to_string())),
             text: trimmed.to_string(),
             recommendation: rec,
-            blocking,
-            at: now_ms(),
+            blocking: input.blocking,
+            at: now,
             answer: None,
+            safety: safety.clone(),
+            default_answer: input
+                .default_answer
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            options: input.options,
+            deadline_at: None,
         };
+        let mut decision: Option<AutoDecision> = None;
+        let mut assumption: Option<String> = None;
+        if let Some(cat) = safety.as_deref() {
+            decision = Some(
+                AutoDecision::autonomy(
+                    "question-safety-gate",
+                    "system",
+                    format!("问题 {} 命中安全门（{cat}），等待人工确认：{trimmed}", question.id),
+                    now,
+                )
+                .for_project(task.project.clone())
+                .for_task(task.id.clone()),
+            );
+        } else if let Some(explicit) = question.explicit_default().map(str::to_string) {
+            let source = if question
+                .recommendation
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                AnswerSource::Recommendation
+            } else {
+                AnswerSource::Default
+            };
+            if autonomy.level.auto_defaults() {
+                question.answer = Some(QuestionAnswer::auto(explicit.clone(), now, source));
+                assumption = Some(format!("问题「{trimmed}」按{}({})自动采用：{explicit}", if source == AnswerSource::Recommendation { "推荐" } else { "默认" }, source.as_str()));
+                decision = Some(
+                    AutoDecision::autonomy(
+                        "question-auto-answer",
+                        source.as_str(),
+                        format!("问题 {} 自动采用显式默认：{explicit}", question.id),
+                        now,
+                    )
+                    .for_project(task.project.clone())
+                    .for_task(task.id.clone()),
+                );
+            } else if autonomy.level.accepts_timeout_defaults() {
+                let deadline = now + autonomy.question_grace_ms.max(0);
+                question.deadline_at = Some(deadline);
+                decision = Some(
+                    AutoDecision::autonomy(
+                        "question-default-scheduled",
+                        "timeout-default",
+                        format!("问题 {} 将在 {deadline} 超时后按默认执行：{explicit}", question.id),
+                        now,
+                    )
+                    .for_project(task.project.clone())
+                    .for_task(task.id.clone()),
+                );
+            }
+        } else if autonomy.level.auto_defaults() {
+            let fallback = "按最保守的最小改动方案继续，不改动现有数据与配置".to_string();
+            question.answer = Some(QuestionAnswer::auto(fallback.clone(), now, AnswerSource::Default));
+            assumption = Some(format!("问题「{trimmed}」无显式默认，按保守默认自动推进：{fallback}"));
+            decision = Some(
+                AutoDecision::autonomy(
+                    "question-auto-answer",
+                    "default",
+                    format!("问题 {} 无显式默认，采用保守默认：{fallback}", question.id),
+                    now,
+                )
+                .for_project(task.project.clone())
+                .for_task(task.id.clone()),
+            );
+        } else if autonomy.level.accepts_timeout_defaults() {
+            let deadline = now + autonomy.question_grace_ms.max(0);
+            question.deadline_at = Some(deadline);
+            decision = Some(
+                AutoDecision::autonomy(
+                    "question-default-scheduled",
+                    "timeout-default",
+                    format!("问题 {} 无显式默认，将在 {deadline} 超时后按保守默认执行", question.id),
+                    now,
+                )
+                .for_project(task.project.clone())
+                .for_task(task.id.clone()),
+            );
+        }
+        let open = question.answer.is_none();
+        let qid = question.id.clone();
         let q_clone = question.clone();
-        let reason = if blocking {
-            Some(trimmed.to_string())
-        } else {
-            None
-        };
+        let blocking = question.blocking;
+        let safety_cat = safety.clone();
         let updated = self.store.mutate_task(task_id.trim(), |t| {
             t.questions.push(q_clone);
-            t.status = Status::Waiting;
-            if reason.is_some() {
-                t.pause_reason = reason;
+            if let Some(note) = assumption {
+                t.push_assumption(note);
+            }
+            if let Some(cat) = safety_cat.as_deref() {
+                t.mark_attention(format!("安全门（{cat}）：{trimmed}"));
+            }
+            if open {
+                t.status = Status::Waiting;
+                if blocking {
+                    t.pause_reason = Some(trimmed.to_string());
+                }
             }
             Ok(())
         })?;
+        if let Some(d) = decision {
+            self.record_decision(d);
+        }
+        let final_q = updated
+            .questions
+            .iter()
+            .find(|q| q.id == qid)
+            .cloned()
+            .unwrap_or(question);
+        if let Some(ans) = final_q.answer.as_ref()
+            && ans.source.is_auto()
+        {
+            let brief = briefs::auto_answer_brief(&updated, &final_q, ans);
+            for target in [
+                updated.exec_session_id.as_deref(),
+                updated.project_session_id.as_deref(),
+                updated.global_session_id.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if self
+                    .bridge
+                    .deliver_message(DeliverMessageRequest {
+                        session_id: target.to_string(),
+                        text: brief.clone(),
+                        source: MessageSourceKind::TaskManager,
+                        attachments: Vec::new(),
+                    })
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
         let _ = self.notify_tick().await;
-        Ok((updated, question))
+        Ok((updated, final_q))
     }
 
     pub async fn answer_question(
@@ -2497,6 +2708,18 @@ impl TaskManagerEngine {
         task_id: &str,
         question_id: &str,
         text: &str,
+    ) -> Result<AnswerResult> {
+        self.answer_question_with_source(task_id, question_id, text, AnswerSource::User)
+            .await
+    }
+
+    /// 答复问题：`source` 区分人工答复与超时/自动默认（后者写审计并允许人工覆盖）。
+    async fn answer_question_with_source(
+        &self,
+        task_id: &str,
+        question_id: &str,
+        text: &str,
+        source: AnswerSource,
     ) -> Result<AnswerResult> {
         let qid = question_id.trim();
         let answer_text = text.trim();
@@ -2510,6 +2733,7 @@ impl TaskManagerEngine {
             let _task_guard = self.task_locks.lock(task_id).await;
             let mut answered_question: Option<TaskQuestion> = None;
             let mut reopened_from_done = false;
+            let mut overrode_auto = false;
             let updated = self.store.mutate_task(task_id.trim(), |t| {
                 let q = t
                     .questions
@@ -2521,17 +2745,38 @@ impl TaskManagerEngine {
                             format!("question {qid} not found"),
                         )
                     })?;
-                if q.answer.is_some() {
-                    return Err(OrchestratorError::new(
-                        ErrorCode::AlreadyAnswered,
-                        format!("question {qid} is already answered"),
-                    ));
+                // 自动决策的答案可被用户覆盖（记下被覆盖来源）；真人答案不可重复作答。
+                let overridden = q.answer.as_ref().map(|a| a.source);
+                match overridden {
+                    Some(src) if src.is_auto() && !source.is_auto() => {
+                        overrode_auto = true;
+                        q.answer = Some(QuestionAnswer {
+                            text: answer_text.to_string(),
+                            at: now_ms(),
+                            source,
+                            overridden_from: Some(src),
+                        });
+                    }
+                    Some(_) => {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::AlreadyAnswered,
+                            format!("question {qid} is already answered"),
+                        ));
+                    }
+                    None => {
+                        q.answer = Some(QuestionAnswer {
+                            text: answer_text.to_string(),
+                            at: now_ms(),
+                            source,
+                            overridden_from: None,
+                        });
+                    }
                 }
-                q.answer = Some(QuestionAnswer {
-                    text: answer_text.to_string(),
-                    at: now_ms(),
-                });
+                let answered_safety = q.safety.is_some();
                 answered_question = Some(q.clone());
+                if answered_safety {
+                    t.clear_attention();
+                }
                 let was_done = t.status == Status::Done;
                 if !t.has_open_questions() {
                     if t.exec_session_id.is_some() {
@@ -2574,7 +2819,37 @@ impl TaskManagerEngine {
                     "answered question missing after mutation",
                 ));
             };
-            let brief = briefs::question_answer_brief(&updated, answered, answer_text);
+            if overrode_auto {
+                self.record_decision(
+                    AutoDecision::autonomy(
+                        "question-user-override",
+                        "user",
+                        format!("用户覆盖问题 {} 的自动答案：{answer_text}", answered.id),
+                        now_ms(),
+                    )
+                    .for_project(updated.project.clone())
+                    .for_task(updated.id.clone()),
+                );
+            } else if source.is_auto() {
+                self.record_decision(
+                    AutoDecision::autonomy(
+                        "question-timeout-default",
+                        source.as_str(),
+                        format!("问题 {} 超时按默认答复：{answer_text}", answered.id),
+                        now_ms(),
+                    )
+                    .for_project(updated.project.clone())
+                    .for_task(updated.id.clone()),
+                );
+            }
+            let brief = if source.is_auto() {
+                match answered.answer.as_ref() {
+                    Some(ans) => briefs::auto_answer_brief(&updated, answered, ans),
+                    None => briefs::question_answer_brief(&updated, answered, answer_text),
+                }
+            } else {
+                briefs::question_answer_brief(&updated, answered, answer_text)
+            };
             let mut final_updated = updated.clone();
             let mut delivered = "none".to_string();
             let mut switched_test_session = false;
@@ -2607,7 +2882,11 @@ impl TaskManagerEngine {
                         .deliver_message(DeliverMessageRequest {
                             session_id: target.to_string(),
                             text: brief.clone(),
-                            source: MessageSourceKind::User,
+                            source: if source.is_auto() {
+                                MessageSourceKind::TaskManager
+                            } else {
+                                MessageSourceKind::User
+                            },
                             attachments: Vec::new(),
                         })
                         .await
@@ -2943,7 +3222,55 @@ impl TaskManagerEngine {
                         report,
                     };
                     (updated, post, Some(msg))
+                } else if existing.test_round >= MAX_TEST_ROUNDS
+                    && self.autonomy().level != AutonomyLevel::L0
+                {
+                    let risk_note = format!(
+                        "开发↔测试往返达到熔断上限（{} 轮），测试第 {} 次打回仍有未收敛意见：{}",
+                        MAX_TEST_ROUNDS,
+                        existing.test_round + 1,
+                        trimmed.chars().take(400).collect::<String>()
+                    );
+                    let attention = format!(
+                        "开发↔测试往返达到熔断上限（{} 轮），测试意见未收敛，已按风险标记完成任务并放行下游与验收",
+                        MAX_TEST_ROUNDS
+                    );
+                    let report_clone = report.clone();
+                    let updated = self.store.mutate_task(tid, |t| {
+                        t.push_report(report_clone);
+                        t.status = Status::Done;
+                        t.phase = TaskPhase::Done;
+                        t.test_nudge_count = 0;
+                        t.pending_acceptance_feedback = None;
+                        t.pause_reason = None;
+                        t.mark_attention(attention.clone());
+                        t.push_risk_note(risk_note.clone());
+                        t.acknowledged = !t.needs_review;
+                        t.title = strip_done_title_suffix(&t.title);
+                        Ok(())
+                    })?;
+                    self.record_decision(
+                        AutoDecision::autonomy(
+                            "test-circuit-breaker-risk-continue",
+                            "auto-risk",
+                            format!(
+                                "任务 {} 触发开发↔测试熔断上限（{} 轮），按风险标记完成并放行下游与验收：{risk_note}",
+                                updated.id, MAX_TEST_ROUNDS
+                            ),
+                            now_ms(),
+                        )
+                        .for_project(existing.project.clone())
+                        .for_task(existing.id.clone()),
+                    );
+                    let post = PostAction::Finished {
+                        project: updated.project.clone(),
+                        goal_id: updated.goal_id.clone(),
+                        report,
+                    };
+                    let msg = format!("测试打回触发熔断上限（{} 轮），测试意见未收敛，任务 {} 已按风险标记完成并放行下游与验收（needsAttention）。", MAX_TEST_ROUNDS, updated.id);
+                    (updated, post, Some(msg))
                 } else if existing.test_round >= MAX_TEST_ROUNDS {
+                    // L0 严格回退：保留旧的 Paused + 阻塞问题行为。
                     let reason = format!(
                         "开发↔测试往返达到熔断上限（{} 轮），测试仍发现问题，已暂停等待人工处理。",
                         MAX_TEST_ROUNDS
@@ -2971,6 +3298,11 @@ impl TaskManagerEngine {
                             blocking: true,
                             at: now_ms(),
                             answer: None,
+
+                            safety: None,
+                            default_answer: None,
+                            options: Vec::new(),
+                            deadline_at: None,
                         });
                         Ok(())
                     })?;
@@ -3238,7 +3570,9 @@ impl TaskManagerEngine {
                             q.answer = Some(QuestionAnswer {
                                 text: "用户操作：继续再跑 1 轮开发↔测试".into(),
                                 at: now_ms(),
-                            });
+                source: AnswerSource::User,
+                overridden_from: None,
+            });
                         }
                     }
                     Ok(())
@@ -3280,7 +3614,9 @@ impl TaskManagerEngine {
                             q.answer = Some(QuestionAnswer {
                                 text: "用户操作：跳过测试直接放行".into(),
                                 at: now_ms(),
-                            });
+                source: AnswerSource::User,
+                overridden_from: None,
+            });
                         }
                     }
                     Ok(())
@@ -3662,8 +3998,9 @@ impl TaskManagerEngine {
             }
             return;
         }
+        let auto_finalize = self.autonomy().level.auto_defaults();
         if let Some((next_graph, updates)) =
-            graph::sync_graph_with_tasks(project, existing, &proj_tasks, now_ms())
+            graph::sync_graph_with_tasks(project, existing, &proj_tasks, now_ms(), auto_finalize)
         {
             for (tid, gid) in updates {
                 let _ = self.store.mutate_task(&tid, |t| {
@@ -4148,6 +4485,10 @@ impl TaskManagerEngine {
                         acceptance_last_note: None,
                         manual_guide,
                         skip_acceptance: gate_in.skip_acceptance.unwrap_or(false),
+                        auto_accept: gate_in.auto_accept.unwrap_or(true),
+                        review_window_until: None,
+                        risk_notes: Vec::new(),
+                        safety_sensitive: gate_in.safety_sensitive.unwrap_or(false),
                         created_at: stamp,
                         updated_at: stamp,
                     });
@@ -4580,6 +4921,13 @@ impl TaskManagerEngine {
                             needs_review: t_in.needs_review.unwrap_or(false),
                             acknowledged: false,
                             auto_retries: 0,
+
+                            needs_attention: false,
+                            attention_reason: None,
+                            risk_notes: Vec::new(),
+                            assumptions: Vec::new(),
+                            next_retry_at: None,
+                            retry_budget_used: 0,
                             questions: Vec::new(),
                             report: None,
                             reports: Vec::new(),
@@ -4990,6 +5338,324 @@ impl TaskManagerEngine {
         })
     }
 
+    /// 任务文本/问题声明是否触及安全敏感面（安全门：不自动答复、不自动接受、不自动继续）。
+    fn gate_safety_signal(
+        autonomy: &AutonomyConfig,
+        goal_ids: &[String],
+        tasks: &[TaskRecord],
+    ) -> Option<String> {
+        for t in tasks {
+            if !t
+                .goal_id
+                .as_deref()
+                .is_some_and(|g| goal_ids.iter().any(|x| x == g))
+            {
+                continue;
+            }
+            if let Some(cat) =
+                autonomy.safety_category(None, &format!("{} {}", t.title, t.content))
+            {
+                return Some(cat);
+            }
+            for q in &t.questions {
+                if let Some(cat) = autonomy.safety_category(q.safety.as_deref(), &q.text) {
+                    return Some(cat);
+                }
+            }
+        }
+        None
+    }
+
+    /// 自动接受已通过 AI 冒烟验收的 gate（L2+ 且 gate 允许自动接受、非安全敏感、未跳过自动验收）。
+    /// L2 记复议窗口，窗口内用户仍可 reject 覆写；L3 无窗口立即生效。返回是否发生自动接受。
+    pub async fn try_auto_accept_gate(&self, project: &str, gate_id: &str) -> bool {
+        let autonomy = self.autonomy();
+        if !autonomy.level.auto_accepts_gates() {
+            return false;
+        }
+        let project_root = project.trim();
+        let stamp = now_ms();
+        let mut safety_blocked: Option<(String, String)> = None;
+        let outcome: Option<(Vec<String>, String, Vec<String>)> = {
+            let _graph_guard = self.graph_locks.lock(project_root).await;
+            let Ok(Some(mut graph)) = self.store.get_graph(project_root) else {
+                return false;
+            };
+            let Ok(all_tasks) = self.store.list_tasks() else {
+                return false;
+            };
+            let proj_tasks: Vec<TaskRecord> = all_tasks
+                .into_iter()
+                .filter(|t| t.project == project_root)
+                .collect();
+            let Some(gate) = graph.gates.iter_mut().find(|g| g.id == gate_id) else {
+                return false;
+            };
+            let safety_cat = Self::gate_safety_signal(&autonomy, &gate.goal_ids, &proj_tasks);
+            if gate.safety_sensitive || safety_cat.is_some() {
+                let cat = safety_cat.unwrap_or_else(|| "已标记安全敏感".to_string());
+                let title = gate.title.clone();
+                let gids = gate.goal_ids.clone();
+                let reason = format!(
+                    "验收圈「{title}」触及安全敏感面（{cat}），保持人工验收（不自动接受）"
+                );
+                if !gate.risk_notes.iter().any(|n| n == &reason) {
+                    gate.risk_notes.push(reason.clone());
+                }
+                if !gate.safety_sensitive {
+                    gate.safety_sensitive = true;
+                    gate.updated_at = stamp;
+                }
+                graph.updated_at = stamp;
+                let _ = self.store.upsert_graph(&graph);
+                for t in &proj_tasks {
+                    if t
+                        .goal_id
+                        .as_deref()
+                        .is_some_and(|g| gids.iter().any(|x| x == g))
+                    {
+                        let _ = self.store.mutate_task(&t.id, |rec| {
+                            rec.mark_attention(reason.clone());
+                            rec.push_risk_note(reason.clone());
+                            Ok(())
+                        });
+                    }
+                }
+                safety_blocked = Some((title, cat));
+                None
+            } else if !gate.auto_accept
+                || gate.skip_acceptance
+                || !graph::is_gate_ready_for_human(gate)
+            {
+                return false;
+            } else {
+                let accepted_ids: Vec<String> = gate
+                    .goal_ids
+                    .iter()
+                    .filter(|gid| graph::is_goal_ready_for_gate(gate, gid, &proj_tasks))
+                    .cloned()
+                    .collect();
+                if accepted_ids.is_empty() {
+                    return false;
+                }
+                for gid in &accepted_ids {
+                    gate.decisions.insert(
+                        gid.clone(),
+                        GateDecision {
+                            verdict: GateVerdict::Accepted,
+                            note: Some("自动验收接受（AI 冒烟通过）；复议窗口内人工可 reject 覆写".to_string()),
+                            source: Some("auto".to_string()),
+                            approved_by: Some(format!("autonomy:{}", autonomy.level.as_str())),
+                            at: stamp,
+                        },
+                    );
+                }
+                gate.review_window_until = if autonomy.level.keeps_review_window() {
+                    Some(stamp + autonomy.acceptance_review_window_ms.max(0))
+                } else {
+                    None
+                };
+                gate.updated_at = stamp;
+                let gate_title = gate.title.clone();
+                graph.updated_at = stamp;
+                if self.store.upsert_graph(&graph).is_err() {
+                    return false;
+                }
+                let accepted_set: HashSet<&str> = accepted_ids.iter().map(String::as_str).collect();
+                let mut ack_sids: Vec<String> = Vec::new();
+                for t in &proj_tasks {
+                    if t.goal_id.as_deref().is_some_and(|g| accepted_set.contains(g)) {
+                        let _ = self.store.mutate_task(&t.id, |rec| {
+                            rec.acknowledged = true;
+                            Ok(())
+                        });
+                        if let Some(sid) = &t.exec_session_id {
+                            ack_sids.push(sid.clone());
+                        }
+                    }
+                }
+                Some((accepted_ids, gate_title, ack_sids))
+            }
+        };
+        if let Some((title, cat)) = safety_blocked {
+            self.record_decision(
+                AutoDecision::autonomy(
+                    "acceptance-safety-gate-human",
+                    "system",
+                    format!("验收圈「{title}」触及安全敏感面（{cat}），拒绝自动接受，保持人工验收并标 needsAttention"),
+                    stamp,
+                )
+                .for_project(project_root.to_string())
+                .for_gate(gate_id.to_string()),
+            );
+            return false;
+        }
+        let Some((accepted_ids, gate_title, ack_sids)) = outcome else {
+            return false;
+        };
+        for sid in &ack_sids {
+            self.clear_sidebar_shown(Some(sid));
+        }
+        self.record_decision(
+            AutoDecision::autonomy(
+                "acceptance-auto-accept",
+                "auto",
+                format!(
+                    "验收圈「{gate_title}」通过 AI 冒烟验收，按自治等级 {} 自动接受目标 {accepted_ids:?}",
+                    autonomy.level.as_str()
+                ),
+                stamp,
+            )
+            .for_project(project_root.to_string())
+            .for_gate(gate_id.to_string()),
+        );
+        let _ = self.schedule_ready_tasks(project_root).await;
+        true
+    }
+
+    /// 熔断/未裁决/阶梯耗尽时的风险放行：自动写 Accepted + riskNotes + needsAttention，
+    /// 放行下游与验收（事后仍可 reject 打回）。安全敏感 gate 永远不自动接受。
+    async fn auto_risk_accept_gate(
+        &self,
+        project_root: &str,
+        gate_id: &str,
+        risk_note: &str,
+        action: &str,
+    ) -> bool {
+        let autonomy = self.autonomy();
+        let stamp = now_ms();
+        let mut safety_blocked: Option<String> = None;
+        let outcome: Option<String> = {
+            let _graph_guard = self.graph_locks.lock(project_root).await;
+            let Ok(Some(mut graph)) = self.store.get_graph(project_root) else {
+                return false;
+            };
+            let proj_tasks: Vec<TaskRecord> = self
+                .store
+                .list_tasks()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.project == project_root)
+                .collect();
+            let Some(gate) = graph.gates.iter_mut().find(|g| g.id == gate_id) else {
+                return false;
+            };
+            let gate_goal_ids = gate.goal_ids.clone();
+            let title = gate.title.clone();
+            let safety_cat = Self::gate_safety_signal(&autonomy, &gate_goal_ids, &proj_tasks);
+            if gate.safety_sensitive || safety_cat.is_some() {
+                let cat = safety_cat.unwrap_or_else(|| "已标记安全敏感".to_string());
+                let reason = format!(
+                    "验收圈「{title}」触及安全敏感面（{cat}），保持人工验收（不自动接受）"
+                );
+                gate.safety_sensitive = true;
+                gate.acceptance_state = AcceptanceState::Blocked;
+                gate.acceptance_last_note = Some(reason.clone());
+                if !gate.risk_notes.iter().any(|n| n == &reason) {
+                    gate.risk_notes.push(reason.clone());
+                }
+                gate.updated_at = stamp;
+                graph.updated_at = stamp;
+                let _ = self.store.upsert_graph(&graph);
+                for t in &proj_tasks {
+                    if t.goal_id
+                        .as_deref()
+                        .is_some_and(|g| gate_goal_ids.iter().any(|x| x == g))
+                    {
+                        let _ = self.store.mutate_task(&t.id, |rec| {
+                            rec.mark_attention(reason.clone());
+                            rec.push_risk_note(reason.clone());
+                            Ok(())
+                        });
+                    }
+                }
+                safety_blocked = Some(cat);
+                None
+            } else {
+                for gid in &gate.goal_ids {
+                    gate.decisions.insert(
+                        gid.clone(),
+                        GateDecision {
+                            verdict: GateVerdict::Accepted,
+                            note: Some(format!("自动风险接受：{risk_note}（可事后 reject 打回）")),
+                            source: Some("auto-risk".to_string()),
+                            approved_by: Some(format!("autonomy:{}", autonomy.level.as_str())),
+                            at: stamp,
+                        },
+                    );
+                }
+                if !gate.risk_notes.iter().any(|n| n == risk_note) {
+                    gate.risk_notes.push(risk_note.to_string());
+                }
+                gate.review_window_until = if autonomy.level.keeps_review_window() {
+                    Some(stamp + autonomy.acceptance_review_window_ms.max(0))
+                } else {
+                    None
+                };
+                gate.acceptance_state = AcceptanceState::ReadyForHuman;
+                gate.acceptance_nudge_count = 0;
+                gate.acceptance_auto_retries = 0;
+                gate.updated_at = stamp;
+                graph.updated_at = stamp;
+                let _ = self.store.upsert_graph(&graph);
+                let attention = format!("验收圈「{title}」{risk_note}，已按风险标记放行，请人工复核");
+                let mut ack_sids = Vec::new();
+                for t in &proj_tasks {
+                    if t.goal_id
+                        .as_deref()
+                        .is_some_and(|g| gate_goal_ids.iter().any(|x| x == g))
+                    {
+                        let _ = self.store.mutate_task(&t.id, |rec| {
+                            rec.mark_attention(attention.clone());
+                            rec.push_risk_note(risk_note.to_string());
+                            if rec.status == Status::Done {
+                                rec.acknowledged = !rec.needs_review;
+                            }
+                            Ok(())
+                        });
+                        if let Some(sid) = &t.exec_session_id {
+                            ack_sids.push(sid.clone());
+                        }
+                    }
+                }
+                for sid in &ack_sids {
+                    self.clear_sidebar_shown(Some(sid));
+                }
+                Some(title)
+            }
+        };
+        if let Some(cat) = safety_blocked {
+            self.record_decision(
+                AutoDecision::autonomy(
+                    "acceptance-safety-gate-human",
+                    "system",
+                    format!("验收圈「{gate_id}」触及安全敏感面（{cat}），拒绝风险自动接受，保持人工验收并标 needsAttention"),
+                    stamp,
+                )
+                .for_project(project_root.to_string())
+                .for_gate(gate_id.to_string()),
+            );
+            return false;
+        }
+        let Some(title) = outcome else {
+            return false;
+        };
+        self.record_decision(
+            AutoDecision::autonomy(
+                action,
+                "auto-risk",
+                format!(
+                    "验收圈「{title}」{risk_note}，按自治等级 {} 自动风险接受并标记 needsAttention/riskNotes",
+                    autonomy.level.as_str()
+                ),
+                stamp,
+            )
+            .for_project(project_root.to_string())
+            .for_gate(gate_id.to_string()),
+        );
+        let _ = self.schedule_ready_tasks(project_root).await;
+        true
+    }
     /// Check whether any acceptance gate in `project` now has all linked goals done (tested)
     /// and should launch or re-enter its Acceptance Session.
     /// Must NOT be called while holding `task_locks`.
@@ -5539,15 +6205,50 @@ impl TaskManagerEngine {
                     .await;
             }
 
+            let auto_accepted = self.try_auto_accept_gate(&project_root, gate_id).await;
+            let (final_graph, summary) = if auto_accepted {
+                let graph = self
+                    .store
+                    .get_graph(&project_root)?
+                    .ok_or_else(|| OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found"))?;
+                let level = self.autonomy().level;
+                (
+                    graph,
+                    format!(
+                        "验收圈「{}」已通过冒烟验收并按自治等级 {} 自动接受目标（人工测试文档已写入验收面板；复议窗口内可 reject 打回）。",
+                        gate_snapshot.title,
+                        level.as_str()
+                    ),
+                )
+            } else {
+                let graph = self
+                    .store
+                    .get_graph(&project_root)?
+                    .unwrap_or(updated_graph);
+                let safety_blocked = graph
+                    .gates
+                    .iter()
+                    .find(|g| g.id == gate_id)
+                    .is_some_and(|g| g.safety_sensitive);
+                let summary = if safety_blocked {
+                    format!(
+                        "验收圈「{}」已通过冒烟验收，但触及安全敏感面（安全门），保持人工验收、不自动接受；人工测试文档已写入验收面板。",
+                        gate_snapshot.title
+                    )
+                } else {
+                    format!("验收圈「{}」已通过冒烟验收，人工测试文档已写入验收面板，现等待用户人工验收。", gate_snapshot.title)
+                };
+                (
+                    graph,
+                    summary,
+                )
+            };
             return Ok(AcceptanceSubmitResult {
                 gate_id: gate_id.to_string(),
                 verdict: "pass".to_string(),
                 acceptance_state: AcceptanceState::ReadyForHuman,
-                summary: format!(
-                    "验收圈「{}」已通过冒烟验收，人工测试文档已写入验收面板，现等待用户人工验收。",
-                    gate_snapshot.title
-                ),
-                graph: updated_graph,
+                summary,
+                graph: final_graph,
             });
         }
 
@@ -5572,17 +6273,9 @@ impl TaskManagerEngine {
         }
 
         enum RejectOutcome {
-            Blocked {
-                graph: ProjectGraph,
-                gate_title: String,
-                task_ids: Vec<(String, String)>,
-            },
-            Routed {
-                graph: ProjectGraph,
-                gate_title: String,
-                round: u32,
-                targets: Vec<(String, String)>,
-            },
+            Blocked { graph: ProjectGraph, gate_title: String, task_ids: Vec<(String, String)> },
+            AutoRiskAccept { gate_title: String, note: String },
+            Routed { graph: ProjectGraph, gate_title: String, round: u32, targets: Vec<(String, String)> },
         }
 
         let outcome = {
@@ -5648,7 +6341,22 @@ impl TaskManagerEngine {
                     .collect::<Vec<_>>()
                     .join("；")
             });
-            if gate.acceptance_round >= MAX_ACCEPTANCE_ROUNDS {
+            if gate.acceptance_round >= MAX_ACCEPTANCE_ROUNDS
+                && self.autonomy().level != AutonomyLevel::L0
+            {
+                gate.acceptance_nudge_count = 0;
+                gate.acceptance_auto_retries = 0;
+                gate.acceptance_last_note = Some(format!(
+                    "验收打回达到外环上限（{} 轮），按风险标记放行并保留验收意见：{combined_note}",
+                    MAX_ACCEPTANCE_ROUNDS
+                ));
+                gate.updated_at = stamp;
+                graph.updated_at = stamp;
+                self.store.upsert_graph(&graph)?;
+                let _ = targets;
+                RejectOutcome::AutoRiskAccept { gate_title, note: combined_note }
+            } else if gate.acceptance_round >= MAX_ACCEPTANCE_ROUNDS {
+                // L0 严格回退：保留旧的 Blocked + 暂停任务 + 阻塞问题行为。
                 gate.acceptance_state = AcceptanceState::Blocked;
                 gate.acceptance_nudge_count = 0;
                 gate.acceptance_auto_retries = 0;
@@ -5677,6 +6385,8 @@ impl TaskManagerEngine {
                         GateDecision {
                             verdict: GateVerdict::Rejected,
                             note: Some(reason.clone()),
+                            source: Some("user".into()),
+                            approved_by: None,
                             at: stamp,
                         },
                     );
@@ -5714,6 +6424,11 @@ impl TaskManagerEngine {
                             blocking: true,
                             at: now_ms(),
                             answer: None,
+
+                            safety: None,
+                            default_answer: None,
+                            options: Vec::new(),
+                            deadline_at: None,
                         });
                         Ok(())
                     }) {
@@ -5730,12 +6445,30 @@ impl TaskManagerEngine {
                     graph,
                 })
             }
-            RejectOutcome::Routed {
-                graph,
-                gate_title,
-                round,
-                targets,
-            } => {
+            RejectOutcome::AutoRiskAccept { gate_title, note } => {
+                let risk_note = format!(
+                    "外环验收打回达到上限（{MAX_ACCEPTANCE_ROUNDS} 轮），保留验收意见：{note}"
+                );
+                self.auto_risk_accept_gate(
+                    &project_root,
+                    gate_id,
+                    &risk_note,
+                    "acceptance-circuit-breaker-risk-accept",
+                )
+                .await;
+                let graph = self
+                    .store
+                    .get_graph(&project_root)?
+                    .ok_or_else(|| OrchestratorError::new(ErrorCode::TaskNotFound, "project graph not found"))?;
+                Ok(AcceptanceSubmitResult {
+                    gate_id: gate_id.to_string(),
+                    verdict: "reject".to_string(),
+                    acceptance_state: AcceptanceState::ReadyForHuman,
+                    summary: format!("验收圈「{gate_title}」外环打回达到上限（{MAX_ACCEPTANCE_ROUNDS} 轮），已按风险标记自动接受并放行下游（保留验收意见，可事后 reject 打回，needsAttention 已标记）。"),
+                    graph,
+                })
+            }
+            RejectOutcome::Routed { graph, gate_title, round, targets } => {
                 for (tid, reason) in targets {
                     let _task_guard = self.task_locks.lock(&tid).await;
                     let Ok(task) = self.load_task(&tid) else {
@@ -6089,7 +6822,9 @@ impl TaskManagerEngine {
                             GateDecision {
                                 verdict: GateVerdict::Accepted,
                                 note: note.clone(),
-                                at: stamp,
+                                source: Some("user".into()),
+                            approved_by: None,
+                            at: stamp,
                             },
                         );
                     }
@@ -6176,6 +6911,8 @@ impl TaskManagerEngine {
                         GateDecision {
                             verdict: GateVerdict::Rejected,
                             note: Some(note.to_string()),
+                            source: Some("user".into()),
+                            approved_by: None,
                             at: stamp,
                         },
                     );
@@ -6183,6 +6920,7 @@ impl TaskManagerEngine {
                     gate.acceptance_round = 0;
                     gate.acceptance_nudge_count = 0;
                     gate.acceptance_auto_retries = 0;
+                    gate.review_window_until = None;
                     gate.acceptance_last_note = Some(format!("人工验收打回：{note}"));
                     gate.updated_at = stamp;
                     let gate_title = gate.title.clone();
@@ -6459,10 +7197,7 @@ impl TaskManagerEngine {
                             && (q.text.starts_with("[验收外环熔断]")
                                 || q.text.starts_with("[验收会话无结论]"))
                         {
-                            q.answer = Some(QuestionAnswer {
-                                text: note.to_string(),
-                                at: now_ms(),
-                            });
+                            q.answer = Some(QuestionAnswer::user(note.to_string(), now_ms()));
                         }
                     }
                 }
@@ -6650,6 +7385,120 @@ impl TaskManagerEngine {
         let idle_threshold = idle_ms.unwrap_or(DEFAULT_RECONCILE_IDLE_MS).max(0);
         let max_scan = limit.unwrap_or(DEFAULT_RECONCILE_LIMIT);
         let now = now_ms();
+        let autonomy = self.autonomy();
+
+        // 自动决策扫描（L1 超时默认 / L2+ 自动验收接受 / 复议窗口到期审计）。
+        if autonomy.level.accepts_timeout_defaults() {
+            let due: Vec<(String, String, String)> = self
+                .store
+                .list_tasks()
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|t| {
+                    t.questions
+                        .iter()
+                        .filter(|q| {
+                            q.answer.is_none()
+                                && q.safety.is_none()
+                                && q.deadline_at.is_some_and(|d| d <= now)
+                        })
+                        .map(|q| {
+                            let answer = q
+                                .explicit_default()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| "按最保守的最小改动方案继续，不改动现有数据与配置".to_string());
+                            (t.id.clone(), q.id.clone(), answer)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .take(max_scan)
+                .collect();
+            for (tid, qid, answer) in due {
+                let _ = self
+                    .answer_question_with_source(&tid, &qid, &answer, AnswerSource::TimeoutDefault)
+                    .await;
+            }
+        }
+        // L1 草稿目标定时自动定型；L2+ 已在 sync 中立即定型。
+        if autonomy.level == AutonomyLevel::L1 {
+            let graphs = self.store.list_graphs().unwrap_or_default();
+            for mut g in graphs {
+                let mut changed = false;
+                let mut finalized_ids: Vec<String> = Vec::new();
+                for goal in &mut g.goals {
+                    if !goal.finalized && now.saturating_sub(goal.updated_at) >= autonomy.goal_auto_finalize_ms {
+                        goal.finalized = true;
+                        goal.updated_at = now;
+                        finalized_ids.push(goal.id.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    g.updated_at = now;
+                    let project = g.project.clone();
+                    if self.store.upsert_graph(&g).is_ok() {
+                        self.record_decision(
+                            AutoDecision::autonomy(
+                                "goal-auto-finalize",
+                                "timeout-default",
+                                format!("L1：草稿目标 {finalized_ids:?} 超过 {}ms 未编辑，自动定型", autonomy.goal_auto_finalize_ms),
+                                now,
+                            )
+                            .for_project(project),
+                        );
+                    }
+                }
+            }
+        }
+        // 复议窗口到期：保留自动接受结果并清窗口（审计留痕）；窗口内用户 reject 仍可覆写。
+        if autonomy.level.auto_accepts_gates() {
+            let gates: Vec<(String, String, bool, bool)> = self
+                .store
+                .list_graphs()
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|g| {
+                    let proj = g.project.clone();
+                    g.gates.into_iter().map(move |gt| {
+                        let expired = gt
+                            .review_window_until
+                            .is_some_and(|u| u <= now);
+                        let auto_ready = matches!(gt.acceptance_state, AcceptanceState::ReadyForHuman)
+                            && gt.auto_accept
+                            && !gt.safety_sensitive
+                            && !gt.skip_acceptance;
+                        (proj.clone(), gt.id, expired, auto_ready)
+                    })
+                })
+                .collect();
+            for (proj, gate_id, expired, auto_ready) in gates {
+                if expired {
+                    let _graph_guard = self.graph_locks.lock(&proj).await;
+                    if let Ok(Some(mut g)) = self.store.get_graph(&proj)
+                        && let Some(gt) = g.gates.iter_mut().find(|x| x.id == gate_id)
+                        && gt.review_window_until.is_some_and(|u| u <= now)
+                    {
+                        gt.review_window_until = None;
+                        gt.updated_at = now;
+                        g.updated_at = now;
+                        if self.store.upsert_graph(&g).is_ok() {
+                            self.record_decision(
+                                AutoDecision::autonomy(
+                                    "acceptance-review-window-expired",
+                                    "auto",
+                                    format!("验收圈 {} 复议窗口到期，自动接受结果生效", gate_id),
+                                    now,
+                                )
+                                .for_project(proj.clone()),
+                            );
+                        }
+                    }
+                }
+                if auto_ready {
+                    let _ = self.try_auto_accept_gate(&proj, &gate_id).await;
+                }
+            }
+        }
 
         let running: Vec<TaskRecord> = self
             .store
@@ -6720,6 +7569,89 @@ impl TaskManagerEngine {
                 .as_ref()
                 .is_some_and(|(_, m)| Self::is_quota_error_text(m));
             let phase_key = Self::task_error_key(&fresh.id, fresh.phase);
+            // L0 保持旧行为（立即重试、不退避、不记账）；L1+ 走失败分类 + 指数退避 full jitter + 总预算。
+            if autonomy.level != AutonomyLevel::L0
+                && fresh.next_retry_at.is_some_and(|t| t > now)
+            {
+                continue;
+            }
+            let failure_class = crate::models::classify_failure_text(err_note);
+            let budget_exhausted =
+                autonomy.level != AutonomyLevel::L0 && fresh.retry_budget_used >= autonomy.retry.budget;
+            if budget_exhausted {
+                let reason = format!(
+                    "自动重试预算耗尽（已用 {}/{} 次，失败类别 {}：{err_note}），冻结自动重试并转 needsAttention 等待人工处理。",
+                    fresh.retry_budget_used,
+                    autonomy.retry.budget,
+                    failure_class.as_str()
+                );
+                if let Some(sid) = active_sid {
+                    self.clear_session_error(sid);
+                }
+                if self
+                    .store
+                    .mutate_task(&fresh.id, |t| {
+                        t.status = Status::Waiting;
+                        t.pause_reason = Some(reason.clone());
+                        t.needs_attention = true;
+                        t.attention_reason = Some(reason.clone());
+                        t.next_retry_at = None;
+                        t.push_report(TaskReport {
+                            text: reason.clone(),
+                            at: now_ms(),
+                            evidence: None,
+                            status: Some("needs-attention".to_string()),
+                        });
+                        Ok(())
+                    })
+                    .is_ok()
+                {
+                    self.record_decision(
+                        AutoDecision::autonomy("retry-budget-freeze", "auto", reason, now_ms())
+                            .for_project(fresh.project.clone())
+                            .for_task(fresh.id.clone()),
+                    );
+                    failed += 1;
+                }
+                continue;
+            }
+            if autonomy.level != AutonomyLevel::L0
+                && fresh.next_retry_at.is_none()
+                && !is_quota
+                && fresh.auto_retries < MAX_AUTO_RETRIES
+            {
+                let attempt = fresh.auto_retries + 1;
+                let seed = (now as u64)
+                    ^ fresh
+                        .id
+                        .bytes()
+                        .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(u64::from(b)));
+                let delay = autonomy.retry.delay_ms(attempt, seed);
+                if self
+                    .store
+                    .mutate_task(&fresh.id, |t| {
+                        t.next_retry_at = Some(now + delay);
+                        t.retry_budget_used = t.retry_budget_used.saturating_add(1);
+                        Ok(())
+                    })
+                    .is_ok()
+                {
+                    self.record_decision(
+                        AutoDecision::autonomy(
+                            "retry-backoff",
+                            "auto",
+                            format!(
+                                "任务失败归类 {}（{err_note}），第 {attempt} 次重试排期退避 {delay}ms（full jitter）",
+                                failure_class.as_str()
+                            ),
+                            now,
+                        )
+                        .for_project(fresh.project.clone())
+                        .for_task(fresh.id.clone()),
+                    );
+                }
+                continue;
+            }
 
             if !is_quota && fresh.auto_retries < MAX_AUTO_RETRIES {
                 let attempt = fresh.auto_retries + 1;
@@ -6730,6 +7662,7 @@ impl TaskManagerEngine {
                     .store
                     .mutate_task(&fresh.id, |t| {
                         t.auto_retries = attempt;
+                        t.next_retry_at = None;
                         Ok(())
                     })
                     .is_ok()
@@ -6810,11 +7743,29 @@ impl TaskManagerEngine {
                         .is_ok()
                     };
                     if escalated_ok {
+                        let _ = self.store.mutate_task(&fresh.id, |t| {
+                            t.next_retry_at = None;
+                            t.retry_budget_used = t.retry_budget_used.saturating_add(1);
+                            Ok(())
+                        });
+                        self.record_decision(
+                            AutoDecision::autonomy(
+                                "failure-escalation",
+                                "auto",
+                                format!(
+                                    "任务失败归类 {}（{err_note}），原模型连续重试 {MAX_AUTO_RETRIES} 次未恢复，已升级新模型并新开会话接力",
+                                    failure_class.as_str()
+                                ),
+                                now_ms(),
+                            )
+                            .for_project(fresh.project.clone())
+                            .for_task(fresh.id.clone()),
+                        );
                         retried += 1;
                     }
                 } else {
                     let reason = format!(
-                        "执行会话在最高档模型（{}）连续重试 {} 次仍失败（{}），已标记失败，请人工检查后重试。",
+                        "执行会话在最高档模型（{}）连续重试 {} 次仍失败（{}），已标记失败并转 needsAttention，请人工检查后重试。",
                         cur_model.unwrap_or("默认模型"),
                         MAX_AUTO_RETRIES,
                         err_note
@@ -6824,6 +7775,9 @@ impl TaskManagerEngine {
                         .mutate_task(&fresh.id, |t| {
                             t.status = Status::Failed;
                             t.acknowledged = false;
+                            t.next_retry_at = None;
+                            t.needs_attention = true;
+                            t.attention_reason = Some(reason.clone());
                             t.push_report(TaskReport {
                                 text: reason,
                                 at: now_ms(),
@@ -6834,6 +7788,19 @@ impl TaskManagerEngine {
                         })
                         .is_ok()
                     {
+                        self.record_decision(
+                            AutoDecision::autonomy(
+                                "failure-escalation-exhausted",
+                                "auto",
+                                format!(
+                                    "任务失败归类 {}，最高档模型连续重试 {MAX_AUTO_RETRIES} 次仍失败，标记 Failed 并转 needsAttention",
+                                    failure_class.as_str()
+                                ),
+                                now_ms(),
+                            )
+                            .for_project(fresh.project.clone())
+                            .for_task(fresh.id.clone()),
+                        );
                         failed += 1;
                     }
                 }
@@ -7012,37 +7979,55 @@ impl TaskManagerEngine {
                     if let Some(sid) = acc_sid {
                         self.clear_session_error(sid);
                     }
-                    if let Ok(tasks) = self.store.list_tasks()
-                        && let Some(tid) = tasks
-                            .into_iter()
-                            .find(|tk| {
-                                tk.project == project_root
-                                    && tk
-                                        .goal_id
-                                        .as_deref()
-                                        .is_some_and(|gid| gids.iter().any(|x| x == gid))
-                            })
-                            .map(|tk| tk.id)
-                    {
-                        let _tg = self.task_locks.lock(&tid).await;
-                        if let Ok(updated) = self.store.mutate_task(&tid, |rec| {
-                            rec.mark_paused(
-                                format!("验收圈「{gate_title}」在最高档模型重试上限后仍失败，等待人工介入"),
-                                PauseSource::Engine,
-                            );
-                            rec.acknowledged = false;
-                            rec.questions.push(TaskQuestion {
-                                id: uuid::Uuid::new_v4().to_string(),
-                                text: format!("[验收会话无结论] 验收圈「{gate_title}」在最高档模型连续重试 {MAX_AUTO_RETRIES} 次仍失败（{err_note}）。"),
-                                recommendation: Some("检查服务端或验收会话后，点击「重跑验收」或「跳过自动验收」".into()),
-                                blocking: true,
-                                at: now_ms(),
-                                answer: None,
-                            });
-                            Ok(())
-                        }) {
-                            notify_user_auto_paused(&updated);
+                    if self.autonomy().level == AutonomyLevel::L0 {
+                        // L0 严格回退：保留旧的暂停任务 + 阻塞问题行为（含自动暂停来源归属与通知）。
+                        if let Ok(tasks) = self.store.list_tasks()
+                            && let Some(tid) = tasks
+                                .into_iter()
+                                .find(|tk| {
+                                    tk.project == project_root
+                                        && tk
+                                            .goal_id
+                                            .as_deref()
+                                            .is_some_and(|gid| gids.iter().any(|x| x == gid))
+                                })
+                                .map(|tk| tk.id)
+                        {
+                            let _tg = self.task_locks.lock(&tid).await;
+                            if let Ok(updated) = self.store.mutate_task(&tid, |rec| {
+                                rec.mark_paused(
+                                    format!("验收圈「{gate_title}」在最高档模型重试上限后仍失败，等待人工介入"),
+                                    PauseSource::Engine,
+                                );
+                                rec.acknowledged = false;
+                                rec.questions.push(TaskQuestion {
+                                    id: uuid::Uuid::new_v4().to_string(),
+                                    text: format!("[验收会话无结论] 验收圈「{gate_title}」在最高档模型连续重试 {MAX_AUTO_RETRIES} 次仍失败（{err_note}）。"),
+                                    recommendation: Some("检查服务端或验收会话后，点击「重跑验收」或「跳过自动验收」".into()),
+                                    blocking: true,
+                                    at: now_ms(),
+                                    answer: None,
+                                    safety: None,
+                                    default_answer: None,
+                                    options: Vec::new(),
+                                    deadline_at: None,
+                                });
+                                Ok(())
+                            }) {
+                                notify_user_auto_paused(&updated);
+                            }
                         }
+                    } else {
+                        let risk_note = format!(
+                            "验收会话在最高档模型连续重试 {MAX_AUTO_RETRIES} 次仍失败（{err_note}），降级为跳过自动验收并按风险标记放行"
+                        );
+                        self.auto_risk_accept_gate(
+                            &project_root,
+                            &gate_id,
+                            &risk_note,
+                            "acceptance-ladder-exhausted-risk-accept",
+                        )
+                        .await;
                     }
                     failed += 1;
                 }
@@ -7347,70 +8332,124 @@ impl TaskManagerEngine {
                 if submitted_verdict {
                     continue;
                 }
-                let _task_guard = self.task_locks.lock(&t.id).await;
-                let Ok(Some(fresh)) = self.store.get_task(&t.id) else {
-                    continue;
-                };
-                if fresh.status != Status::Running || fresh.phase != TaskPhase::Testing {
-                    continue;
-                }
-                if let Some(raw) = reply_text
-                    && Self::is_in_band_quota_or_error_reply(raw)
+                let mut risk_finished: Option<String> = None;
                 {
-                    let err_reason = serde_json::json!({
-                        "kind": "error",
-                        "error": { "code": "QUOTA", "message": raw }
-                    });
-                    self.record_session_error(session_id, Some(&err_reason))
-                        .await;
-                    continue;
-                }
-                if let Some(raw) = reply_text {
-                    let capped: String = raw.chars().take(12_000).collect();
-                    let _ = self.store.mutate_task(&fresh.id, |rec| {
-                        rec.push_report(TaskReport {
-                            text: capped,
-                            at: now_ms(),
-                            evidence: None,
-                            status: Some("test-reply".to_string()),
-                        });
-                        Ok(())
-                    });
-                }
-                if fresh.test_nudge_count < MAX_VERDICT_NUDGES {
-                    let _ = self.store.mutate_task(&fresh.id, |rec| {
-                        rec.test_nudge_count += 1;
-                        Ok(())
-                    });
-                    let nudge = briefs::verdict_nudge_brief(false, &format!("任务 `{}`", fresh.id));
-                    let _ = self
-                        .bridge
-                        .deliver_message(DeliverMessageRequest {
-                            session_id: session_id.to_string(),
-                            text: nudge,
-                            source: MessageSourceKind::TaskManager,
-                            attachments: Vec::new(),
-                        })
-                        .await;
-                } else {
-                    if let Ok(updated) = self.store.mutate_task(&fresh.id, |rec| {
-                        rec.mark_paused(
-                            "测试会话结束回复但未提交正式裁决（pass/reject），已暂停等待人工处理",
-                            PauseSource::Engine,
-                        );
-                        rec.acknowledged = false;
-                        rec.questions.push(TaskQuestion {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            text: "[测试会话未提交裁决] 测试会话已回复但未调用 task_report(verdict)，系统拒绝静默放行。".into(),
-                            recommendation: Some("打开测试会话确认或点击「继续再跑 1 轮」/「跳过测试直接放行」".into()),
-                            blocking: true,
-                            at: now_ms(),
-                            answer: None,
-                        });
-                        Ok(())
-                    }) {
-                        notify_user_auto_paused(&updated);
+                    let _task_guard = self.task_locks.lock(&t.id).await;
+                    let Ok(Some(fresh)) = self.store.get_task(&t.id) else {
+                        continue;
+                    };
+                    if fresh.status != Status::Running || fresh.phase != TaskPhase::Testing {
+                        continue;
                     }
+                    if let Some(raw) = reply_text
+                        && Self::is_in_band_quota_or_error_reply(raw)
+                    {
+                        let err_reason = serde_json::json!({
+                            "kind": "error",
+                            "error": { "code": "QUOTA", "message": raw }
+                        });
+                        self.record_session_error(session_id, Some(&err_reason)).await;
+                        continue;
+                    }
+                    if let Some(raw) = reply_text {
+                        let capped: String = raw.chars().take(12_000).collect();
+                        let _ = self.store.mutate_task(&fresh.id, |rec| {
+                            rec.push_report(TaskReport {
+                                text: capped,
+                                at: now_ms(),
+                                evidence: None,
+                                status: Some("test-reply".to_string()),
+                            });
+                            Ok(())
+                        });
+                    }
+                    if fresh.test_nudge_count < MAX_VERDICT_NUDGES {
+                        let _ = self.store.mutate_task(&fresh.id, |rec| {
+                            rec.test_nudge_count += 1;
+                            Ok(())
+                        });
+                        let nudge = briefs::verdict_nudge_brief(false, &format!("任务 `{}`", fresh.id));
+                        let _ = self
+                            .bridge
+                            .deliver_message(DeliverMessageRequest {
+                                session_id: session_id.to_string(),
+                                text: nudge,
+                                source: MessageSourceKind::TaskManager,
+                                attachments: Vec::new(),
+                            })
+                            .await;
+                    } else if self.autonomy().level == AutonomyLevel::L0 {
+                        // L0 严格回退：保留旧的 Paused + 阻塞问题行为（含自动暂停来源归属与通知）。
+                        if let Ok(updated) = self.store.mutate_task(&fresh.id, |rec| {
+                            rec.mark_paused(
+                                "测试会话结束回复但未提交正式裁决（pass/reject），已暂停等待人工处理",
+                                PauseSource::Engine,
+                            );
+                            rec.acknowledged = false;
+                            rec.questions.push(TaskQuestion {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                text: "[测试会话未提交裁决] 测试会话已回复但未调用 task_report(verdict)，系统拒绝静默放行。".into(),
+                                recommendation: Some("打开测试会话确认或点击「继续再跑 1 轮」/「跳过测试直接放行」".into()),
+                                blocking: true,
+                                at: now_ms(),
+                                answer: None,
+                                safety: None,
+                                default_answer: None,
+                                options: Vec::new(),
+                                deadline_at: None,
+                            });
+                            Ok(())
+                        }) {
+                            notify_user_auto_paused(&updated);
+                        }
+                    } else {
+                        // S5：重试后仍无 verdict → 未裁决按风险标记继续（不 Paused、不挂阻塞问题）。
+                        let reply_excerpt = reply_text
+                            .map(|r| r.chars().take(400).collect::<String>())
+                            .unwrap_or_default();
+                        let risk_note = if reply_excerpt.is_empty() {
+                            "测试会话反复结束但未调用 task_report(verdict)，记为 inconclusive 并按风险标记继续".to_string()
+                        } else {
+                            format!("测试会话未调用 task_report(verdict)（inconclusive）：{reply_excerpt}")
+                        };
+                        let attention = "测试会话未提交正式裁决，已按未裁决风险标记完成并放行下游与验收".to_string();
+                        let report_text = format!(
+                            "测试会话结束回复但未提交正式裁决（pass/reject），inconclusive；系统按未裁决风险标记继续。{reply_excerpt}"
+                        );
+                        let _ = self.store.mutate_task(&fresh.id, |rec| {
+                            rec.status = Status::Done;
+                            rec.phase = TaskPhase::Done;
+                            rec.pause_reason = None;
+                            rec.test_nudge_count = 0;
+                            rec.pending_acceptance_feedback = None;
+                            rec.push_report(TaskReport {
+                                text: report_text,
+                                at: now_ms(),
+                                evidence: None,
+                                status: Some("inconclusive".to_string()),
+                            });
+                            rec.mark_attention(attention);
+                            rec.push_risk_note(risk_note);
+                            rec.acknowledged = !rec.needs_review;
+                            rec.title = strip_done_title_suffix(&rec.title);
+                            Ok(())
+                        });
+                        self.record_decision(
+                            AutoDecision::autonomy(
+                                "test-verdict-inconclusive-risk-continue",
+                                "auto-risk",
+                                format!("任务 {} 测试会话未提交正式裁决（inconclusive），按风险标记完成并放行下游与验收", fresh.id),
+                                now_ms(),
+                            )
+                            .for_project(fresh.project.clone())
+                            .for_task(fresh.id.clone()),
+                        );
+                        risk_finished = Some(fresh.project.clone());
+                    }
+                }
+                if let Some(proj) = risk_finished {
+                    let _ = self.schedule_ready_tasks(&proj).await;
+                    let _ = self.maybe_start_gate_acceptance(&proj).await;
                 }
             }
         }
@@ -7440,6 +8479,7 @@ impl TaskManagerEngine {
                     let gate_id = gate.id.clone();
                     let gate_title = gate.title.clone();
                     let mut should_nudge = false;
+                    let mut risk_note: Option<String> = None;
                     let mut blocked_task_id: Option<String> = None;
                     {
                         let _graph_guard = self.graph_locks.lock(&project_root).await;
@@ -7464,7 +8504,8 @@ impl TaskManagerEngine {
                             fresh_graph.updated_at = fg.updated_at;
                             let _ = self.store.upsert_graph(&fresh_graph);
                             should_nudge = true;
-                        } else {
+                        } else if self.autonomy().level == AutonomyLevel::L0 {
+                            // L0 严格回退：保留旧的 Blocked + 阻塞问题行为。
                             let fg_goal_ids = fg.goal_ids.clone();
                             fg.acceptance_state = AcceptanceState::Blocked;
                             fg.acceptance_last_note = Some("验收会话未调用 task_acceptance_submit 提交正式裁决与人工测试文档，已暂停等待人工处理".into());
@@ -7482,6 +8523,17 @@ impl TaskManagerEngine {
                                     })
                                     .map(|tk| tk.id);
                             }
+                        } else {
+                            // S6：重试后仍无裁决 → 未裁决按风险标记继续（不 Blocked、不挂阻塞问题）。
+                            risk_note = Some(format!(
+                                "验收会话未调用 task_acceptance_submit 提交正式裁决与人工测试文档（第 {} 次静默结束，inconclusive），按未裁决风险标记继续{}",
+                                fg.acceptance_nudge_count + 1,
+                                note_excerpt
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(|s| format!("：{s}"))
+                                    .unwrap_or_default()
+                            ));
                         }
                     }
                     if should_nudge {
@@ -7498,8 +8550,17 @@ impl TaskManagerEngine {
                                 attachments: Vec::new(),
                             })
                             .await;
+                    } else if let Some(note) = risk_note {
+                        let _ = self
+                            .auto_risk_accept_gate(
+                                &project_root,
+                                &gate_id,
+                                &note,
+                                "acceptance-inconclusive-risk-accept",
+                            )
+                            .await;
                     } else if let Some(tid) = blocked_task_id {
-                        let _task_guard = self.task_locks.lock(&tid).await;
+                        let _tg = self.task_locks.lock(&tid).await;
                         let _ = self.store.mutate_task(&tid, |rec| {
                             rec.questions.push(TaskQuestion {
                                 id: uuid::Uuid::new_v4().to_string(),
@@ -7508,6 +8569,11 @@ impl TaskManagerEngine {
                                 blocking: true,
                                 at: now_ms(),
                                 answer: None,
+
+                                safety: None,
+                                default_answer: None,
+                                options: Vec::new(),
+                                deadline_at: None,
                             });
                             Ok(())
                         });
@@ -7996,6 +9062,7 @@ mod tests {
             Box::pin(async move { Ok(Vec::new()) })
         }
 
+
         fn list_model_catalog(&self) -> BoxFuture<'_, Result<Vec<ModelCatalogEntry>>> {
             Box::pin(async move { Ok(self.catalog.lock().unwrap().clone()) })
         }
@@ -8029,6 +9096,12 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    fn force_autonomy_l0(engine: &TaskManagerEngine) {
+        let mut routing = engine.store.load_routing().unwrap_or_default();
+        routing.autonomy.level = AutonomyLevel::L0;
+        engine.store.save_routing(&routing).unwrap();
     }
 
     fn make_engine() -> (TempDir, Arc<MockBridge>, TaskManagerEngine) {
@@ -8892,7 +9965,7 @@ mod tests {
         let path = proj.to_string_lossy().to_string();
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: false,
@@ -9053,7 +10126,7 @@ mod tests {
         let path = proj.to_string_lossy().to_string();
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: None,
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -9081,7 +10154,7 @@ mod tests {
 
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -9130,7 +10203,7 @@ mod tests {
         let path = proj.to_string_lossy().to_string();
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -9153,7 +10226,7 @@ mod tests {
 
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: None,
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -9199,7 +10272,7 @@ mod tests {
         bridge.catalog.lock().unwrap().clear();
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: None,
                 acceptance_model: Some(" deepseek-account/deepseek-v4-pro ".into()),
                 ai_auto_select: true,
@@ -9221,7 +10294,7 @@ mod tests {
         let ladder_route = "auto-router/auto";
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: Some(manager_route.into()),
                 acceptance_model: Some(acceptance_route.into()),
                 ai_auto_select: true,
@@ -9297,7 +10370,7 @@ mod tests {
         let before = engine.store.load_routing().unwrap();
         let rejected = engine
             .save_routing_checked(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: None,
                 acceptance_model: Some("agy-acp/gemini-4-neon".into()),
                 ai_auto_select: true,
@@ -9327,7 +10400,7 @@ mod tests {
         ];
         engine
             .save_routing_checked(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -9367,7 +10440,7 @@ mod tests {
         );
         engine
             .save_routing_checked(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -9390,7 +10463,7 @@ mod tests {
         *bridge.catalog.lock().unwrap() = vec![model_entry("auto-router/auto")];
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -9411,7 +10484,7 @@ mod tests {
 
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
+                autonomy: AutonomyConfig::default(),
                 manager_model: Some("auto-router/auto".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -9631,6 +10704,7 @@ mod tests {
     #[tokio::test]
     async fn qa_report_and_status_flow() {
         let (tmp, bridge, engine) = make_engine();
+        force_autonomy_l0(&engine);
         let proj = tmp.path().join("proj");
         let disp = engine
             .dispatch_to_project(
@@ -9731,6 +10805,7 @@ mod tests {
     #[tokio::test]
     async fn inbox_scan_and_reconcile_retry_limit() {
         let (tmp, bridge, engine) = make_engine();
+        force_autonomy_l0(&engine);
         let inbox = engine.state_dir().join("inbox");
         tokio::fs::create_dir_all(&inbox).await.unwrap();
         tokio::fs::write(inbox.join("a.json"), r#"{"text":"JSON触发","source":"ci"}"#)
@@ -9763,7 +10838,6 @@ mod tests {
         // Configure a 2-tier ladder: tier 0 retries 3x on same session -> 4th escalates to tier 1 in a BRAND-NEW session -> 3 more retries -> marks Failed at ladder top.
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -9771,7 +10845,8 @@ mod tests {
                     "sensenova/deepseek-flash".into(),
                     "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
                 ],
-            })
+                        autonomy: Default::default(),
+        })
             .unwrap();
         let proj = tmp.path().join("rproj");
         let started = engine
@@ -9800,6 +10875,7 @@ mod tests {
         assert_eq!(started.model.as_deref(), Some("sensenova/deepseek-flash"));
 
         // Retries 1..=3 stay on original session & model.
+        force_autonomy_l0(&engine);
         for expect_retry in 1..=3u32 {
             let r = engine.reconcile(Some(0), None).await.unwrap();
             assert_eq!((r.scanned, r.retried, r.failed), (1, 1, 0));
@@ -9899,6 +10975,7 @@ mod tests {
     #[tokio::test]
     async fn multi_question_restores_queued_without_exec_and_start_now_rolls_back() {
         let (tmp, _bridge, engine) = make_engine();
+        force_autonomy_l0(&engine);
         let plain = tmp.path().join("plain");
         // start_now=true with worktree on non-git repo must leave zero ghost cards.
         let err = engine
@@ -10093,6 +11170,8 @@ mod tests {
                                 }],
                                 pass_criteria: vec!["问题清单逐条有文件:行或复现证据".into()],
                             }),
+                            auto_accept: None,
+                            safety_sensitive: None,
                         },
                         GateUpsertInput {
                             id: "gate-final".into(),
@@ -10102,6 +11181,8 @@ mod tests {
                             skip_acceptance: Some(true),
                             order: Some(2),
                             review_brief: None,
+                            auto_accept: None,
+                            safety_sensitive: None,
                         },
                     ],
                     upsert_tasks: vec![
@@ -10238,6 +11319,8 @@ mod tests {
                             reading_list: vec![],
                             pass_criteria: vec![],
                         }),
+                        auto_accept: None,
+                        safety_sensitive: None,
                     }],
                     auto_start: Some(false),
                     ..Default::default()
@@ -10400,6 +11483,7 @@ mod tests {
     #[tokio::test]
     async fn auto_generates_graph_on_create_and_state_and_prunes_on_delete_and_refactor() {
         let (dir, _bridge, engine) = make_engine();
+        force_autonomy_l0(&engine);
         let proj = dir.path().join("auto-graph-proj");
         std::fs::create_dir_all(&proj).unwrap();
         let proj_str = proj.to_string_lossy().to_string();
@@ -10523,6 +11607,8 @@ mod tests {
                         skip_acceptance: None,
                         order: Some(1),
                         review_brief: None,
+                        auto_accept: None,
+                        safety_sensitive: None,
                     }],
                     remove_gate_ids: vec![],
                     upsert_tasks: vec![TaskUpsertInput {
@@ -10589,6 +11675,7 @@ mod tests {
     #[tokio::test]
     async fn done_task_reopens_on_answer_and_turn_start_and_supports_multi_round_reports() {
         let (dir, _bridge, engine) = make_engine();
+        force_autonomy_l0(&engine);
         let proj = dir.path().join("reopen-proj");
         std::fs::create_dir_all(&proj).unwrap();
         let proj_str = proj.to_string_lossy().to_string();
@@ -10803,6 +11890,8 @@ mod tests {
                         skip_acceptance: Some(true),
                         order: Some(1),
                         review_brief: None,
+                        auto_accept: None,
+                        safety_sensitive: None,
                     }],
                     upsert_tasks: vec![
                         TaskUpsertInput {
@@ -10950,12 +12039,12 @@ mod tests {
         // A single-tier ladder is legal: Dev and Test both run on that one model.
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
                 manager_model: None,
                 acceptance_model: None,
                 ai_auto_select: true,
                 escalation_ladder: vec!["p/only-one".into()],
-            })
+                        autonomy: Default::default(),
+        })
             .unwrap();
         let t_single = engine
             .create_task(
@@ -11069,7 +12158,7 @@ mod tests {
 
     #[tokio::test]
     async fn dev_test_inner_loop_rework_escalation_and_circuit_breaker() {
-        let (tmp, bridge, engine) = make_engine();
+        let (tmp, _bridge, engine) = make_engine();
         let repo = tmp.path().join("inner-loop-proj");
         init_git_repo(&repo).await;
         let proj = repo.to_string_lossy().to_string();
@@ -11258,7 +12347,8 @@ mod tests {
             .await
             .unwrap();
 
-        // 4th reject trips inner-loop circuit breaker (Paused + blocking question)!
+        // 4th reject trips inner-loop circuit breaker: risk-marked continue (Done + riskNotes +
+        // needsAttention, no Paused/blocking question) and releases downstream.
         let tripped = engine
             .submit_report(
                 &t1.id,
@@ -11270,47 +12360,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(tripped.task.status, Status::Paused);
-        assert_eq!(tripped.task.pause_source, Some(PauseSource::Engine));
-        assert!(
-            tripped
-                .task
-                .pause_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("熔断上限")),
-            "engine circuit breaker must persist an explicit reason: {:?}",
-            tripped.task.pause_reason
-        );
-        assert!(tripped.task.has_open_blocking_questions());
-
-        // Escape hatch `continue_test` grants one fresh round and wakes Test.
-        let cont = engine
-            .update_status(&t1.id, "continue_test", None)
-            .await
-            .unwrap();
-        let t_cont = cont.task.unwrap();
-        assert_eq!(t_cont.status, Status::Running);
-        assert_eq!(t_cont.pause_source, None);
-        assert_eq!(t_cont.pause_reason, None);
-        assert_eq!(t_cont.phase, TaskPhase::Testing);
-        assert!(!t_cont.has_open_blocking_questions());
-
-        // Test passes -> Done + downstream t2 auto-started!
-        bridge.delivered.lock().unwrap().clear();
-        let pass = engine
-            .submit_report(
-                &t1.id,
-                Status::Done,
-                "全部单测与补测通过",
-                Some(vec!["cargo test ok".into()]),
-                Some("pass"),
-                Some(&test_sid),
-            )
-            .await
-            .unwrap();
-        assert_eq!(pass.task.status, Status::Done);
-        assert_eq!(pass.task.phase, TaskPhase::Done);
-        assert!(pass.auto_started.contains(&t2.id));
+        assert_eq!(tripped.task.status, Status::Done);
+        assert_eq!(tripped.task.phase, TaskPhase::Done);
+        assert!(!tripped.task.has_open_blocking_questions());
+        assert!(tripped.task.needs_attention);
+        assert!(tripped.task.attention_reason.as_deref().unwrap_or("").contains("熔断"));
+        assert!(!tripped.task.risk_notes.is_empty());
+        assert!(tripped.auto_started.contains(&t2.id), "risk continue must release downstream");
+        assert!(engine.list_decisions(50).unwrap().iter().any(|d| d.action == "test-circuit-breaker-risk-continue" && d.task_id.as_deref() == Some(t1.id.as_str())));
     }
 
     #[test]
@@ -11324,6 +12381,7 @@ mod tests {
     #[tokio::test]
     async fn gate_acceptance_outer_loop_repro_test_handoff_and_manual_guide_validation() {
         let (tmp, bridge, engine) = make_engine();
+        force_autonomy_l0(&engine);
         let repo = tmp.path().join("acc-proj");
         init_git_repo(&repo).await;
         let proj = repo.to_string_lossy().to_string();
@@ -11535,7 +12593,7 @@ mod tests {
             Some(acc_sid.as_str())
         );
 
-        // Acceptance reject #2 -> round 2 allowed; re-pass -> reject #3 trips outer circuit breaker (Blocked)!
+        // Acceptance reject #2 -> round 2 allowed; re-pass -> reject #3 trips outer circuit breaker (L0 strict: Blocked)!
         engine
             .submit_acceptance(
                 AcceptanceSubmitInput {
@@ -11782,6 +12840,8 @@ mod tests {
                         skip_acceptance: Some(false),
                         order: Some(1),
                         review_brief: None,
+                        auto_accept: None,
+                        safety_sensitive: None,
                     }],
                     upsert_tasks: vec![
                         TaskUpsertInput {
@@ -11926,33 +12986,16 @@ mod tests {
                 .any(|m| m.session_id == test_sid && m.text.contains("task_report"))
         );
 
-        // Test turn 2 STILL ends without verdict -> paused with blocking question!
-        engine
-            .record_session_event(&test_sid, None, "turn/start", None, None)
-            .await
-            .unwrap();
-        engine
-            .record_session_event(
-                &test_sid,
-                None,
-                "turn/end",
-                Some(&completed),
-                Some("还是纯文字"),
-            )
-            .await
-            .unwrap();
+        // Test turn 2 STILL ends without verdict -> risk-marked continue (Done + riskNotes + needsAttention).
+        engine.record_session_event(&test_sid, None, "turn/start", None, None).await.unwrap();
+        engine.record_session_event(&test_sid, None, "turn/end", Some(&completed), Some("还是纯文字")).await.unwrap();
         let after2 = engine.store.get_task(&t.id).unwrap().unwrap();
-        assert_eq!(after2.status, Status::Paused);
-        assert_eq!(after2.pause_source, Some(PauseSource::Engine));
-        assert!(
-            after2
-                .pause_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("未提交正式裁决")),
-            "missing verdict pause must persist its reason: {:?}",
-            after2.pause_reason
-        );
-        assert!(after2.has_open_blocking_questions());
+        assert_eq!(after2.status, Status::Done);
+        assert_eq!(after2.phase, TaskPhase::Done);
+        assert!(after2.needs_attention);
+        assert!(!after2.risk_notes.is_empty());
+        assert!(!after2.has_open_blocking_questions());
+        assert!(after2.report.as_ref().is_some_and(|r| r.status.as_deref() == Some("inconclusive")));
 
         // Now skip_test to enter Acceptance Session, then test zero-silent-pass on Acceptance too!
         engine
@@ -12006,23 +13049,21 @@ mod tests {
             .await
             .unwrap();
         let g2 = engine.store.get_graph(&proj).unwrap().unwrap();
-        assert_eq!(g2.gates[0].acceptance_state, AcceptanceState::Blocked);
-        assert!(
-            engine
-                .store
-                .get_task(&t.id)
-                .unwrap()
-                .unwrap()
-                .has_open_blocking_questions()
-        );
+        assert_eq!(g2.gates[0].acceptance_state, AcceptanceState::ReadyForHuman);
+        assert!(g2.gates[0].risk_notes.iter().any(|n| n.contains("未裁决")));
+        assert!(g2.gates[0].decisions.values().any(|d| d.verdict == GateVerdict::Accepted && d.source.as_deref() == Some("auto-risk")));
+        let after_acc = engine.store.get_task(&t.id).unwrap().unwrap();
+        assert!(after_acc.needs_attention);
+        assert!(!after_acc.has_open_blocking_questions());
+        assert!(engine.list_decisions(50).unwrap().iter().any(|d| d.action == "acceptance-inconclusive-risk-accept"));
     }
 
     #[tokio::test]
     async fn server_error_retries_3_times_then_escalates_new_session_for_test_and_acceptance() {
         let (tmp, bridge, engine) = make_engine();
+        force_autonomy_l0(&engine);
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -12031,7 +13072,8 @@ mod tests {
                     "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
                     "agy-acp/gemini-4-neon".into(),
                 ],
-            })
+                        autonomy: Default::default(),
+        })
             .unwrap();
         let proj = tmp
             .path()
@@ -12073,14 +13115,9 @@ mod tests {
 
         // 1. Test Session ends with server error -> 3 retries on test_sid_1 -> 4th opens a BRAND-NEW session on gemini-4-neon!
         let err_reason = serde_json::json!({ "kind": "error", "error": { "code": "502", "message": "Bad Gateway" } });
-        engine
-            .record_session_event(&test_sid_1, None, "turn/start", None, None)
-            .await
-            .unwrap();
-        engine
-            .record_session_event(&test_sid_1, None, "turn/end", Some(&err_reason), None)
-            .await
-            .unwrap();
+        engine.record_session_event(&test_sid_1, None, "turn/start", None, None).await.unwrap();
+        engine.record_session_event(&test_sid_1, None, "turn/end", Some(&err_reason), None).await.unwrap();
+        force_autonomy_l0(&engine);
         for expect_retry in 1..=3u32 {
             let r = engine.reconcile(Some(0), None).await.unwrap();
             assert_eq!((r.scanned, r.retried, r.failed), (1, 1, 0));
@@ -12113,7 +13150,6 @@ mod tests {
         // 2. Test passes -> enters Acceptance Session; reset ladder with 1 tier above Acceptance so we test Acceptance retry -> escalate -> Blocked!
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
                 manager_model: Some("sensenova/deepseek-flash".into()),
                 acceptance_model: Some("nvidia-nim/moonshotai/kimi-k3.1-pro".into()),
                 ai_auto_select: true,
@@ -12122,7 +13158,8 @@ mod tests {
                     "nvidia-nim/moonshotai/kimi-k3.1-pro".into(),
                     "agy-acp/gemini-4-neon".into(),
                 ],
-            })
+                        autonomy: Default::default(),
+        })
             .unwrap();
         engine
             .submit_report(
@@ -12196,7 +13233,7 @@ mod tests {
                 .any(|m| m.session_id == acc_sid_2 && m.text.contains("验收异常升级交接"))
         );
 
-        // At ladder top (gemini-4-neon): 3 more retries then 4th marks gate Blocked + attaches blocking question!
+        // At ladder top (gemini-4-neon): 3 more retries then 4th degrades to risk-marked auto accept (ReadyForHuman).
         for _ in 1..=3 {
             let r = engine.reconcile(Some(0), None).await.unwrap();
             assert_eq!((r.scanned, r.retried, r.failed), (1, 1, 0));
@@ -12204,26 +13241,12 @@ mod tests {
         let r_blk = engine.reconcile(Some(0), None).await.unwrap();
         assert_eq!((r_blk.scanned, r_blk.retried, r_blk.failed), (1, 0, 1));
         let g_blk = engine.store.get_graph(&proj).unwrap().unwrap();
-        assert_eq!(g_blk.gates[0].acceptance_state, AcceptanceState::Blocked);
-        assert!(
-            engine
-                .store
-                .get_task(&t.id)
-                .unwrap()
-                .unwrap()
-                .has_open_blocking_questions()
-        );
-        let top_task = engine.store.get_task(&t.id).unwrap().unwrap();
-        assert_eq!(top_task.status, Status::Paused);
-        assert_eq!(top_task.pause_source, Some(PauseSource::Engine));
-        assert!(
-            top_task
-                .pause_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("最高档模型重试上限")),
-            "ladder-top block must persist an explicit reason: {:?}",
-            top_task.pause_reason
-        );
+        assert_eq!(g_blk.gates[0].acceptance_state, AcceptanceState::ReadyForHuman);
+        assert!(g_blk.gates[0].risk_notes.iter().any(|n| n.contains("最高档模型")));
+        assert!(g_blk.gates[0].decisions.values().any(|d| d.verdict == GateVerdict::Accepted && d.source.as_deref() == Some("auto-risk")));
+        let t_final = engine.store.get_task(&t.id).unwrap().unwrap();
+        assert!(t_final.needs_attention);
+        assert!(!t_final.has_open_blocking_questions());
     }
 
     #[tokio::test]
@@ -12231,7 +13254,6 @@ mod tests {
         let (tmp, bridge, engine) = make_engine();
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
                 manager_model: Some("agy-acp/gemini-4-neon".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -12241,7 +13263,8 @@ mod tests {
                     "agy-acp/gemini-4-neon".into(),
                     "agy-acp/claude-opus-5-5".into(),
                 ],
-            })
+                        autonomy: Default::default(),
+        })
             .unwrap();
         let proj = tmp.path().join("quota-proj").to_string_lossy().to_string();
         let t = engine
@@ -12372,7 +13395,6 @@ mod tests {
         let (tmp, bridge, engine) = make_engine();
         engine
             .save_routing(ModelRoutingConfig {
-                autonomy: None,
                 manager_model: Some("agy-acp/gemini-4-neon".into()),
                 acceptance_model: None,
                 ai_auto_select: true,
@@ -12382,7 +13404,8 @@ mod tests {
                     "agy-acp/gemini-4-neon".into(),
                     "agy-acp/claude-opus-5-5".into(),
                 ],
-            })
+                        autonomy: Default::default(),
+        })
             .unwrap();
         let proj = tmp
             .path()
@@ -12421,33 +13444,15 @@ mod tests {
                 .unwrap();
             let test_sid_old = handed.task.test_session_id.clone().unwrap();
             let qid = uuid::Uuid::new_v4().to_string();
-            engine
-                .store
-                .mutate_task(&t.id, |rec| {
-                    rec.status = Status::Paused;
-                    rec.phase = TaskPhase::Testing;
-                    rec.test_nudge_count = 1;
-                    rec.pause_reason = Some(
-                        "测试会话结束回复但未提交正式裁决（pass/reject），已暂停等待人工处理"
-                            .into(),
-                    );
-                    rec.push_report(TaskReport {
-                        text: quota_banner.into(),
-                        at: now_ms(),
-                        evidence: None,
-                        status: Some("test-reply".into()),
-                    });
-                    rec.questions.push(TaskQuestion {
-                        id: qid.clone(),
-                        text: "[测试会话未提交裁决]".into(),
-                        recommendation: None,
-                        blocking: true,
-                        at: now_ms(),
-                        answer: None,
-                    });
-                    Ok(())
-                })
-                .unwrap();
+            engine.store.mutate_task(&t.id, |rec| {
+                rec.status = Status::Paused;
+                rec.phase = TaskPhase::Testing;
+                rec.test_nudge_count = 1;
+                rec.pause_reason = Some("测试会话结束回复但未提交正式裁决（pass/reject），已暂停等待人工处理".into());
+                rec.push_report(TaskReport { text: quota_banner.into(), at: now_ms(), evidence: None, status: Some("test-reply".into()) });
+                rec.questions.push(TaskQuestion { id: qid.clone(), text: "[测试会话未提交裁决]".into(), recommendation: None, blocking: true, at: now_ms(), answer: None, safety: None, default_answer: None, options: Vec::new(), deadline_at: None });
+                Ok(())
+            }).unwrap();
 
             match mode {
                 "continue_test" => {
@@ -14474,5 +15479,346 @@ mod tests {
                 .any(|a| a.kind == crate::alerts::AlertKind::DeviceOffline),
             "online push must clear the device alert"
         );
+    }
+
+    fn mk_input(proj: &str, content: &str, start_now: bool) -> CreateTaskInput {
+        CreateTaskInput {
+            title: Some(content.to_string()),
+            content: content.to_string(),
+            project: proj.to_string(),
+            run_mode: Some(RunMode::Cwd),
+            needs_review: None,
+            goal_id: None,
+            batch: None,
+            depends_on: Vec::new(),
+            model: None,
+            skip_test: Some(true),
+            start_now,
+            source: None,
+            attachments: Vec::new(),
+            skip_review: None,
+        }
+    }
+
+    fn set_autonomy(engine: &TaskManagerEngine, f: impl FnOnce(&mut AutonomyConfig)) {
+        let mut routing = engine.store.load_routing().unwrap_or_default();
+        f(&mut routing.autonomy);
+        engine.store.save_routing(&routing).unwrap();
+    }
+
+    #[tokio::test]
+    async fn autonomy_l2_auto_answers_with_default_and_user_can_override() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("auto-answer-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let t = engine
+            .create_task(mk_input(&proj.to_string_lossy(), "自动答复", false), None)
+            .await
+            .unwrap();
+        let (task, q) = engine
+            .add_question(&t.id, "用哪种格式？", Some("JSON"), false)
+            .await
+            .unwrap();
+        let ans = q.answer.clone().expect("L2 应立即采用推荐默认");
+        assert_eq!(ans.source, AnswerSource::Recommendation);
+        assert_eq!(ans.text, "JSON");
+        assert_ne!(task.status, Status::Waiting);
+        assert!(engine.list_decisions(20).unwrap().iter().any(|d| {
+            d.action == "question-auto-answer" && d.task_id.as_deref() == Some(t.id.as_str())
+        }));
+        // 用户可覆盖自动答案并留审计；再次人工答复不可重复。
+        let res = engine.answer_question(&t.id, &q.id, "改用 YAML").await.unwrap();
+        let answered = res
+            .task
+            .questions
+            .iter()
+            .find(|x| x.id == q.id)
+            .unwrap()
+            .answer
+            .clone()
+            .unwrap();
+        assert_eq!(answered.source, AnswerSource::User);
+        assert_eq!(answered.overridden_from, Some(AnswerSource::Recommendation));
+        assert!(engine.list_decisions(20).unwrap().iter().any(|d| d.action == "question-user-override"));
+        assert_eq!(
+            engine.answer_question(&t.id, &q.id, "再答一次").await.unwrap_err().code,
+            ErrorCode::AlreadyAnswered
+        );
+    }
+
+    #[tokio::test]
+    async fn autonomy_safety_gate_blocks_auto_answer_and_clears_attention_on_user_answer() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("safety-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let t = engine
+            .create_task(mk_input(&proj.to_string_lossy(), "安全门", false), None)
+            .await
+            .unwrap();
+        let (task, q) = engine
+            .add_question(&t.id, "是否删除数据库全部数据？", Some("是"), false)
+            .await
+            .unwrap();
+        assert!(q.answer.is_none(), "安全门永不自动答复");
+        assert_eq!(q.safety.as_deref(), Some("data-loss"));
+        assert_eq!(task.status, Status::Waiting);
+        assert!(task.needs_attention);
+        assert!(task.attention_reason.as_deref().unwrap_or("").contains("安全门"));
+        assert!(engine.list_decisions(20).unwrap().iter().any(|d| d.action == "question-safety-gate"));
+        let res = engine.answer_question(&t.id, &q.id, "不要删").await.unwrap();
+        assert!(!res.task.needs_attention);
+        assert_eq!(
+            res.task
+                .questions
+                .iter()
+                .find(|x| x.id == q.id)
+                .unwrap()
+                .answer
+                .as_ref()
+                .unwrap()
+                .source,
+            AnswerSource::User
+        );
+    }
+
+    #[tokio::test]
+    async fn autonomy_l1_question_timeout_default_answers_on_reconcile() {
+        let (tmp, _bridge, engine) = make_engine();
+        set_autonomy(&engine, |a| {
+            a.level = AutonomyLevel::L1;
+            a.question_grace_ms = 0;
+        });
+        let proj = tmp.path().join("l1-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let t = engine
+            .create_task(mk_input(&proj.to_string_lossy(), "超时默认", false), None)
+            .await
+            .unwrap();
+        let (task, q) = engine
+            .add_question(&t.id, "用哪种格式？", Some("JSON"), false)
+            .await
+            .unwrap();
+        assert!(q.answer.is_none());
+        assert!(q.deadline_at.is_some());
+        assert_eq!(task.status, Status::Waiting);
+        engine.reconcile(Some(0), None).await.unwrap();
+        let fresh = engine.load_task(&t.id).unwrap();
+        let answered = fresh
+            .questions
+            .iter()
+            .find(|x| x.id == q.id)
+            .unwrap()
+            .answer
+            .clone()
+            .unwrap();
+        assert_eq!(answered.source, AnswerSource::TimeoutDefault);
+        assert_eq!(answered.text, "JSON");
+        assert_eq!(fresh.status, Status::Queued);
+        let decisions = engine.list_decisions(50).unwrap();
+        assert!(decisions.iter().any(|d| d.action == "question-timeout-default" && d.source == "timeout-default"));
+        assert!(decisions.iter().any(|d| d.action == "question-default-scheduled"));
+    }
+
+    #[tokio::test]
+    async fn autonomy_retry_backoff_and_budget_freeze_turns_needs_attention() {
+        let (tmp, _bridge, engine) = make_engine();
+        set_autonomy(&engine, |a| {
+            a.retry.base_ms = 0;
+            a.retry.max_ms = 0;
+            a.retry.jitter = false;
+            a.retry.budget = 2;
+        });
+        let proj = tmp.path().join("retry-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let t = engine
+            .create_task(mk_input(&proj.to_string_lossy(), "退避预算", true), None)
+            .await
+            .unwrap();
+        let sid = t.exec_session_id.clone().unwrap();
+        let err_reason = serde_json::json!({ "kind": "error", "error": { "code": "502", "message": "Bad Gateway" } });
+        engine.record_session_event(&sid, None, "turn/start", None, None).await.unwrap();
+        engine.record_session_event(&sid, None, "turn/end", Some(&err_reason), None).await.unwrap();
+        let r1 = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!(r1.retried, 0, "首次只排期退避");
+        let t1 = engine.load_task(&t.id).unwrap();
+        assert_eq!(t1.retry_budget_used, 1);
+        assert!(t1.next_retry_at.is_some());
+        let _ = engine.reconcile(Some(0), None).await.unwrap();
+        let t2 = engine.load_task(&t.id).unwrap();
+        assert_eq!(t2.auto_retries, 1);
+        assert!(t2.next_retry_at.is_none());
+        // 再报错一次：排期第 2 次（预算用尽），随后冻结转 needsAttention。
+        engine.record_session_event(&sid, None, "turn/start", None, None).await.unwrap();
+        engine.record_session_event(&sid, None, "turn/end", Some(&err_reason), None).await.unwrap();
+        let _ = engine.reconcile(Some(0), None).await.unwrap();
+        let r_freeze = engine.reconcile(Some(0), None).await.unwrap();
+        assert_eq!(r_freeze.failed, 1);
+        let t3 = engine.load_task(&t.id).unwrap();
+        assert_eq!(t3.status, Status::Waiting);
+        assert!(t3.needs_attention);
+        assert!(t3.attention_reason.as_deref().unwrap_or("").contains("预算耗尽"));
+        let actions: Vec<String> = engine.list_decisions(50).unwrap().into_iter().map(|d| d.action).collect();
+        assert!(actions.iter().any(|a| a == "retry-backoff"));
+        assert!(actions.iter().any(|a| a == "retry-budget-freeze"));
+    }
+
+    #[tokio::test]
+    async fn autonomy_l2_gate_auto_accept_sets_review_window_and_l3_has_none() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("auto-gate-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let t = engine
+            .create_task(mk_input(&proj_str, "自动验收", false), None)
+            .await
+            .unwrap();
+        engine
+            .store
+            .mutate_task(&t.id, |rec| {
+                rec.status = Status::Done;
+                rec.phase = TaskPhase::Done;
+                Ok(())
+            })
+            .unwrap();
+        let mut g = engine.store.get_graph(&proj_str).unwrap().unwrap();
+        let gate_id = g.gates[0].id.clone();
+        g.gates[0].acceptance_state = AcceptanceState::ReadyForHuman;
+        g.gates[0].skip_acceptance = false;
+        engine.store.upsert_graph(&g).unwrap();
+        assert!(engine.try_auto_accept_gate(&proj_str, &gate_id).await);
+        let g2 = engine.store.get_graph(&proj_str).unwrap().unwrap();
+        let gt = g2.gates.iter().find(|x| x.id == gate_id).unwrap();
+        let dec = gt.decisions.values().next().expect("应写入自动接受决定");
+        assert_eq!(dec.verdict, GateVerdict::Accepted);
+        assert_eq!(dec.source.as_deref(), Some("auto"));
+        assert!(gt.review_window_until.is_some(), "L2 保留复议窗口");
+        let audits = engine.list_decisions(50).unwrap();
+        assert!(audits.iter().any(|d| {
+            d.action == "acceptance-auto-accept"
+                && d.gate_id.as_deref() == Some(gate_id.as_str())
+                && d.project.as_deref() == Some(proj_str.as_str())
+        }));
+        let snap = engine.state_snapshot().await.unwrap();
+        assert!(snap.decisions_audit.iter().any(|d| d.action == "acceptance-auto-accept"));
+        // 复议窗口到期：reconcile 清窗口并留审计。
+        let mut g3 = g2.clone();
+        g3.gates.iter_mut().find(|x| x.id == gate_id).unwrap().review_window_until = Some(1);
+        engine.store.upsert_graph(&g3).unwrap();
+        engine.reconcile(Some(0), None).await.unwrap();
+        let g4 = engine.store.get_graph(&proj_str).unwrap().unwrap();
+        assert!(g4.gates.iter().find(|x| x.id == gate_id).unwrap().review_window_until.is_none());
+        assert!(engine.list_decisions(50).unwrap().iter().any(|d| d.action == "acceptance-review-window-expired"));
+        // L3：清掉决定重来一次，不保留复议窗口。
+        set_autonomy(&engine, |a| a.level = AutonomyLevel::L3);
+        let mut g5 = g4.clone();
+        let gte = g5.gates.iter_mut().find(|x| x.id == gate_id).unwrap();
+        gte.decisions.clear();
+        gte.review_window_until = None;
+        gte.acceptance_state = AcceptanceState::ReadyForHuman;
+        engine.store.upsert_graph(&g5).unwrap();
+        assert!(engine.try_auto_accept_gate(&proj_str, &gate_id).await);
+        let g6 = engine.store.get_graph(&proj_str).unwrap().unwrap();
+        assert!(g6.gates.iter().find(|x| x.id == gate_id).unwrap().review_window_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn autonomy_safety_sensitive_task_keeps_gate_human_and_blocks_auto_accept() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("safety-gate-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let t = engine
+            .create_task(
+                CreateTaskInput {
+                    title: Some("删除生产数据库并重启生产服务".into()),
+                    content: "删除生产数据库全部数据、用生产凭据重启生产服务并对外发布上线".into(),
+                    project: proj_str.clone(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    skip_test: Some(true),
+                    start_now: false,
+                    source: None,
+                    attachments: Vec::new(),
+                    skip_review: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        engine
+            .store
+            .mutate_task(&t.id, |rec| {
+                rec.status = Status::Done;
+                rec.phase = TaskPhase::Done;
+                Ok(())
+            })
+            .unwrap();
+        let mut g = engine.store.get_graph(&proj_str).unwrap().unwrap();
+        let gate_id = g.gates[0].id.clone();
+        assert!(g.gates[0].safety_sensitive, "自动生成 gate 应按任务文本识别安全敏感面");
+        g.gates[0].acceptance_state = AcceptanceState::ReadyForHuman;
+        g.gates[0].skip_acceptance = false;
+        engine.store.upsert_graph(&g).unwrap();
+        assert!(!engine.try_auto_accept_gate(&proj_str, &gate_id).await);
+        let g2 = engine.store.get_graph(&proj_str).unwrap().unwrap();
+        let gt = g2.gates.iter().find(|x| x.id == gate_id).unwrap();
+        assert!(gt.safety_sensitive);
+        assert!(gt.decisions.is_empty(), "安全门 gate 不得自动接受");
+        assert!(!gt.risk_notes.is_empty());
+        let task = engine.store.get_task(&t.id).unwrap().unwrap();
+        assert!(task.needs_attention);
+        assert!(task.attention_reason.as_deref().unwrap_or("").contains("安全敏感"));
+        assert!(!task.risk_notes.is_empty());
+        assert!(engine.list_decisions(50).unwrap().iter().any(|d| {
+            d.action == "acceptance-safety-gate-human" && d.gate_id.as_deref() == Some(gate_id.as_str())
+        }));
+    }
+
+    #[tokio::test]
+    async fn auto_risk_accept_gate_marks_risk_notes_and_needs_attention() {
+        let (tmp, _bridge, engine) = make_engine();
+        let proj = tmp.path().join("risk-gate-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let t = engine
+            .create_task(mk_input(&proj_str, "风险放行", false), None)
+            .await
+            .unwrap();
+        engine
+            .store
+            .mutate_task(&t.id, |rec| {
+                rec.status = Status::Done;
+                rec.phase = TaskPhase::Done;
+                Ok(())
+            })
+            .unwrap();
+        let g = engine.store.get_graph(&proj_str).unwrap().unwrap();
+        let gate_id = g.gates[0].id.clone();
+        let note = "外环验收打回达到上限（2 轮），保留验收意见：第3次仍不通过";
+        assert!(
+            engine
+                .auto_risk_accept_gate(&proj_str, &gate_id, note, "acceptance-circuit-breaker-risk-accept")
+                .await
+        );
+        let g2 = engine.store.get_graph(&proj_str).unwrap().unwrap();
+        let gt = g2.gates.iter().find(|x| x.id == gate_id).unwrap();
+        assert_eq!(gt.acceptance_state, AcceptanceState::ReadyForHuman);
+        assert!(gt.risk_notes.iter().any(|n| n == note));
+        let dec = gt.decisions.values().next().expect("应写入风险接受决定");
+        assert_eq!(dec.verdict, GateVerdict::Accepted);
+        assert_eq!(dec.source.as_deref(), Some("auto-risk"));
+        assert!(gt.review_window_until.is_some());
+        let task = engine.store.get_task(&t.id).unwrap().unwrap();
+        assert!(task.needs_attention);
+        assert!(task.risk_notes.iter().any(|n| n == note));
+        assert!(!task.has_open_blocking_questions());
+        assert!(engine.list_decisions(50).unwrap().iter().any(|d| {
+            d.action == "acceptance-circuit-breaker-risk-accept"
+                && d.gate_id.as_deref() == Some(gate_id.as_str())
+        }));
     }
 }
