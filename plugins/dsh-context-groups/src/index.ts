@@ -144,11 +144,7 @@ function formatGroupLine(group: ContextGroup): string {
 export function renderGuidance(config: ContextGroupsConfig | EffectiveContextGroupsConfig): string {
   const lines = [
     '## Context groups',
-    'Skills, MCP servers, and gated tools in the groups below stay hidden until their group is loaded. Loading is cheap and idempotent, so load proactively instead of working without the right skills or tools:',
-    '- At the start of every task, and again whenever the work moves into another domain, compare the request with every group description and call `load_group` once with all matching group ids.',
-    '- When unsure whether a group applies, load it: an unneeded group costs a few catalog lines, a missing one means working without its skills and tools.',
-    '- After loading, read the updated skill catalog on the next step and use the matching skill instead of improvising.',
-    '- Do not conclude that a skill, MCP tool, or gated tool is unavailable until the group whose description covers it is loaded.',
+    'Groups below hide their skills, MCP servers and gated tools until `load_group` loads them (cheap, idempotent): at every task start and domain change, match the request against every group description and load all matching ids in one call, then read the updated skill catalog; never conclude a skill or tool is unavailable before its group is loaded.',
   ]
   const globalGroups = config.groups.filter(group => group.scope !== 'project')
   const projectGroups = config.groups.filter(group => group.scope === 'project')

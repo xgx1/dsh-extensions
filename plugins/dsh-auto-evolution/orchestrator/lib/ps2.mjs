@@ -74,11 +74,9 @@ export function readPs2Catalog(stateDir) {
 
 export function renderPs2Prompt(catalog) {
   const cat = catalog && Array.isArray(catalog.tools) ? catalog : { tools: FALLBACK_TOOLS }
-  const list = cat.tools.map((t) => '- `pstool ' + t.name + '` — ' + String(t.summary || '').replace(/\s+/g, ' ').slice(0, 180)).join('\n')
+  const names = cat.tools.map((t) => t.name).join(' ')
   return [
-    '## PS2（pstool）工具清单（每次提示词先读）',
-    '本机 pstool 是 Rust 工具集（~/.local/bin/pstool，多数子命令支持 --json）。每次提示词输入时，先阅读下面的 PS2 工具清单；如果可以联网（网络可用）并且能用 PS2 工具快速执行，就优先使用 PS2 工具，而不是临时脚本或重复造轮子。',
-    list,
-    '用法：`pstool <子命令> --help`。不可用或明显更慢时，再用其他方式。' + (cat.generatedAt ? '（清单生成于 ' + cat.generatedAt + '）' : ''),
+    '## PS2（pstool）工具清单',
+    '本机 pstool（~/.local/bin/pstool，多数子命令支持 --json）可快速完成下列子命令；可联网且明显更快时优先用它，而不是临时脚本：' + names + '（用法：`pstool <子命令> --help`）',
   ].join('\n')
 }
