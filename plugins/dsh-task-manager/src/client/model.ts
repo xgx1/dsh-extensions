@@ -242,6 +242,8 @@ export interface SessionSummary {
   readonly id: SessionId; readonly displayTitle: string; readonly running: boolean
   readonly updatedAt: number; readonly parentId?: SessionId; readonly origin?: string
   readonly retainedBy: Readonly<Record<string, number | undefined>>
+  /** Summary projection values; `agentPreset` tells the task console's own sessions apart. */
+  readonly projectionValues?: Readonly<{ readonly agentPreset?: unknown }>
 }
 export interface SessionListState {
   readonly ids: readonly SessionId[]
@@ -601,6 +603,12 @@ export interface SidebarGroups { waiting: SidebarRow[]; running: SidebarRow[]; d
 export function isSubagentSession(session: SessionSummary): boolean {
   return session.origin === 'subagent'
 }
+/** 任务台三个 preset（同 rust/src/models.rs 的 GLOBAL/PROJECT/EXEC_PRESET）：这些会话只在任务台面板里看，不进会话任务栏。 */
+export const TASK_MANAGER_PRESETS: readonly string[] = ['task-console-global', 'task-console-project', 'task-exec']
+export function isTaskManagerSession(session: SessionSummary): boolean {
+  const preset = session.projectionValues?.agentPreset
+  return typeof preset === 'string' && TASK_MANAGER_PRESETS.includes(preset)
+}
 function rootOf(list: SessionListState, start: SessionSummary): SessionId | undefined {
   const visited = new Set<SessionId>()
   let cur: SessionSummary | undefined = start
@@ -610,12 +618,13 @@ function rootOf(list: SessionListState, start: SessionSummary): SessionId | unde
     visited.add(cur.id)
     cur = parent
   }
-  return cur?.id
+  // A task console session owns no taskbar row, so its subagent lineage folds into nothing either.
+  return cur !== undefined && isTaskManagerSession(cur) ? undefined : cur?.id
 }
 export function runningRoots(list: SessionListState, status: SessionStatusSnapshot): ReadonlySet<SessionId> {
   const out = new Set<SessionId>()
   for (const row of Object.values(list.byId)) {
-    if (row === undefined || (status.get(row.id)?.running ?? row.running) !== true) continue
+    if (row === undefined || isTaskManagerSession(row) || (status.get(row.id)?.running ?? row.running) !== true) continue
     const root = isSubagentSession(row) ? rootOf(list, row) : row.id
     if (root !== undefined) out.add(root)
   }
@@ -624,7 +633,7 @@ export function runningRoots(list: SessionListState, status: SessionStatusSnapsh
 export function waitingRoots(list: SessionListState, status: SessionStatusSnapshot): ReadonlySet<SessionId> {
   const out = new Set<SessionId>()
   for (const row of Object.values(list.byId)) {
-    if (row === undefined || status.get(row.id)?.pendingInteraction === undefined) continue
+    if (row === undefined || isTaskManagerSession(row) || status.get(row.id)?.pendingInteraction === undefined) continue
     const root = isSubagentSession(row) ? rootOf(list, row) : row.id
     if (root !== undefined) out.add(root)
   }
@@ -647,7 +656,7 @@ export function classifySidebarSessions(
   const busy = runningRoots(list, status); const pending = waitingRoots(list, status)
   for (const id of list.ids) {
     const s = list.byId[id]
-    if (s === undefined || isSubagentSession(s)) continue
+    if (s === undefined || isSubagentSession(s) || isTaskManagerSession(s)) continue
     const facts = status.get(id)
     const taskTitle = taskTitles?.get(id)
     const row: SidebarRow = {
@@ -668,7 +677,7 @@ export function recordRunning(list: SessionListState, status: SessionStatusSnaps
     const listed = new Set(list.ids)
     for (const id of [...seenRunning]) {
       const s = list.byId[id]
-      if (!listed.has(id) || s === undefined || isSubagentSession(s)) seenRunning.delete(id)
+      if (!listed.has(id) || s === undefined || isSubagentSession(s) || isTaskManagerSession(s)) seenRunning.delete(id)
     }
   }
   for (const id of runningRoots(list, status)) seenRunning.add(id)
@@ -684,7 +693,7 @@ export function reduceDone(
   for (const id of [...seenRunning]) { if (!listed.has(id) || list.byId[id] === undefined) seenRunning.delete(id) }
   for (const id of list.ids) {
     const s = list.byId[id]
-    if (s === undefined || isSubagentSession(s)) { shown.delete(id); announced.delete(id); seenRunning.delete(id); continue }
+    if (s === undefined || isSubagentSession(s) || isTaskManagerSession(s)) { shown.delete(id); announced.delete(id); seenRunning.delete(id); continue }
     if (running.has(id)) { shown.delete(id); announced.delete(id); seenRunning.add(id); continue }
     if (waiting.has(id)) continue
     const facts = status.get(id)

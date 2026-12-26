@@ -4,6 +4,8 @@ DSH Web GUI 统一任务台：**薄 TypeScript 边界负责 DSH Cordis 交互与
 
 单插件统一替代：`dsh-sidebar-taskbar`（侧边栏实时状态栏）、`dsh-resume-sessions`（重启中断续跑）与 `dsh-super-agent`（外部触发与安全 worktree 隔离）。任务台维护**任务清单、项目编排图（功能目标圈 + 多验收圈）与模型路由/返工自动升级**；会话内步骤拆解与进度仍由官方 `@deepseek-ai/dsh-timeline` 独占管理，并只读同步进下方进度图表。
 
+侧边栏「会话任务栏」按 waiting → running → done 列出会话，但**不列出任务台自己派发的会话**（会话 summary 的 `agentPreset` 为 `task-console-global` / `task-console-project` / `task-exec`，含它们的子 agent 谱系）；这些会话仍从任务台面板打开，旧的 `/sidebar-done` 记录在下次归约时被剔除。
+
 ## 架构分层
 
 ```

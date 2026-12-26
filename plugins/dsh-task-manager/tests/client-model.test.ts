@@ -36,6 +36,7 @@ import {
   isAutoPausedTask,
   isSafeHttpUrl,
   isSubagentSession,
+  isTaskManagerSession,
   isUnreadDone,
   isWaitingReply,
   linkedGatesForTask,
@@ -219,6 +220,41 @@ describe('Sidebar session classification & subagent folding', () => {
     expect(groups.waiting.map((r) => r.id)).toEqual(['root'])
     expect(groups.running).toEqual([])
     expect(groups.done).toEqual([])
+  })
+
+  it('keeps the task console presets out of the taskbar and its done state', () => {
+    const list = makeList([
+      makeSummary('s-user', { updatedAt: 10, running: true, projectionValues: { agentPreset: 'all' } }),
+      makeSummary('s-global', { updatedAt: 20, running: true, projectionValues: { agentPreset: 'task-console-global' } }),
+      makeSummary('s-project', { updatedAt: 30, running: true, projectionValues: { agentPreset: 'task-console-project' } }),
+      makeSummary('s-exec', { updatedAt: 40, projectionValues: { agentPreset: 'task-exec' } }),
+      makeSummary('s-user-done', { updatedAt: 50, projectionValues: { agentPreset: 'all' } }),
+      makeSummary('s-child', { updatedAt: 60, origin: 'subagent', parentId: 's-exec', running: true, projectionValues: { agentPreset: 'all' } }),
+    ])
+    const status = makeStatus({
+      's-user': { running: true },
+      's-child': { pendingInteraction: { id: 'q1' } },
+    })
+    expect(isTaskManagerSession(list.byId['s-exec']!)).toBe(true)
+    expect(isTaskManagerSession(list.byId['s-user']!)).toBe(false)
+    expect(isTaskManagerSession(list.byId['s-child']!)).toBe(false)
+
+    // A subagent child of a task session folds into no taskbar root either.
+    expect(runningRoots(list, status)).toEqual(new Set(['s-user']))
+    expect(waitingRoots(list, status)).toEqual(new Set())
+
+    const groups = classifySidebarSessions(list, status, new Set(['s-exec', 's-user-done']))
+    expect(groups.waiting).toEqual([])
+    expect(groups.running.map((r) => r.id)).toEqual(['s-user'])
+    expect(groups.done.map((r) => r.id)).toEqual(['s-user-done'])
+
+    // Persisted done state written before the filter applied drops the task sessions instead of resurfacing them.
+    const seen = new Set<string>(['s-exec'])
+    const next = reduceDone(
+      { shown: ['s-exec', 's-user-done'], unread: ['s-exec', 's-user-done'] },
+      list, status, seen,
+    )
+    expect(next).toEqual({ shown: ['s-user-done'], unread: ['s-user-done'] })
   })
 })
 
