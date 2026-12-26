@@ -333,8 +333,8 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
     assert_eq!(ans_body["delivered"], "live");
     assert_eq!(ans_body["task"]["status"], "running");
 
-    // Dev reports done -> hands off to independent Test Session
-    let dev_rep = h
+    // Dev reports done -> directly Done + WaitingAiAcceptance (no per-card test or stage gate)
+    let rep = h
         .call(
             "tool.call",
             json!({
@@ -346,29 +346,26 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
         )
         .await
         .unwrap();
-    assert_eq!(dev_rep["data"]["status"], "running");
-    assert_eq!(dev_rep["data"]["phase"], "testing");
-    let test_sid = dev_rep["data"]["task"]["testSessionId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_ne!(test_sid, exec_sid);
+    assert_eq!(rep["data"]["status"], "done");
+    assert_eq!(rep["data"]["phase"], "done");
+    assert_eq!(rep["data"]["task"]["workflowStage"], "waiting_ai_acceptance");
+    assert_eq!(rep["data"]["notifiedProjectManager"], true);
 
-    // Test session passes -> Done + notifies PM + starts Acceptance Session on auto-gate
-    let rep = h
+    // Batch acceptance session submits pass verdict via task_acceptance_submit(taskId)
+    let acc = h
         .call(
             "tool.call",
             json!({
-                "name": "task_report",
+                "name": "task_acceptance_submit",
                 "role": "exec",
-                "callerSessionId": test_sid,
-                "args": { "taskId": tid, "status": "done", "verdict": "pass", "text": "E2E 全部绿灯", "evidence": ["cargo test"] }
+                "callerSessionId": exec_sid,
+                "args": { "taskId": tid, "verdict": "pass", "summary": "定时批量验收通过" }
             }),
         )
         .await
         .unwrap();
-    assert_eq!(rep["data"]["status"], "done");
-    assert_eq!(rep["data"]["notifiedProjectManager"], true);
+    assert_eq!(acc["data"]["verdict"], "pass");
+    assert_eq!(acc["data"]["workflowStage"], "waiting_human_acceptance");
 
     // 6. resume.event + resume.sweep_select + helpers
     let ev1 = h

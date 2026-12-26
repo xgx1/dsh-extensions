@@ -151,7 +151,7 @@ fn all_specs() -> Vec<ToolSpec> {
                     "removeGoalIds": { "type": "array", "items": { "type": "string" } },
                     "upsertGates": {
                         "type": "array",
-                        "description": "新增或更新的验收圈列表（blocking=false 中途软验收，true 硬门控验收）",
+                        "description": "【已停用】阶段验收圈已废除并忽略；验收统一走每日固定时段批量 AI 验收。",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -362,14 +362,16 @@ fn all_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_acceptance_submit".into(),
-            description: "验收会话提交逐模块冒烟裁决：pass 时必须提交完整的人工测试文档（启动命令、设备说明、功能点清单、改动文件、未做项），reject 时指定打回目标与原因（自动转回测试会话补复现用例并返工开发）。".into(),
+            description: "固定时段批量 AI 验收会话提交单卡裁决（传 taskId + 可选 batchId + verdict + summary）：pass 推入人工勾选清单，reject 原地打回原开发会话并暂停未完成下游；兼容旧 gateId 表单。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "项目目录路径" },
-                    "gateId": { "type": "string", "description": "验收圈 ID" },
+                    "taskId": { "type": "string", "description": "待验收任务 ID（或编号如 T-123）；批量 AI 验收模式必填" },
+                    "batchId": { "type": "string", "description": "批量 AI 验收批次 ID（可选，来自验收简报）" },
+                    "project": { "type": "string", "description": "兼容旧验收圈模式的项目目录路径" },
+                    "gateId": { "type": "string", "description": "兼容旧验收圈模式的验收圈 ID" },
                     "verdict": { "type": "string", "enum": ["pass", "reject"] },
-                    "summary": { "type": "string", "description": "可选简短验收说明" },
+                    "summary": { "type": "string", "description": "验收结论：通过时写核验要点与人工验收步骤，打回时写具体失败原因与复现步骤" },
                     "rejectGoals": {
                         "type": "array",
                         "description": "verdict=reject 时必填：逐个目标说明验收发现的问题与复现操作",
@@ -429,10 +431,13 @@ fn all_specs() -> Vec<ToolSpec> {
                         "additionalProperties": false
                     }
                 },
-                "required": ["project", "gateId", "verdict"],
+                "required": ["verdict"],
                 "additionalProperties": false
             }),
             output_schema: text_output_schema(json!({
+                "taskId": { "type": "string" },
+                "batchId": { "type": "string" },
+                "workflowStage": { "type": "string" },
                 "gateId": { "type": "string" },
                 "verdict": { "type": "string" },
                 "acceptanceState": { "type": "string" }
@@ -874,19 +879,89 @@ pub async fn call(
             })
         }
         "task_acceptance_submit" => {
-            let input: AcceptanceSubmitInput = parse_args(tool_name, args)?;
-            let res = engine
-                .submit_acceptance(input, caller_session_id, role)
-                .await?;
-            Ok(ToolOutput {
-                data: json!({
-                    "text": res.summary,
-                    "gateId": res.gate_id,
-                    "verdict": res.verdict,
-                    "acceptanceState": res.acceptance_state,
-                    "graph": res.graph,
-                }),
-            })
+            let task_id = args
+                .get("taskId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(tid) = task_id {
+                let verdict = args
+                    .get("verdict")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let passed = match verdict {
+                    "pass" => true,
+                    "reject" => false,
+                    _ => {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidInput,
+                            "verdict must be 'pass' or 'reject'",
+                        ));
+                    }
+                };
+                let batch_id = args
+                    .get("batchId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let note = args
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if passed {
+                        "批量 AI 验收通过"
+                    } else {
+                        "批量 AI 验收未通过"
+                    });
+                let res = engine
+                    .submit_batch_task_verdict(batch_id, &tid, passed, note)
+                    .await?;
+                let stage = res
+                    .task
+                    .workflow_stage
+                    .map(|s| s.as_str())
+                    .unwrap_or("unknown");
+                let summary_text = if passed {
+                    format!(
+                        "批量 AI 验收已通过任务 {}（当前阶段：{stage}）。",
+                        res.task.id
+                    )
+                } else {
+                    format!(
+                        "批量 AI 验收已打回任务 {} 并暂停 {} 个下游任务。",
+                        res.task.id,
+                        res.paused_downstream.len()
+                    )
+                };
+                Ok(ToolOutput {
+                    data: json!({
+                        "text": summary_text,
+                        "taskId": res.task.id,
+                        "batchId": batch_id,
+                        "verdict": verdict,
+                        "workflowStage": stage,
+                        "pausedDownstream": res.paused_downstream,
+                        "wokenDevSession": res.woken_dev_session,
+                    }),
+                })
+            } else {
+                let input: AcceptanceSubmitInput = parse_args(tool_name, args)?;
+                let res = engine
+                    .submit_acceptance(input, caller_session_id, role)
+                    .await?;
+                Ok(ToolOutput {
+                    data: json!({
+                        "text": res.summary,
+                        "gateId": res.gate_id,
+                        "verdict": res.verdict,
+                        "acceptanceState": res.acceptance_state,
+                        "graph": res.graph,
+                    }),
+                })
+            }
         }
         "task_list" => {
             let a: ListArgs = parse_args(tool_name, args)?;
@@ -1380,8 +1455,8 @@ mod tests {
         .await
         .unwrap();
 
-        // Dev reports done -> automatically hands off to independent Test Session.
-        let dev_rep = call(
+        // Dev reports done -> directly enters Done + waiting_ai_acceptance for fixed-slot batch acceptance.
+        let rep = call(
             &engine,
             "task_report",
             json!({ "taskId": tid, "status": "done", "text": "开发已完成" }),
@@ -1390,25 +1465,23 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(dev_rep.data["status"], "running");
-        assert_eq!(dev_rep.data["phase"], "testing");
-        let test_sid = dev_rep.data["task"]["testSessionId"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        assert_eq!(rep.data["status"], "done");
+        assert_eq!(rep.data["phase"], "done");
+        assert_eq!(rep.data["task"]["workflowStage"], "waiting_ai_acceptance");
+        assert_eq!(rep.data["notifiedProjectManager"], true);
 
-        // Test submits pass verdict -> task finishes Done and notifies PM.
-        let rep = call(
+        // Batch acceptance verdict via task_acceptance_submit(taskId).
+        let acc = call(
             &engine,
-            "task_report",
-            json!({ "taskId": tid, "status": "done", "verdict": "pass", "text": "测试全绿" }),
-            Some(&test_sid),
+            "task_acceptance_submit",
+            json!({ "taskId": tid, "verdict": "pass", "summary": "固定时段批量验收通过" }),
+            Some(&exec_sid),
             ToolRole::Exec,
         )
         .await
         .unwrap();
-        assert_eq!(rep.data["status"], "done");
-        assert_eq!(rep.data["notifiedProjectManager"], true);
+        assert_eq!(acc.data["verdict"], "pass");
+        assert_eq!(acc.data["workflowStage"], "waiting_human_acceptance");
 
         let listed = call(
             &engine,
@@ -1486,8 +1559,15 @@ mod tests {
             "task_list text must include 0/0 count for empty goal: {list_text}"
         );
         assert!(
-            list_text.contains("gate-final"),
-            "task_list text must include acceptance gates: {list_text}"
+            ref_out.data["warnings"]
+                .as_array()
+                .is_some_and(|ws| ws.iter().any(|w| w.as_str().is_some_and(|s| s.contains("upsertGates")))),
+            "task_refactor must warn that upsertGates is retired: {}",
+            ref_out.data
+        );
+        assert!(
+            !list_text.contains("gate-final") && list_text.contains("0 个验收圈"),
+            "task_list text must not create stage acceptance gates: {list_text}"
         );
     }
 

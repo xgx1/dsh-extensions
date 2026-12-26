@@ -237,7 +237,7 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
     const res = await runGraphAction(
       {
         action: 'request-refactor',
-        text: '请盘点当前项目全部已有任务，去重并合并重叠项，调用 task_refactor 建立清晰的功能目标圆圈（goals）、先后依赖关系与中途/最终验收圈（gates）。',
+        text: '请盘点当前项目全部已有任务，去重并合并重叠项，调用 task_refactor 建立清晰的功能目标圆圈（goals）与先后依赖关系（禁止建阶段验收圈，统一走固定时段批量 AI 验收）。',
       },
       'auto-gen',
     )

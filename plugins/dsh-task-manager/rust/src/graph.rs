@@ -40,7 +40,7 @@ pub fn task_safety_signal(task: &TaskRecord) -> Option<String> {
 /// - When `auto_finalize` is true (autonomy L2+), pure-queued auto-goals are finalized immediately
 ///   too (S10：草稿目标自动定型), so the scheduler no longer stalls behind draft goals.
 /// - Task-level `depends_on` edges are projected onto auto-goals whenever acyclic.
-/// - When no acceptance gate exists yet, a soft `gate-auto-accept` ("阶段验收") is added covering all goals.
+/// - No automatic stage acceptance gate is added; acceptance runs via scheduled fixed-slot batches in v3_engine.
 /// - Empty `goal-auto-*` nodes (whose tasks were deleted) are pruned automatically.
 /// - Returns `None` when nothing changed (zero redundant writes on steady-state polls).
 pub fn sync_graph_with_tasks(
@@ -186,48 +186,11 @@ pub fn sync_graph_with_tasks(
         }
     }
 
-    // 4. Ensure an acceptance gate exists and auto-gate stays synced with goals.
-    let all_goal_ids: Vec<String> = graph.goals.iter().map(|g| g.id.clone()).collect();
-    if graph.gates.is_empty() && !all_goal_ids.is_empty() {
-        graph.gates.push(AcceptanceGate {
-            id: AUTO_GATE_ID.to_string(),
-            title: "阶段验收".to_string(),
-            goal_ids: all_goal_ids,
-            blocking: false,
-            decisions: BTreeMap::new(),
-            order: 1000,
-            acceptance_session_id: None,
-            acceptance_model: None,
-            acceptance_state: AcceptanceState::Idle,
-            acceptance_round: 0,
-            acceptance_nudge_count: 0,
-            acceptance_auto_retries: 0,
-            acceptance_last_note: None,
-            manual_guide: None,
-            skip_acceptance: false,
-            auto_accept: true,
-            review_window_until: None,
-            risk_notes: Vec::new(),
-            safety_sensitive: false,
-            created_at: now,
-            updated_at: now,
-        });
-        graph_changed = true;
-    } else if let Some(auto_gate_idx) = graph.gates.iter().position(|g| g.id == AUTO_GATE_ID) {
-        let covered_elsewhere: HashSet<String> = graph
-            .gates
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| *idx != auto_gate_idx)
-            .flat_map(|(_, g)| g.goal_ids.iter().cloned())
-            .collect();
-        let desired: Vec<String> = all_goal_ids
-            .into_iter()
-            .filter(|gid| !covered_elsewhere.contains(gid))
-            .collect();
-        if graph.gates[auto_gate_idx].goal_ids != desired {
-            graph.gates[auto_gate_idx].goal_ids = desired;
-            graph.gates[auto_gate_idx].updated_at = now;
+    // 4. Stage acceptance gates (gate-auto-accept) are retired; acceptance runs on fixed scheduled slots (v3_engine).
+    if let Some(auto_gate_idx) = graph.gates.iter().position(|g| g.id == AUTO_GATE_ID) {
+        let g = &graph.gates[auto_gate_idx];
+        if g.decisions.is_empty() && g.manual_guide.is_none() {
+            graph.gates.remove(auto_gate_idx);
             graph_changed = true;
         }
     }
@@ -1129,9 +1092,7 @@ mod tests {
         let (graph, updates) = sync_graph_with_tasks("/p", None, &tasks, 100, false).expect("must generate");
         assert!(is_auto_only_graph(&graph));
         assert_eq!(graph.goals.len(), 3);
-        assert_eq!(graph.gates.len(), 1);
-        assert_eq!(graph.gates[0].id, AUTO_GATE_ID);
-        assert!(!graph.gates[0].blocking);
+        assert!(graph.gates.is_empty(), "must not auto-create stage acceptance gates");
         assert_eq!(updates.len(), 3);
         assert!(graph.goals[0].finalized); // Done -> finalized
         assert!(graph.goals[1].finalized); // Running -> finalized
@@ -1146,12 +1107,12 @@ mod tests {
         }
         assert!(sync_graph_with_tasks("/p", Some(graph.clone()), &tasks, 200, false).is_none());
 
-        // Deleting t3 prunes its auto-goal and removes it from the auto-gate
+        // Deleting t3 prunes its auto-goal and still leaves no stage acceptance gate
         tasks.retain(|t| t.id != "cccccccc-3333");
         let (pruned, updates2) = sync_graph_with_tasks("/p", Some(graph), &tasks, 300, false).expect("must prune");
         assert!(updates2.is_empty());
         assert_eq!(pruned.goals.len(), 2);
-        assert_eq!(pruned.gates[0].goal_ids.len(), 2);
+        assert!(pruned.gates.is_empty());
     }
 
     #[test]

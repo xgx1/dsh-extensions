@@ -139,8 +139,8 @@ pub fn project_manager_brief(task: &TaskRecord, reused: bool) -> String {
     out.push_str(
         "## 执行要求\n\
         1. 先用 `task_list` 查看该项目已有任务清单与编排图（`graphs`），检查与现有批次是否重复、重叠或存在先后依赖。\n\
-        2. 用 `task_refactor` 自主重构项目编排图（若发现系统自动生成的 `goal-auto-*` / `gate-auto-accept` 占位节点，可直接用正式功能目标圆圈与软/硬验收圈替换，引擎会自动清理空占位节点）：按功能点合并去重、梳理先后依赖、重排插队顺序并拆分为多执行会话；重构后引擎会自动按依赖链拉起就绪任务。\n\
-        3. 代码任务默认走「开发 ↔ 更高一档模型测试 → 验收圈冒烟与人工测试文档」闭环；仅纯文档/配置改动可对任务传 `skipTest: true`。仅需要跳过自动验收会话、直接由人工评审的门控才传 `skipAcceptance: true`；这种评审型验收圈**必须**在 `task_refactor.upsertGates` 里同时填 `reviewBrief`：`readingList`（要读哪些材料：title/location/focus，至少 1 项，location 写清文件路径+小节或任务汇报标题）与 `passCriteria`（逐条可核对的通过标准，至少 1 条），否则用户打开验收面板看不到该读什么、怎样算通过。\n\
+        2. 用 `task_refactor` 自主重构项目编排图（若发现系统自动生成的 `goal-auto-*` 占位节点，可直接用正式功能目标圆圈替换，引擎会自动清理空占位节点）：按功能点合并去重、梳理先后依赖、重排插队顺序并拆分为多执行会话；重构后引擎会自动按依赖链拉起就绪任务。\n\
+        3. **不要创建阶段验收圈（`upsertGates` 已停用）**；所有任务完成本地确定性自检并调用 `task_report(status=\"done\")` 后自动进入「待 AI 验收」队列并放行下游，由系统在每日固定时段（默认 07:00 / 11:00 / 14:00 / 19:00）自动发起批量 AI 验收会话统一核验。\n\
         4. 任务与目标标题只写事项本身，不要在标题里追加「（已完成）」「（进行中）」等状态文字（界面会自动展示实时状态徽章）。\n\
         5. 调度核心默认按自治等级自动推进：有歧义时自行选择折中方案并在任务内容/汇报里写明假设，不要停下来等用户拍板；确需人工只有两类——(a) 不可逆/安全门（删除数据、改动生产配置、对外发布、凭据、金钱）：`task_question` 传 `safety: \"irreversible\"|\"data-loss\"|\"credentials\"|\"production\"|\"external\"|\"money\"` 且 `blocking: true`，系统不会自动答复；(b) 普通问题：登记时给出 `recommendation`、`defaultAnswer` 或带 `options[].isDefault` 的选项，系统会按默认自动答复并记录，不会阻塞任务。\n",
     );
@@ -375,7 +375,7 @@ pub fn refactor_request_brief(project: &str, request_text: &str) -> String {
         ## 重构诉求\n{}\n\n\
         ## 执行要求\n\
         1. 先调用 `task_list`（`project: \"{}\"`）查看现有任务清单与编排图。\n\
-        2. 调用 `task_refactor` 合并重复项、调整依赖与插队顺序、更新目标圆圈（`goals`）和验收圈（`gates`）。\n\
+        2. 调用 `task_refactor` 合并重复项、调整依赖与插队顺序、更新目标圆圈（`goals`）；禁止创建阶段验收圈（统一走固定时段批量 AI 验收）。\n\
         3. 重构完成后把调整摘要写进 `reviewSummary` 留痕（无需用户批准）；仅当需求本身存在真实歧义时才走既有提问机制。",
         project, request_text, project
     );
@@ -683,9 +683,15 @@ pub fn batch_acceptance_brief(
         lines.push(format!("- [{code}] ({}) {}{wt}", t.id, t.title));
     }
     lines.push(String::new());
-    lines.push("判定规则：".into());
-    lines.push("1. 按单卡独立判定：通过的卡立即推入人工勾选清单；失败的卡仅 send_message 精准打回原 dev-tk 原地修复，并暂停其未完成下游。".into());
-    lines.push("2. 严禁自动执行 git merge；若任务位于 worktree，请核验 diff 后保持 verified_unmerged 等待人类一键合入。".into());
+    lines.push("判定与提交方式（逐卡调用 `task_acceptance_submit`）：".into());
+    lines.push(format!(
+        "1. 通过：`task_acceptance_submit({{ taskId: \"<任务ID>\", batchId: \"{batch_id}\", verdict: \"pass\", summary: \"核验要点、关键证据与人工验收步骤\" }})` — 通过后自动推入人工勾选清单。"
+    ));
+    lines.push(format!(
+        "2. 打回：`task_acceptance_submit({{ taskId: \"<任务ID>\", batchId: \"{batch_id}\", verdict: \"reject\", summary: \"具体失败原因与复现步骤\" }})` — 自动通知原开发会话原地续修并级联暂停未完成下游。"
+    ));
+    lines.push("3. 严禁自动执行 git merge；若任务位于 worktree，请核验 diff 后保持 verified_unmerged 等待人类一键合入。".into());
+    lines.push(format!("4. {}", NO_SUMMARY_RULE));
     lines.join("\n")
 }
 

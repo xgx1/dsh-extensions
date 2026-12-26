@@ -1780,4 +1780,116 @@ mod tests {
         assert_eq!(review.total_tasks, 1);
         assert_eq!(review.stale_paused_tasks, 1);
     }
+
+    #[tokio::test]
+    async fn dev_done_queues_for_scheduled_slot_only_and_never_creates_stage_gate() {
+        use chrono::Timelike;
+        let tmp = TempDir::new().unwrap();
+        let (engine, bridge) = mk_engine(&tmp);
+        let proj = tmp.path().join("sched-proj").to_string_lossy().to_string();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let t = engine
+            .create_task(
+                CreateTaskInput {
+                    skip_review: Some(true),
+                    title: Some("实现定时验收闭环".into()),
+                    content: "完成后只走固定时段批量验收".into(),
+                    project: proj.clone(),
+                    attachments: Vec::new(),
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: None,
+                    goal_id: None,
+                    batch: None,
+                    depends_on: Vec::new(),
+                    model: None,
+                    skip_test: None,
+                    start_now: true,
+                    source: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let dev_sid = t.exec_session_id.clone().unwrap();
+        let rep = engine
+            .submit_report(&t.id, Status::Done, "自检全部通过", None, None, Some(&dev_sid))
+            .await
+            .unwrap();
+        assert_eq!(rep.task.status, Status::Done);
+        assert_eq!(rep.task.workflow_stage, Some(TaskWorkflowStage::WaitingAiAcceptance));
+        assert!(rep.task.test_session_id.is_none());
+        let g = engine.store.get_graph(&proj).unwrap().unwrap();
+        assert!(g.gates.is_empty(), "must never auto-create stage acceptance gates");
+
+        // Off-slot hour: reconcile must NOT fire any batch acceptance session.
+        let now_h = chrono::Local::now().hour() as u8;
+        let off_h = (now_h + 1) % 24;
+        engine
+            .update_or_cycle_system_mode(ModeUpdateInput {
+                action: None,
+                mode: None,
+                work_start_hour: None,
+                work_end_hour: None,
+                acceptance_slots: Some(vec![off_h]),
+                auto_ts_enabled: None,
+                updated_by: Some("test".into()),
+            })
+            .unwrap();
+        bridge.delivered.lock().unwrap().clear();
+        assert!(engine.maybe_run_scheduled_acceptance_slot().await.unwrap().is_none());
+        assert!(engine.store.list_acceptance_batches(10).unwrap().is_empty());
+
+        // In-slot hour: fires once, includes task_acceptance_submit instruction, and dedupes.
+        engine
+            .update_or_cycle_system_mode(ModeUpdateInput {
+                action: None,
+                mode: None,
+                work_start_hour: None,
+                work_end_hour: None,
+                acceptance_slots: Some(vec![now_h]),
+                auto_ts_enabled: None,
+                updated_by: Some("test".into()),
+            })
+            .unwrap();
+        let fired = engine
+            .maybe_run_scheduled_acceptance_slot()
+            .await
+            .unwrap()
+            .expect("must fire inside configured slot");
+        assert_eq!(fired.batches.len(), 1);
+        let batch_id = fired.batches[0].id.clone();
+        assert!(
+            bridge
+                .delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, text)| text.contains("task_acceptance_submit") && text.contains(&batch_id)),
+            "batch acceptance brief must instruct task_acceptance_submit with batchId"
+        );
+        // Second call in same hour is idempotent (no duplicate session).
+        assert!(engine.maybe_run_scheduled_acceptance_slot().await.unwrap().is_none());
+
+        // Submitting verdict via task_acceptance_submit completes the batch and moves to human acceptance.
+        let out = crate::tools::call(
+            &engine,
+            "task_acceptance_submit",
+            serde_json::json!({
+                "taskId": t.id,
+                "batchId": batch_id,
+                "verdict": "pass",
+                "summary": "端到端核验通过"
+            }),
+            None,
+            crate::models::ToolRole::Exec,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.data["verdict"], "pass");
+        assert_eq!(out.data["workflowStage"], "waiting_human_acceptance");
+        let batch = engine.store.get_acceptance_batch(&batch_id).unwrap().unwrap();
+        assert_eq!(batch.status, "completed");
+        assert_eq!(batch.passed_ids, vec![t.id]);
+    }
 }
