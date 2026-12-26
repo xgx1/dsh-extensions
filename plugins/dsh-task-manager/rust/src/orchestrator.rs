@@ -7537,6 +7537,111 @@ mod tests {
             assert!(to_acc.text.contains("notes.pdf"));
         }
     }
+
+    /// 验收会话聚合目标下全部任务附件：按 attachmentId 去重并截断到 MAX_TASK_ATTACHMENTS。
+    #[tokio::test]
+    async fn acceptance_attachment_union_truncates_to_max_task_attachments() {
+        let (tmp, bridge, engine) = make_engine();
+        let repo = tmp.path().join("att-union-proj");
+        init_git_repo(&repo).await;
+        let proj = repo.to_string_lossy().to_string();
+        let file = |n: u64| TaskAttachment::File {
+            attachment: FileAttachmentRef {
+                attachment_id: format!("sha256:{n:064x}"),
+                name: format!("f{n}.bin"),
+                bytes: 1_024,
+            },
+            added_at: 10,
+        };
+        // 第 1 个任务走 dispatch_to_project 建卡，自动生成目标与验收圈。
+        let first = engine
+            .dispatch_to_project(
+                DispatchProjectInput {
+                    project: proj.clone(),
+                    text: "附件并集任务 0".into(),
+                    title: Some("附件 0".into()),
+                    source: None,
+                    run_mode: Some(RunMode::Cwd),
+                    needs_review: Some(true),
+                    dispatch_id: None,
+                    attachments: vec![file(0)],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let goal_id = first.task.goal_id.clone().expect("auto goal");
+        let mut all_ids: HashSet<String> = HashSet::new();
+        all_ids.insert(file(0).attachment_id().to_string());
+        // 再补 20 个同目标任务，合计 21 个互不相同的附件 > MAX_TASK_ATTACHMENTS(20)。
+        for n in 1..=20u64 {
+            let created = engine
+                .create_task(
+                    CreateTaskInput {
+                        title: Some(format!("附件 {n}")),
+                        content: format!("附件并集任务 {n}"),
+                        project: proj.clone(),
+                        run_mode: Some(RunMode::Cwd),
+                        needs_review: Some(true),
+                        goal_id: Some(goal_id.clone()),
+                        batch: None,
+                        depends_on: Vec::new(),
+                        model: None,
+                        skip_test: Some(true),
+                        start_now: false,
+                        source: None,
+                        attachments: vec![file(n)],
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(created.attachments, vec![file(n)]);
+            all_ids.insert(file(n).attachment_id().to_string());
+        }
+        assert_eq!(all_ids.len(), 21);
+
+        bridge.delivered.lock().unwrap().clear();
+        let graph_after = engine
+            .start_gate_acceptance(&proj, graph::AUTO_GATE_ID)
+            .await
+            .unwrap();
+        let gate = graph_after
+            .gates
+            .iter()
+            .find(|g| g.id == graph::AUTO_GATE_ID)
+            .expect("auto gate");
+        let acc_sid = gate
+            .acceptance_session_id
+            .clone()
+            .expect("acceptance session");
+        let delivered = bridge.delivered.lock().unwrap();
+        let to_acc = delivered
+            .iter()
+            .find(|m| m.session_id == acc_sid)
+            .expect("acceptance delivery");
+        let delivered_ids: Vec<&str> = to_acc
+            .attachments
+            .iter()
+            .map(|a| a.attachment_id())
+            .collect();
+        assert_eq!(
+            delivered_ids.len(),
+            crate::models::MAX_TASK_ATTACHMENTS,
+            "union must be truncated to MAX_TASK_ATTACHMENTS"
+        );
+        let unique: HashSet<&str> = delivered_ids.iter().copied().collect();
+        assert_eq!(unique.len(), delivered_ids.len(), "union must keep ids unique");
+        assert!(delivered_ids.iter().all(|id| all_ids.contains(*id)));
+        assert!(
+            to_acc
+                .text
+                .contains("## 任务附件（20 个，已随本消息以附件块送达）"),
+            "{}",
+            to_acc.text
+        );
+    }
+
     #[tokio::test]
     async fn start_execution_exec_preset_fallback_and_session_reuse() {
         let (tmp, bridge, engine) = make_engine();

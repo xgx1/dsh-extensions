@@ -1091,18 +1091,20 @@ mod tests {
                 .status,
             200
         );
-        assert_eq!(
-            handle_http(
-                &engine,
-                req(
-                    "POST",
-                    "/plugins/dsh-task-manager/dispatch",
-                    r#"{"text":"派发测试"}"#
-                )
-            )
-            .await
-            .status,
-            200
+        let plain_dispatch = handle_http(
+            &engine,
+            req(
+                "POST",
+                "/plugins/dsh-task-manager/dispatch",
+                r#"{"text":"派发测试"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(plain_dispatch.status, 200);
+        let plain_dispatch_val: Value = serde_json::from_str(&plain_dispatch.body).unwrap();
+        assert!(
+            plain_dispatch_val.get("dispatchId").is_none(),
+            "无附件派发不应产生 dispatchId"
         );
         assert_eq!(
             handle_http(
