@@ -9,6 +9,8 @@ import type { ReactNode } from 'react'
 import {
   apiJson,
   formatRelativeTime,
+  gateReviewWindowLabel,
+  isGateGoalAutoAccepted,
   lookupTranslation,
   nextEscalatedModel,
   shortModelName,
@@ -223,6 +225,15 @@ export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
               {acceptanceStateLabel(t, item.gate.acceptanceState)}
             </span>
           ) : null}
+          {item.gate.safetySensitive ? (
+            <span className="dsh-taskm-pill is-warn" data-gate-safety-sensitive="true">{t('gateSafetySensitive')}</span>
+          ) : null}
+          {item.gate.autoAccept === false ? (
+            <span className="dsh-taskm-pill" data-gate-auto-accept="off">{t('gateManualAccept')}</span>
+          ) : null}
+          {gateReviewWindowLabel(t, item.gate) !== undefined ? (
+            <span className="dsh-taskm-pill is-await-accept" data-gate-review-window="">{gateReviewWindowLabel(t, item.gate)}</span>
+          ) : null}
           {item.gate.acceptanceModel ? (
             <span className="dsh-taskm-pill" title={item.gate.acceptanceModel}>{shortModelName(item.gate.acceptanceModel)}</span>
           ) : null}
@@ -305,6 +316,15 @@ export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
         </section>
       ) : null}
 
+      {(item.gate.riskNotes?.length ?? 0) > 0 ? (
+        <section className="dsh-taskm-section" data-gate-risk-notes="">
+          <h3 className="dsh-taskm-section-title">{`${t('gateRiskNotesTitle')} (${item.gate.riskNotes!.length})`}</h3>
+          <ul className="dsh-taskm-evidence">
+            {item.gate.riskNotes!.map((note, idx) => <li key={idx}>{note}</li>)}
+          </ul>
+        </section>
+      ) : null}
+
       <div className="dsh-taskm-acceptance-goals">
         <h3 className="dsh-taskm-section-title">{t('gateGoalsTitle')}</h3>
         {item.goals.length === 0 ? (
@@ -320,6 +340,9 @@ export function GateAcceptanceDetail(props: GateAcceptanceDetailProps) {
                 <div className="dsh-taskm-meta-row">
                   <strong>{g.goalTitle}</strong>
                   <span className={gateStatePillClass(g.state)}>{gateStateLabel(t, g.state)}</span>
+                  {isGateGoalAutoAccepted(item.gate, g.goalId) ? (
+                    <span className="dsh-taskm-pill is-await-accept" data-gate-auto-accepted={g.goalId}>{t('gateAutoAcceptedTag')}</span>
+                  ) : null}
                   {g.batch ? <span className="dsh-taskm-pill">{g.batch}</span> : null}
                   {g.primaryModel ? <span className="dsh-taskm-pill" title={g.primaryModel}>{shortModelName(g.primaryModel)}</span> : null}
                 </div>
@@ -492,8 +515,22 @@ export function TaskGateAcceptanceSection(props: TaskGateAcceptanceSectionProps)
                   {acceptanceStateLabel(t, link.gate.acceptanceState)}
                 </span>
               ) : null}
+              {link.gate.safetySensitive ? (
+                <span className="dsh-taskm-pill is-warn" data-task-gate-safety-sensitive="true">{t('gateSafetySensitive')}</span>
+              ) : null}
+              {isGateGoalAutoAccepted(link.gate, link.goalId) ? (
+                <span className="dsh-taskm-pill is-await-accept" data-task-gate-auto-accepted={link.goalId}>{t('gateAutoAcceptedTag')}</span>
+              ) : null}
+              {gateReviewWindowLabel(t, link.gate) !== undefined ? (
+                <span className="dsh-taskm-pill" data-task-gate-review-window="">{gateReviewWindowLabel(t, link.gate)}</span>
+              ) : null}
             </div>
             {link.decisionNote ? <div className="dsh-taskm-hint-inline">{link.decisionNote}</div> : null}
+            {(link.gate.riskNotes?.length ?? 0) > 0 ? (
+              <ul className="dsh-taskm-evidence" data-task-gate-risk-notes="">
+                {link.gate.riskNotes!.map((note, idx) => <li key={idx}>{note}</li>)}
+              </ul>
+            ) : null}
             <div className="dsh-taskm-actions">
               {isReady ? (
                 <button

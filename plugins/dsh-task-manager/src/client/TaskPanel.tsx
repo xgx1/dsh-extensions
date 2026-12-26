@@ -8,13 +8,16 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import {
   ApiError,
+  answerSourceLabel,
   apiJson,
   collectPendingAcceptanceGates,
   createPollGuard,
   filterTasks,
   formatRelativeTime,
+  isAutoAnsweredQuestion,
   isAwaitingAcceptance,
   isAutoPausedTask,
+  isNeedsAttention,
   isUnreadDone,
   linkedGatesForTask,
   lookupTranslation,
@@ -23,6 +26,8 @@ import {
   openQuestions,
   parseMarkdown,
   publishAlerts,
+  questionAnswerSource,
+  questionDefaultAnswer,
   publishTasks,
   countActiveAlerts,
   EMPTY_ALERT_COUNTS,
@@ -46,7 +51,7 @@ import {
   type TaskAttachment,
   type TaskRecord,
   type TimelineSessionSummary,
-  type AcceptanceBatchRecord, type OwnerSessionRecord, type PendingDecision,
+  type AcceptanceBatchRecord, type AutoDecision, type OwnerSessionRecord, type PendingDecision,
   type StructureReviewReport, type SystemModeView, type Translate,
 } from './model.ts'
 import { ModelRoutingModal, ProjectGraphView } from './ProjectGraphView.tsx'
@@ -54,12 +59,12 @@ import { GateAcceptanceDetail, TaskGateAcceptanceSection } from './AcceptancePan
 import { TaskAttachmentPicker, TaskAttachments } from './attachments.tsx'
 import { AlertCenter } from './AlertCenter.tsx'
 import {
-  AcceptanceWorkbenchView, PendingDecisionsSection, ProjectMasterControlBar,
+  AcceptanceWorkbenchView, DecisionsAuditSection, PendingDecisionsSection, ProjectMasterControlBar,
   StuckAndPauseBanners, type ReaderFontSize,
 } from './V3Workbench.tsx'
 
 const POLL_MS = 5000
-const FILTER_TABS: readonly FilterTab[] = ['all', 'queued', 'running', 'waiting', 'awaitingAcceptance', 'paused', 'done', 'failed']
+const FILTER_TABS: readonly FilterTab[] = ['all', 'queued', 'running', 'waiting', 'awaitingAcceptance', 'needsAttention', 'paused', 'done', 'failed']
 
 // --- Crisp Inline SVG Helpers & Safe React Markdown Viewer ---
 export function StatusBadge({ status, localeId = 'zh' }: { status: Status; localeId?: LocaleId }) {
@@ -389,6 +394,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
   const [viewMode, setViewMode] = useState<'list' | 'graph' | 'acceptance'>('list')
   const [systemMode, setSystemMode] = useState<SystemModeView | undefined>(undefined)
   const [pendingDecisions, setPendingDecisions] = useState<PendingDecision[]>([])
+  const [decisionsAudit, setDecisionsAudit] = useState<AutoDecision[]>([])
   const [acceptanceBatches, setAcceptanceBatches] = useState<AcceptanceBatchRecord[]>([])
   const [ownerSessions, setOwnerSessions] = useState<OwnerSessionRecord[]>([])
   const [alerts, setAlerts] = useState<Alert[]>([])
@@ -424,6 +430,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
   const [modalOpen, setModalOpen] = useState(false)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({})
+  const [overrideOpen, setOverrideOpen] = useState<Record<string, boolean>>({})
   const createTriggerRef = useRef<HTMLButtonElement | null>(null)
   const dispatchTriggerRef = useRef<HTMLInputElement | null>(null)
   const pollGuardRef = useRef(createPollGuard())
@@ -456,7 +463,18 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
       if (Array.isArray(snap.availableModels)) setAvailableModels(snap.availableModels)
       setRoutingWarnings(Array.isArray(snap.routingWarnings) ? snap.routingWarnings : [])
       if (snap.systemMode) setSystemMode(snap.systemMode)
-      setPendingDecisions(Array.isArray(snap.pendingDecisions) ? snap.pendingDecisions : [])
+      let nextPending = Array.isArray(snap.pendingDecisions) ? snap.pendingDecisions : []
+      let nextAudit = Array.isArray(snap.decisionsAudit) ? snap.decisionsAudit : []
+      try {
+        const decisionsRes = await apiJson<{ decisions?: AutoDecision[]; pendingDecisions?: PendingDecision[] }>('/decisions', { signal: controller.signal })
+        if (!pollGuardRef.current.isCurrent(seq, controller.signal)) return
+        if (Array.isArray(decisionsRes.decisions)) nextAudit = decisionsRes.decisions
+        if (Array.isArray(decisionsRes.pendingDecisions)) nextPending = decisionsRes.pendingDecisions
+      } catch {
+        // Older core only exposes snapshot audit; keep the /state fallback.
+      }
+      setPendingDecisions(nextPending)
+      setDecisionsAudit(nextAudit)
       setAcceptanceBatches(Array.isArray(snap.acceptanceBatches) ? snap.acceptanceBatches : [])
       setOwnerSessions(Array.isArray(snap.ownerSessions) ? snap.ownerSessions : [])
       const alertList = Array.isArray(snap.alerts) ? snap.alerts : []
@@ -627,6 +645,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
       })
       applyTaskUpdate(res.task)
       setReplyDrafts((prev) => { const next = { ...prev }; delete next[questionId]; return next })
+      setOverrideOpen((prev) => { const next = { ...prev }; delete next[questionId]; return next })
     } catch (err) { setDetailError(formatError(err)) }
     finally { setBusyAction(null) }
   }
@@ -666,6 +685,9 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
     return isAutoPausedTask(task) ? t('pauseSourceUnknown') : t('pauseSourceUser')
   }
   const selectedTaskGates = selectedTask ? linkedGatesForTask(selectedTask, tasks, graphs) : []
+  const selectedNextRetry = selectedTask ? (selectedTask.nextRetryAt ?? selectedTask.retryAfter) : undefined
+  const selectedEscalation = selectedTask ? Math.max(selectedTask.escalationIndex ?? 0, Math.max(0, (selectedTask.modelHistory?.length ?? 1) - 1)) : 0
+  const selectedAudit = selectedTask === null ? [] : decisionsAudit.filter((d) => d.taskId === selectedTask.id || (d.taskId === undefined && Boolean(selectedTask.project) && d.project === selectedTask.project))
   const linkMenuProp = openUrlMenu === undefined || selectedTask === null ? {} : {
     onLinkContextMenu: (href: string, point: { x: number; y: number }): boolean => (
       openUrlMenu(href, point, selectedTask.execSessionId ?? selectedTask.projectSessionId ?? selectedTask.globalSessionId)
@@ -881,6 +903,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
           </button>
         </form>
         <div className="dsh-taskm-top-actions">
+          <span className="dsh-taskm-pill" data-autonomy-badge="" title={t('routingAutonomyHint')}>{t('autonomyBadgePrefix') + ' ' + (routing.autonomy?.level ?? 'l2').toUpperCase()}</span>
           <button type="button" data-routing-trigger="" className="dsh-taskm-btn" onClick={() => setRoutingModalOpen(true)}>{t('routingBtn')}</button>
           <button ref={createTriggerRef} type="button" data-new-task-trigger="" className="dsh-taskm-btn" onClick={() => { setModalOpen(true); if (!context) void fetchContext() }}>{t('newTask')}</button>
           <button type="button" data-refresh-btn="" className="dsh-taskm-btn" onClick={() => { void fetchState(false) }}>{t('refresh')}</button>
@@ -1100,7 +1123,8 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                       {(task.attachments?.length ?? 0) > 0 ? (
                         <span className="dsh-taskm-pill" data-task-attachments-count={task.attachments!.length}>{`${t('attachCountLabel')} ${task.attachments!.length}`}</span>
                       ) : null}
-                      {openQ.length > 0 ? <span className="dsh-taskm-pill is-warn" data-open-questions={openQ.length}>{`${t('questionsTitle')} ${openQ.length}`}</span> : null}
+                      {task.needsAttention ? <span className="dsh-taskm-pill is-warn" data-needs-attention="true">{t('needsAttentionLabel')}</span> : null}
+                      {openQ.length > 0 ? <span className="dsh-taskm-pill is-warn" data-open-questions={openQ.length}>{`${t('statusWaiting')} ${openQ.length}`}</span> : null}
                       {task.structureReview?.pending ? <span className="dsh-taskm-pill is-warn" data-structure-review-pending="true">{t('structureReviewPending')}</span> : null}
                       {awaitingAcceptance ? (
                         <span className={task.needsReview && readyGateCount === 0 ? 'dsh-taskm-pill is-warn' : 'dsh-taskm-pill is-await-accept'} data-awaiting-acceptance="true">
@@ -1181,6 +1205,10 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                   {selectedTask.batch ? <span className="dsh-taskm-pill">{selectedTask.batch}</span> : null}
                   {selectedTask.model ? <span className="dsh-taskm-pill" data-task-model={selectedTask.model} title={selectedTask.modelHistory?.map((h) => h.model).join(' → ') || selectedTask.model}>{`${t('modelLabel')}: ${shortModelName(selectedTask.model)}`}</span> : null}
                   {selectedTask.autoRetries > 0 ? <span className="dsh-taskm-pill">{`${t('retriesLabel')} ${selectedTask.autoRetries}`}</span> : null}
+                  {selectedTask.needsAttention ? <span className="dsh-taskm-pill is-warn" data-needs-attention="true">{t('needsAttentionLabel')}</span> : null}
+                  {selectedTask.retryBudgetUsed ? <span className="dsh-taskm-pill" data-retry-budget={selectedTask.retryBudgetUsed}>{`${t('retryBudgetLabel')} ${selectedTask.retryBudgetUsed}`}</span> : null}
+                  {selectedNextRetry !== undefined && selectedNextRetry > 0 ? <span className="dsh-taskm-pill" data-next-retry-at={selectedNextRetry}>{`${t('nextRetryLabel')} ${formatRelativeTime(selectedNextRetry, localeId)}`}</span> : null}
+                  {selectedEscalation > 0 ? <span className="dsh-taskm-pill" data-escalation-index={selectedEscalation}>{`${t('escalationLabel')} ${selectedEscalation}`}</span> : null}
                   <span className="dsh-taskm-pill">{shortPath(selectedTask.project || selectedTask.directory)}</span>
                   <span className="dsh-taskm-pill">{formatRelativeTime(selectedTask.updatedAt, localeId)}</span>
                 </div>
@@ -1265,33 +1293,70 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
 
 
               {selectedTask.questions.length > 0 ? (
-                <div className="dsh-taskm-section">
+                <div className="dsh-taskm-section" data-decision-log="">
                   <h3 className="dsh-taskm-section-title">{t('questionsTitle')}</h3>
-                  {selectedTask.questions.map((q) => (
-                    <div key={q.id} className="dsh-taskm-q-card" data-question-id={q.id}>
-                      <div className="dsh-taskm-q-text"><MarkdownView text={q.text} {...linkMenuProp} /></div>
-                      {q.recommendation ? (
-                        <div className="dsh-taskm-q-rec">
-                          <span className="dsh-taskm-q-label">{`${t('recommendation')}: `}</span>
-                          <MarkdownView text={q.recommendation} {...linkMenuProp} />
-                        </div>
-                      ) : null}
-                      {q.answer ? (
-                        <div className="dsh-taskm-q-rec">
-                          <span className="dsh-taskm-q-label">{`${t('answeredLabel')}: `}</span>
-                          <MarkdownView text={q.answer.text} {...linkMenuProp} />
-                        </div>
-                      ) : (
-                        <div className="dsh-taskm-q-reply">
-                          <input className="dsh-taskm-input" data-reply-input={q.id} value={replyDrafts[q.id] ?? ''} placeholder={t('replyPlaceholder')} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
-                          <button type="button" className="dsh-taskm-btn dsh-taskm-btn-primary" data-reply-submit={q.id} disabled={busyAction !== null || (replyDrafts[q.id] ?? '').trim() === ''} onClick={() => { void handleAnswer(selectedTask.id, q.id, replyDrafts[q.id] ?? '') }}>{t('sendReply')}</button>
-                          {q.recommendation ? (
-                            <button type="button" className="dsh-taskm-btn" data-accept-recommendation={q.id} disabled={busyAction !== null} onClick={() => { void handleAnswer(selectedTask.id, q.id, q.recommendation!) }}>{t('acceptRec')}</button>
+                  {selectedTask.questions.map((q) => {
+                    const source = questionAnswerSource(q)
+                    const autoAnswered = isAutoAnsweredQuestion(q)
+                    const defaultAns = questionDefaultAnswer(q)
+                    return (
+                      <div key={q.id} className="dsh-taskm-q-card" data-question-id={q.id} data-answer-source={source ?? 'open'}>
+                        <div className="dsh-taskm-meta-row">
+                          {q.safety ? <span className="dsh-taskm-pill is-warn" data-safety-gate={q.safety}>{`${t('safetyGateLabel')}: ${q.safety}`}</span> : null}
+                          {q.answer ? (
+                            <span className={autoAnswered ? 'dsh-taskm-pill is-await-accept' : 'dsh-taskm-pill'} data-answer-source-pill={source ?? 'user'}>
+                              {answerSourceLabel(t, source)}
+                            </span>
+                          ) : q.blocking ? (
+                            <span className="dsh-taskm-pill is-warn" data-awaiting-human="true">{t('pendingHumanTag')}</span>
+                          ) : null}
+                          {q.answer?.overriddenFrom ? (
+                            <span className="dsh-taskm-pill" data-overridden-from={q.answer.overriddenFrom}>{`${t('overrideFromLabel')} ${q.answer.overriddenFrom}`}</span>
                           ) : null}
                         </div>
-                      )}
-                    </div>
-                  ))}
+                        <div className="dsh-taskm-q-text"><MarkdownView text={q.text} {...linkMenuProp} /></div>
+                        {q.recommendation ? (
+                          <div className="dsh-taskm-q-rec">
+                            <span className="dsh-taskm-q-label">{`${t('recommendation')}: `}</span>
+                            <MarkdownView text={q.recommendation} {...linkMenuProp} />
+                          </div>
+                        ) : null}
+                        {q.defaultAnswer && q.defaultAnswer !== q.recommendation ? (
+                          <div className="dsh-taskm-q-rec" data-default-answer="">
+                            <span className="dsh-taskm-q-label">{`${t('defaultAnswerLabel')}: `}</span>
+                            <MarkdownView text={q.defaultAnswer} {...linkMenuProp} />
+                          </div>
+                        ) : null}
+                        {q.answer ? (
+                          <>
+                            <div className="dsh-taskm-q-rec">
+                              <span className="dsh-taskm-q-label">{`${t('answeredLabel')}: `}</span>
+                              <MarkdownView text={q.answer.text} {...linkMenuProp} />
+                            </div>
+                            {autoAnswered ? (
+                              <div className="dsh-taskm-q-reply" data-override-window={q.id}>
+                                <button type="button" className="dsh-taskm-btn" data-override-toggle={q.id} disabled={busyAction !== null} onClick={() => setOverrideOpen((prev) => ({ ...prev, [q.id]: !prev[q.id] }))}>{t('overrideAnswerBtn')}</button>
+                                {overrideOpen[q.id] ? (
+                                  <>
+                                    <input className="dsh-taskm-input" data-override-input={q.id} value={replyDrafts[q.id] ?? ''} placeholder={t('replyPlaceholder')} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
+                                    <button type="button" className="dsh-taskm-btn dsh-taskm-btn-primary" data-override-submit={q.id} disabled={busyAction !== null || (replyDrafts[q.id] ?? '').trim() === ''} onClick={() => { void handleAnswer(selectedTask.id, q.id, replyDrafts[q.id] ?? '') }}>{t('sendReply')}</button>
+                                  </>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </>
+                        ) : (
+                          <div className="dsh-taskm-q-reply">
+                            <input className="dsh-taskm-input" data-reply-input={q.id} value={replyDrafts[q.id] ?? ''} placeholder={t('replyPlaceholder')} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
+                            <button type="button" className="dsh-taskm-btn dsh-taskm-btn-primary" data-reply-submit={q.id} disabled={busyAction !== null || (replyDrafts[q.id] ?? '').trim() === ''} onClick={() => { void handleAnswer(selectedTask.id, q.id, replyDrafts[q.id] ?? '') }}>{t('sendReply')}</button>
+                            {defaultAns ? (
+                              <button type="button" className="dsh-taskm-btn" data-accept-recommendation={q.id} disabled={busyAction !== null} onClick={() => { void handleAnswer(selectedTask.id, q.id, defaultAns) }}>{t('acceptRec')}</button>
+                            ) : null}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
               ) : null}
 
@@ -1344,6 +1409,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                   </div>
                 )
               })()}
+              {selectedAudit.length > 0 ? <DecisionsAuditSection localeId={localeId} decisions={selectedAudit} /> : null}
             </>
           )}
         </section>

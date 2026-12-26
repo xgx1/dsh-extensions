@@ -18,6 +18,8 @@ import {
 } from './graph-layout.ts'
 import {
   apiJson,
+  gateReviewWindowLabel,
+  isGateGoalAutoAccepted,
   lookupTranslation,
   nextEscalatedModel,
   openQuestions,
@@ -25,6 +27,7 @@ import {
   shortPath,
   statusLabel,
   type LocaleId,
+  type AutonomyLevel,
   type ModelCatalogEntry,
   type ModelRoutingConfig,
   type ProjectGraph,
@@ -1016,6 +1019,10 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                       </div>
                       {openQ.map((q) => (
                         <div key={q.id} className="dsh-taskm-q-open" data-goal-question={q.id}>
+                          <div className="dsh-taskm-meta-row">
+                            {q.safety ? <span className="dsh-taskm-pill is-warn" data-goal-question-safety={q.safety}>{`${t('safetyGateLabel')}: ${q.safety}`}</span> : null}
+                            {q.blocking ? <span className="dsh-taskm-pill is-warn" data-goal-question-blocking="true">{t('pendingHumanTag')}</span> : null}
+                          </div>
                           <div className="dsh-taskm-q-text">{renderMarkdown(q.text)}</div>
                           {q.recommendation ? (
                             <div className="dsh-taskm-q-rec">
@@ -1048,6 +1055,15 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
               <div className="dsh-taskm-meta-row">
                 <strong>{activeGate.gate.title}</strong>
                 <span className="dsh-taskm-pill">{activeGate.gate.blocking ? t('gateHard') : t('gateSoft')}</span>
+                {activeGate.gate.safetySensitive ? (
+                  <span className="dsh-taskm-pill is-warn" data-gate-dialog-safety-sensitive="true">{t('gateSafetySensitive')}</span>
+                ) : null}
+                {activeGate.gate.autoAccept === false ? (
+                  <span className="dsh-taskm-pill" data-gate-dialog-auto-accept="off">{t('gateManualAccept')}</span>
+                ) : null}
+                {gateReviewWindowLabel(t, activeGate.gate) !== undefined ? (
+                  <span className="dsh-taskm-pill is-await-accept" data-gate-dialog-review-window="">{gateReviewWindowLabel(t, activeGate.gate)}</span>
+                ) : null}
                 {activeGate.acceptanceState !== 'idle' ? (
                   <span className="dsh-taskm-pill" data-gate-dialog-acc-state={activeGate.acceptanceState}>{gateStateBadgeLabel(activeGate, gateVisualState(activeGate))}</span>
                 ) : null}
@@ -1107,6 +1123,15 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                 </div>
               ) : null}
 
+              {(activeGate.gate.riskNotes?.length ?? 0) > 0 ? (
+                <div className="dsh-taskm-section" data-gate-dialog-risk-notes="">
+                  <h4 className="dsh-taskm-section-title">{t('gateRiskNotesTitle')}</h4>
+                  <ul className="dsh-taskm-evidence">
+                    {activeGate.gate.riskNotes!.map((note, idx) => <li key={idx}>{note}</li>)}
+                  </ul>
+                </div>
+              ) : null}
+
               <h4 className="dsh-taskm-section-title">{t('gateGoalsTitle')}</h4>
               {activeGate.gate.goalIds.length === 0 ? (
                 <div className="dsh-taskm-hint-inline">{t('gateNoGoals')}</div>
@@ -1125,6 +1150,9 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                       <div className="dsh-taskm-meta-row">
                         <strong>{g?.goal.title ?? gid}</strong>
                         <span className="dsh-taskm-pill">{pillText}</span>
+                        {isGateGoalAutoAccepted(activeGate.gate, gid) ? (
+                          <span className="dsh-taskm-pill is-await-accept" data-gate-dialog-auto-accepted={gid}>{t('gateAutoAcceptedTag')}</span>
+                        ) : null}
                         {g?.primaryModel ? <span className="dsh-taskm-pill" title={g.primaryModel}>{shortModelName(g.primaryModel)}</span> : null}
                       </div>
                       {reportTask?.report ? <div className="dsh-taskm-gate-report">{renderMarkdown(reportTask.report.text)}</div> : null}
@@ -1244,6 +1272,7 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
   const titleId = useId()
   const [managerModel, setManagerModel] = useState(initialRouting.managerModel ?? '')
   const [acceptanceModel, setAcceptanceModel] = useState(initialRouting.acceptanceModel ?? '')
+  const [autonomyLevel, setAutonomyLevel] = useState<AutonomyLevel>(initialRouting.autonomy?.level ?? 'l2')
   const [aiAutoSelect, setAiAutoSelect] = useState(initialRouting.aiAutoSelect)
   const [ladder, setLadder] = useState<string[]>(initialRouting.escalationLadder)
   const [addChoice, setAddChoice] = useState('')
@@ -1303,6 +1332,7 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
           ...(acceptanceModel.trim() ? { acceptanceModel: acceptanceModel.trim() } : {}),
           aiAutoSelect,
           escalationLadder: ladder,
+          autonomy: { ...(initialRouting.autonomy ?? {}), level: autonomyLevel },
         }),
       })
       onSaved(res.routing, Array.isArray(res.warnings) ? res.warnings : [])
@@ -1345,6 +1375,17 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
                 {allChoices.map(([route, label]) => <option key={route} value={route}>{label}</option>)}
               </select>
               <span className="dsh-taskm-hint-inline">{t('routingAcceptanceHint')}</span>
+            </div>
+
+            <div className="dsh-taskm-field">
+              <label htmlFor="tm-autonomy-level">{t('routingAutonomyLabel')}</label>
+              <select id="tm-autonomy-level" data-routing-autonomy="" className="dsh-taskm-select" value={autonomyLevel} onChange={(e) => setAutonomyLevel(e.target.value as AutonomyLevel)}>
+                <option value="l0">{t('autonomyLevelL0')}</option>
+                <option value="l1">{t('autonomyLevelL1')}</option>
+                <option value="l2">{t('autonomyLevelL2')}</option>
+                <option value="l3">{t('autonomyLevelL3')}</option>
+              </select>
+              <span className="dsh-taskm-hint-inline">{t('routingAutonomyHint')}</span>
             </div>
 
             <label className="dsh-taskm-check">

@@ -111,7 +111,7 @@ pub fn global_manager_brief(
     out.push_str(
         "\n## 执行要求\n\
         1. 判断该需求归属的项目目录，调用 `task_dispatch` 转交对应项目管理器。\n\
-        2. 若无法从需求中确定目标项目，请直接向用户确认，不要猜测目录。\n",
+        2. 能从需求与工作区列表判断归属时直接调用 `task_dispatch`；确有多种可能时按最匹配的目录派发并在说明里写明假设，不要停下来等用户确认；仅当需求触及不可逆操作（删除数据、改生产配置、对外发布、凭据或金钱）时才用 `task_question`（`blocking: true`）等人工确认。\n",
     );
     out
 }
@@ -142,7 +142,7 @@ pub fn project_manager_brief(task: &TaskRecord, reused: bool) -> String {
         2. 用 `task_refactor` 自主重构项目编排图（若发现系统自动生成的 `goal-auto-*` / `gate-auto-accept` 占位节点，可直接用正式功能目标圆圈与软/硬验收圈替换，引擎会自动清理空占位节点）：按功能点合并去重、梳理先后依赖、重排插队顺序并拆分为多执行会话；重构后引擎会自动按依赖链拉起就绪任务。\n\
         3. 代码任务默认走「开发 ↔ 更高一档模型测试 → 验收圈冒烟与人工测试文档」闭环；仅纯文档/配置改动可对任务传 `skipTest: true`。仅需要跳过自动验收会话、直接由人工评审的门控才传 `skipAcceptance: true`；这种评审型验收圈**必须**在 `task_refactor.upsertGates` 里同时填 `reviewBrief`：`readingList`（要读哪些材料：title/location/focus，至少 1 项，location 写清文件路径+小节或任务汇报标题）与 `passCriteria`（逐条可核对的通过标准，至少 1 条），否则用户打开验收面板看不到该读什么、怎样算通过。\n\
         4. 任务与目标标题只写事项本身，不要在标题里追加「（已完成）」「（进行中）」等状态文字（界面会自动展示实时状态徽章）。\n\
-        5. 仅当需求本身存在歧义或冲突时，调用 `task_question`（阻塞问题传 `blocking: true`）挂在卡片上向用户确认。\n",
+        5. 默认自动推进：遇到歧义或冲突时自行选择折中最稳妥方案并在任务内容/汇报里写明假设，不要停下来等用户拍板；只有不可逆操作（删除数据、改生产配置、对外发布、凭据、金钱）才调用 `task_question` 并传 `blocking: true` 等人工确认。确需登记普通问题时应给出 `recommendation` 作为默认答案，系统会按默认自动答复并继续，不阻塞任务。\n",
     );
     // 新任务默认进入「先审视、后启动」hold（默认 120s 到期自动放行）；审视后传 reviewSummary 立即放行。
     out.push_str("\n> 本任务已进入结构审视 hold：先审视并调用 `task_refactor(reviewSummary: ...)` 留痕，再自动启动；超时自动放行。\n\n");
@@ -184,7 +184,7 @@ pub fn execution_brief(task: &TaskRecord, is_retry: bool) -> String {
         out,
         "## 约束与交付要求\n\
         1. 多步骤拆解与进度请使用官方 `@deepseek-ai/dsh-timeline` 工具管理；任务台只维护任务清单。\n\
-        2. 遇需用户决策的问题调用 `task_question` 挂在卡片上；若问题导致当前及后续依赖无法继续，传 `blocking: true` 暂停当前与下游链条等待用户回复。\n\
+        2. 不要停下来等用户：遇到需要决定的点自行按最保守可行方案推进，并把假设写进汇报。仅当操作不可逆（删除数据、改生产配置、对外发布、凭据、金钱）时才调用 `task_question`（`blocking: true`）等人工确认；普通问题也请给出 `recommendation` 作为默认答案，系统会按默认自动答复并继续，不阻塞任务。\n\
         3. 全部完成后必须调用 `task_report`（`taskId: \"{}\"`, `status: \"done\" | \"failed\"`）提交 Markdown 汇报（含改动文件、实现要点、已做自检与未做项）；{}本工具支持多次/再次汇报，每次响应返工后都必须再次调用 `task_report`。\n\
         4. 若在 worktree 分支工作，严禁自动 `git merge` 到主分支。\n\
         5. `task_report` 已承载面向任务的完整汇报；{}。",
@@ -891,6 +891,29 @@ mod tests {
         assert!(notif.contains("task-12345678"));
         assert!(notif.contains("全部测试通过"));
         assert!(notif.contains("cargo test: 42 passed"));
+    }
+
+    #[test]
+    fn autonomy_prompts_default_instead_of_asking_user() {
+        let ws = vec![WorkspaceBrief {
+            title: "MyAI".into(),
+            path: "/repo/demo".into(),
+        }];
+        let journal = global_manager_brief("修一下登录页", None, None, &ws, &[], None);
+        assert!(journal.contains("不要停下来等用户确认"));
+        assert!(!journal.contains("直接向用户确认，不要猜测目录"));
+
+        let task = sample_task();
+        let pm = project_manager_brief(&task, false);
+        assert!(pm.contains("不要停下来等用户拍板"));
+        assert!(pm.contains("recommendation"));
+        assert!(pm.contains("blocking: true"));
+
+        let exec = execution_brief(&task, false);
+        assert!(exec.contains("不要停下来等用户"));
+        assert!(exec.contains("假设"));
+        assert!(exec.contains("recommendation"));
+        assert!(!exec.contains("等待用户回复"));
     }
 
     #[test]

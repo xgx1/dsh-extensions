@@ -14,11 +14,15 @@ export type Status = 'queued' | 'running' | 'waiting' | 'paused' | 'done' | 'fai
 export const STATUSES: readonly Status[] = ['queued', 'running', 'waiting', 'paused', 'done', 'failed']
 export type RunMode = 'cwd' | 'worktree'
 export type ToolRole = 'global' | 'project' | 'exec' | 'general'
-export type FilterTab = 'all' | 'queued' | 'running' | 'waiting' | 'awaitingAcceptance' | 'paused' | 'done' | 'failed'
-
+export type FilterTab = 'all' | 'queued' | 'running' | 'waiting' | 'awaitingAcceptance' | 'needsAttention' | 'paused' | 'done' | 'failed'
+export type AnswerSource = 'user' | 'recommendation' | 'default' | 'timeout-default'
+export const ANSWER_SOURCES: readonly AnswerSource[] = ['user', 'recommendation', 'default', 'timeout-default']
+export interface QuestionOption { label: string; isDefault?: boolean }
+export interface QuestionAnswer { text: string; at: number; source?: AnswerSource; overriddenFrom?: AnswerSource }
 export interface TaskQuestion {
-  id: string; text: string; recommendation?: string; blocking?: boolean; at: number
-  answer?: { text: string; at: number }
+  id: string; text: string; recommendation?: string; defaultAnswer?: string; options?: QuestionOption[]
+  blocking?: boolean; safety?: string; deadlineAt?: number; at: number
+  answer?: QuestionAnswer
 }
 export interface TaskReport { text: string; at: number; evidence?: string[]; status?: string }
 export interface ImageAttachmentRef {
@@ -81,7 +85,7 @@ export interface PendingDecision {
 }
 export interface AutoDecision {
   id: string; at: number; project?: string; taskId?: string; gateId?: string
-  action: string; source: string; safetyLevel: string; detail: string; actor?: string
+  action: string; source: string; safetyLevel?: string; detail: string; actor?: string
 }
 export interface AcceptanceBatchRecord {
   id: string; slotHour: number; project: string; trigger: string; status: string
@@ -130,6 +134,7 @@ export interface TaskRecord {
   docFingerprint?: string; lockedDone?: boolean; reworkOf?: string
   pauseReason?: string; pauseSource?: PauseSource; pausedAt?: number
   retryAfter?: number; riskNotes?: string[]; selfCheckGate?: SelfCheckResult; stuckAlert?: StuckAlert
+  needsAttention?: boolean; attentionReason?: string; assumptions?: string[]; nextRetryAt?: number; retryBudgetUsed?: number
   model?: string; escalationIndex?: number; modelHistory?: ModelAttempt[]
   needsReview: boolean; acknowledged: boolean
   autoRetries: number
@@ -143,13 +148,14 @@ export interface GoalNode {
   order: number; createdAt: number; updatedAt: number
 }
 export type GateVerdict = 'accepted' | 'rejected'
-export interface GateDecision { verdict: GateVerdict; note?: string; at: number }
+export interface GateDecision { verdict: GateVerdict; note?: string; at: number; source?: string; approvedBy?: string }
 export interface AcceptanceGate {
   id: string; title: string; goalIds: string[]; blocking: boolean
   decisions: Record<string, GateDecision>; order: number
   acceptanceSessionId?: string; acceptanceModel?: string
   acceptanceState?: AcceptanceState; acceptanceRound?: number
   acceptanceLastNote?: string; manualGuide?: ManualAcceptanceGuide; skipAcceptance?: boolean
+  autoAccept?: boolean; reviewWindowUntil?: number; safetySensitive?: boolean; riskNotes?: string[]
   createdAt: number; updatedAt: number
 }
 export interface ProjectGraph {
@@ -179,7 +185,16 @@ export interface TimelineSessionSummary {
 }
 export interface ModelAttempt { model: string; reason: string; at: number }
 export interface ModelCatalogEntry { route: string; provider: string; model: string; name: string; providerName?: string }
-export interface ModelRoutingConfig { managerModel?: string; acceptanceModel?: string; aiAutoSelect: boolean; escalationLadder: string[] }
+export type AutonomyLevel = 'l0' | 'l1' | 'l2' | 'l3'
+export interface AutonomyConfig {
+  level: AutonomyLevel
+  questionGraceMs?: number
+  acceptanceReviewWindowMs?: number
+  goalAutoFinalizeMs?: number
+  retry?: { baseMs?: number; factor?: number; maxMs?: number; jitter?: boolean; budget?: number }
+  safetyGate?: { categories?: string[]; allowlist?: string[] }
+}
+export interface ModelRoutingConfig { managerModel?: string; acceptanceModel?: string; aiAutoSelect: boolean; escalationLadder: string[]; autonomy?: AutonomyConfig }
 export interface ManagerEntry { sessionId: string; cwd: string; preset: string; createdAt: number; updatedAt: number }
 export interface ConsoleState { global?: ManagerEntry; projects: Record<string, ManagerEntry> }
 export interface ProjectSummary { project: string; total: number; running: number; waiting: number; unreadDone: number }
@@ -271,8 +286,8 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
   zh: {
     sideLabel: '任务管理', navLabel: '会话任务栏', groupWaiting: '等待回复', groupRunning: '运行中',
     groupDone: '运行结束', statusFailedText: '运行失败', close: '关闭', clear: '清空',
-    statusQueued: '已派发', statusRunning: '执行中', statusWaiting: '等待回复', statusPaused: '已暂停', statusDone: '已完成', statusFailed: '失败',
-    filterAll: '全部', filterQueued: '待处理', filterRunning: '执行中', filterWaiting: '等待回复', filterAwaitingAcceptance: '等待验收', filterPaused: '已暂停', filterDone: '已完成', filterFailed: '失败',
+    statusQueued: '已派发', statusRunning: '执行中', statusWaiting: '待人工确认', statusPaused: '已暂停', statusDone: '已完成', statusFailed: '失败',
+    filterAll: '全部', filterQueued: '待处理', filterRunning: '执行中', filterWaiting: '待人工确认', filterAwaitingAcceptance: '等待验收', filterNeedsAttention: '需关注', filterPaused: '已暂停', filterDone: '已完成', filterFailed: '失败',
     allProjects: '全部项目', autoProject: '自动识别项目', dispatchPlaceholder: '输入任务需求，交给大管理器自动路由…',
     dispatch: '派发', dispatching: '派发中…', newTask: '新建任务', refresh: '刷新', retryLoad: '重试',
     openManager: '打开管理器', openGlobal: '大管理器', openProject: '项目管理器', openExec: '执行会话',
@@ -280,7 +295,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     backToList: '返回列表', emptyTasks: '暂无任务，在上方派发或新建一条任务开始。', emptyFiltered: '当前筛选下没有匹配的任务。',
     selectHint: '选择左侧任务查看详情与操作。', loading: '加载中…', needsReview: '待你确认', unreadDone: '未读',
     sourceLabel: '来源', retriesLabel: '重试', runCwd: '当前目录', runWorktree: '独立隔离目录',
-    questionsTitle: '待答复问题', recommendation: '推荐方案', acceptRec: '采纳推荐', sendReply: '提交回复',
+    questionsTitle: '决策记录', recommendation: '推荐方案', acceptRec: '采纳推荐', sendReply: '提交回复',
     replyPlaceholder: '输入你的答复…', answeredLabel: '已答复', reportTitle: '执行汇报', evidenceTitle: '证据清单', reportLatestTag: '最新汇报', reportReplyTag: '会话最新答复', reportHistoryTitle: '历史汇报',
     modalTitle: '新建任务', fieldTitle: '任务标题（可选）', fieldTitlePh: '留空将自动从内容截取',
     fieldContent: '任务内容', fieldContentPh: '描述你要完成的目标、范围与验收标准…',
@@ -332,6 +347,9 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     routingLadderSingleTier: '阶梯只有 1 档时，测试会话直接用这一档模型（与开发会话相同）；再加一档就能让测试自动换成更强的模型。',
     routingAddModel: '添加模型到阶梯', routingApplyRecommended: '一键填入推荐可用阶梯',
     routingSave: '保存路由', routingSaving: '保存中…', routingTier: '档',
+    routingAutonomyLabel: '自治编排等级', routingAutonomyHint: '默认 L2：问题按推荐自动答复、验收自动接受并保留复议窗口；安全门永远保留人工确认，可随时回退 L0 严格人工。',
+    autonomyLevelL0: 'L0 · 严格人工（回退）', autonomyLevelL1: 'L1 · 超时后按默认执行', autonomyLevelL2: 'L2 · 自动默认（推荐）', autonomyLevelL3: 'L3 · 全自动（立即生效）',
+    autonomyBadgePrefix: '自治',
     reworkEscalateBtn: '打回升级返工', reworkPlaceholder: '说明哪里不行，将自动升级下一档模型交接返工…',
     nextModelHint: '打回后将自动升级切换至', modelLabel: '模型', moveUp: '上移', moveDown: '下移',
     acceptancePanelTitle: '验收面板', acceptanceGatesGroup: '可验收门控', acceptanceTasksGroup: '待验收任务',
@@ -394,12 +412,22 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     alertUnreadUnit: '项待处理', alertAck: '知道了', alertAckAll: '全部已读', alertSnooze: '稍后 30 分',
     alertSnoozed: '已推迟提醒', alertSnoozedRemain: '已稍后，{n} 分钟后提醒', alertAcked: '已读', alertResolved: '已自动解除',
     taskbarAlerts: '待处理提醒', taskbarAlertsUrgent: '紧急',
+    needsAttentionLabel: '需关注', attentionBannerPrefix: '需关注：', attentionDefaultReason: '需要人工关注',
+    riskNotesTitle: '风险标记', assumptionsTitle: '自动决策假设',
+    nextRetryLabel: '下次自动重试', retryBudgetLabel: '重试预算已用', escalationLabel: '模型升级',
+    decisionAuditTitle: '自动决策审计日志', auditActorLabel: '操作者',
+    answerSourceUser: '人工答复', answerSourceRecommendation: '自动：按推荐', answerSourceDefault: '自动：按默认', answerSourceTimeoutDefault: '自动：超时默认',
+    overrideAnswerBtn: '覆盖自动答案', overrideFromLabel: '覆盖自', safetyGateLabel: '安全门', defaultAnswerLabel: '默认答案',
+    autoDecisionReviewable: '自动决策（可复议）', pendingHumanTag: '待人工确认',
+    gateSafetySensitive: '安全门 · 不自动接受', gateManualAccept: '强制人工验收', gateAutoAcceptedTag: '已自动接受',
+    gateReviewWindow: '复议窗口剩余 {min} 分钟', gateReviewWindowExpired: '复议窗口已结束（仍可人工打回覆写）',
+    gateRiskNotesTitle: '验收风险标记',
   },
   en: {
     sideLabel: 'Task Manager', navLabel: 'Session Task Bar', groupWaiting: 'Waiting', groupRunning: 'Running',
     groupDone: 'Finished', statusFailedText: 'Failed', close: 'Close', clear: 'Clear',
-    statusQueued: 'Queued', statusRunning: 'Running', statusWaiting: 'Waiting', statusPaused: 'Paused', statusDone: 'Done', statusFailed: 'Failed',
-    filterAll: 'All', filterQueued: 'Queued', filterRunning: 'Running', filterWaiting: 'Waiting', filterAwaitingAcceptance: 'To Accept', filterPaused: 'Paused', filterDone: 'Done', filterFailed: 'Failed',
+    statusQueued: 'Queued', statusRunning: 'Running', statusWaiting: 'Awaiting Human', statusPaused: 'Paused', statusDone: 'Done', statusFailed: 'Failed',
+    filterAll: 'All', filterQueued: 'Queued', filterRunning: 'Running', filterWaiting: 'Awaiting Human', filterAwaitingAcceptance: 'To Accept', filterNeedsAttention: 'Needs Attention', filterPaused: 'Paused', filterDone: 'Done', filterFailed: 'Failed',
     allProjects: 'All projects', autoProject: 'Auto-detect project', dispatchPlaceholder: 'Describe a task for the global manager…',
     dispatch: 'Dispatch', dispatching: 'Dispatching…', newTask: 'New Task', refresh: 'Refresh', retryLoad: 'Retry',
     openManager: 'Open Manager', openGlobal: 'Global Manager', openProject: 'Project Manager', openExec: 'Exec Session',
@@ -407,7 +435,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     backToList: 'Back', emptyTasks: 'No tasks yet. Dispatch or create one above.', emptyFiltered: 'No tasks match the current filter.',
     selectHint: 'Select a task on the left to inspect details.', loading: 'Loading…', needsReview: 'Review required', unreadDone: 'Unread',
     sourceLabel: 'Source', retriesLabel: 'Retries', runCwd: 'Current dir', runWorktree: 'Worktree',
-    questionsTitle: 'Questions', recommendation: 'Recommendation', acceptRec: 'Accept recommendation', sendReply: 'Reply',
+    questionsTitle: 'Decision Log', recommendation: 'Recommendation', acceptRec: 'Accept recommendation', sendReply: 'Reply',
     replyPlaceholder: 'Enter your reply…', answeredLabel: 'Answered', reportTitle: 'Report', evidenceTitle: 'Evidence', reportLatestTag: 'Latest report', reportReplyTag: 'Latest reply', reportHistoryTitle: 'Previous reports',
     modalTitle: 'New Task', fieldTitle: 'Title (optional)', fieldTitlePh: 'Auto-derived from content if blank',
     fieldContent: 'Task content', fieldContentPh: 'Describe the goal, scope, and acceptance criteria…',
@@ -459,6 +487,9 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     routingLadderSingleTier: 'With a single tier the test session runs on that same model; add one more tier to have tests run on a stronger model.',
     routingAddModel: 'Add model to ladder', routingApplyRecommended: 'Fill Recommended Working Tiers',
     routingSave: 'Save Routing', routingSaving: 'Saving…', routingTier: 'Tier',
+    routingAutonomyLabel: 'Autonomy Level', routingAutonomyHint: 'Default L2: auto-answer with recommendations, auto-accept gates with a review window; safety gates always stay human, and L0 strict can be restored anytime.',
+    autonomyLevelL0: 'L0 · Strict Manual (fallback)', autonomyLevelL1: 'L1 · Default on timeout', autonomyLevelL2: 'L2 · Auto Default (recommended)', autonomyLevelL3: 'L3 · Full Auto (immediate)',
+    autonomyBadgePrefix: 'Autonomy',
     reworkEscalateBtn: 'Reject & Escalate', reworkPlaceholder: 'Describe issues; automatically hands off to the next stronger model…',
     nextModelHint: 'Next rework tier', modelLabel: 'Model', moveUp: 'Up', moveDown: 'Down',
     acceptancePanelTitle: 'Acceptance Panel', acceptanceGatesGroup: 'Ready Gates', acceptanceTasksGroup: 'Tasks to Accept',
@@ -521,6 +552,16 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     alertUnreadUnit: 'pending', alertAck: 'Got it', alertAckAll: 'Ack all', alertSnooze: 'Snooze 30m',
     alertSnoozed: 'Snoozed', alertSnoozedRemain: 'Snoozed, reminds in {n}m', alertAcked: 'Acked', alertResolved: 'Auto-resolved',
     taskbarAlerts: 'Pending alerts', taskbarAlertsUrgent: 'urgent',
+    needsAttentionLabel: 'Needs attention', attentionBannerPrefix: 'Needs attention: ', attentionDefaultReason: 'Needs human attention',
+    riskNotesTitle: 'Risk Notes', assumptionsTitle: 'Auto-Decision Assumptions',
+    nextRetryLabel: 'Next auto retry', retryBudgetLabel: 'Retry budget used', escalationLabel: 'Escalated',
+    decisionAuditTitle: 'Auto Decision Audit Log', auditActorLabel: 'Actor',
+    answerSourceUser: 'Human answer', answerSourceRecommendation: 'Auto: recommendation', answerSourceDefault: 'Auto: default', answerSourceTimeoutDefault: 'Auto: timeout default',
+    overrideAnswerBtn: 'Override auto answer', overrideFromLabel: 'overridden from', safetyGateLabel: 'Safety gate', defaultAnswerLabel: 'Default answer',
+    autoDecisionReviewable: 'Auto-decided (reviewable)', pendingHumanTag: 'Awaiting human',
+    gateSafetySensitive: 'Safety gate · no auto accept', gateManualAccept: 'Manual acceptance only', gateAutoAcceptedTag: 'Auto-accepted',
+    gateReviewWindow: 'Review window: {min} min left', gateReviewWindowExpired: 'Review window closed (manual rejection still overrides)',
+    gateRiskNotesTitle: 'Gate risk notes',
   },
 }
 
@@ -775,6 +816,48 @@ export function resetSharedAlerts(): void { sharedAlertCounts = EMPTY_ALERT_COUN
 export function openQuestions(task: Pick<TaskRecord, 'questions'>): TaskQuestion[] {
   return (task.questions ?? []).filter((q) => q.answer === undefined)
 }
+export function isNeedsAttention(task: Pick<TaskRecord, 'needsAttention'>): boolean {
+  return task.needsAttention === true
+}
+export function questionDefaultAnswer(q: Pick<TaskQuestion, 'recommendation' | 'defaultAnswer' | 'options'>): string | undefined {
+  const rec = q.recommendation?.trim()
+  if (rec) return rec
+  const def = q.defaultAnswer?.trim()
+  if (def) return def
+  return q.options?.find((o) => o.isDefault)?.label?.trim()
+}
+export function questionAnswerSource(q: Pick<TaskQuestion, 'answer'>): AnswerSource | undefined {
+  return q.answer === undefined ? undefined : (q.answer.source ?? 'user')
+}
+export function isAutoAnsweredQuestion(q: Pick<TaskQuestion, 'answer'>): boolean {
+  const src = questionAnswerSource(q)
+  return src !== undefined && src !== 'user'
+}
+export function answerSourceLabel(t: Translate, source: AnswerSource | undefined): string {
+  if (source === 'recommendation') return t('answerSourceRecommendation')
+  if (source === 'default') return t('answerSourceDefault')
+  if (source === 'timeout-default') return t('answerSourceTimeoutDefault')
+  return t('answerSourceUser')
+}
+export const AUTO_DECISION_SOURCES: readonly string[] = ['auto', 'auto-risk', 'timeout-default']
+export function isAutoDecisionSource(source: string | undefined): boolean {
+  return source !== undefined && AUTO_DECISION_SOURCES.includes(source)
+}
+export function gateGoalDecision(gate: Pick<AcceptanceGate, 'decisions'>, goalId: string): GateDecision | undefined {
+  return gate.decisions[goalId]
+}
+export function isGateGoalAutoAccepted(gate: Pick<AcceptanceGate, 'decisions'>, goalId: string): boolean {
+  return isAutoDecisionSource(gate.decisions[goalId]?.source)
+}
+export function gateReviewWindowRemainingMs(gate: Pick<AcceptanceGate, 'reviewWindowUntil'>, now = Date.now()): number | undefined {
+  return gate.reviewWindowUntil === undefined ? undefined : gate.reviewWindowUntil - now
+}
+export function gateReviewWindowLabel(t: Translate, gate: Pick<AcceptanceGate, 'reviewWindowUntil'>, now = Date.now()): string | undefined {
+  const left = gateReviewWindowRemainingMs(gate, now)
+  if (left === undefined) return undefined
+  if (left <= 0) return t('gateReviewWindowExpired')
+  return t('gateReviewWindow').replace('{min}', String(Math.max(1, Math.ceil(left / 60_000))))
+}
 export function isWaitingReply(task: Pick<TaskRecord, 'status' | 'questions'>): boolean {
   return task.status === 'waiting' || openQuestions(task).length > 0
 }
@@ -929,12 +1012,13 @@ export function filterTasks(
   const readyGoalKeys = opts.graphs && opts.graphs.length > 0 ? readyGoalKeysFromGraphs(tasks, opts.graphs) : EMPTY_READY_GOALS
   const gatedGoalKeys = opts.graphs && opts.graphs.length > 0 ? gatedGoalKeysFromGraphs(opts.graphs) : EMPTY_READY_GOALS
   const counts: Record<FilterTab, number> = {
-    all: scoped.length, queued: 0, running: 0, waiting: 0, awaitingAcceptance: 0, paused: 0, done: 0, failed: 0,
+    all: scoped.length, queued: 0, running: 0, waiting: 0, awaitingAcceptance: 0, needsAttention: 0, paused: 0, done: 0, failed: 0,
   }
   for (const t of scoped) {
     if (t.status !== 'waiting') counts[t.status] += 1
     if (isWaitingReply(t)) counts.waiting += 1
     if (isAwaitingAcceptance(t, readyGoalKeys, gatedGoalKeys)) counts.awaitingAcceptance += 1
+    if (isNeedsAttention(t)) counts.needsAttention += 1
   }
   const tab = opts.status ?? 'all'
   const filtered = tab === 'all'
@@ -943,7 +1027,9 @@ export function filterTasks(
       ? scoped.filter((t) => isWaitingReply(t))
       : tab === 'awaitingAcceptance'
         ? scoped.filter((t) => isAwaitingAcceptance(t, readyGoalKeys, gatedGoalKeys))
-        : scoped.filter((t) => t.status === tab)
+        : tab === 'needsAttention'
+          ? scoped.filter(isNeedsAttention)
+          : scoped.filter((t) => t.status === tab)
   return { filtered, counts, readyGoalKeys, gatedGoalKeys }
 }
 export function shortModelName(route: string): string {

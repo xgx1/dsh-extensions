@@ -1062,6 +1062,9 @@ pub struct ModelRoutingConfig {
     pub ai_auto_select: bool,
     #[serde(default)]
     pub escalation_ladder: Vec<String>,
+    /// 自治编排配置（与核心 AutonomyConfig 同构；此处以 JSON 透传，保证 L0–L3 可在 GUI 配置/回退）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<serde_json::Value>,
 }
 
 impl Default for ModelRoutingConfig {
@@ -1077,8 +1080,20 @@ impl Default for ModelRoutingConfig {
                 "agy-acp/gemini-4-neon".into(),
                 "agy-acp/claude-opus-5-5".into(),
             ],
+            autonomy: Some(default_autonomy_config()),
         }
     }
+}
+
+pub fn default_autonomy_config() -> serde_json::Value {
+    serde_json::json!({
+        "level": "l2",
+        "questionGraceMs": 600000,
+        "acceptanceReviewWindowMs": 1800000,
+        "goalAutoFinalizeMs": 60000,
+        "retry": { "baseMs": 15000, "factor": 2, "maxMs": 600000, "jitter": true, "budget": 9 },
+        "safetyGate": { "categories": [], "allowlist": [] }
+    })
 }
 
 /// Split a canonical `provider/model` route on the FIRST `/`, preserving slashes in model IDs
@@ -1153,7 +1168,44 @@ pub fn normalize_routing_config(raw: ModelRoutingConfig) -> Result<ModelRoutingC
         acceptance_model,
         ai_auto_select: raw.ai_auto_select,
         escalation_ladder: ladder,
+        autonomy: Some(normalize_autonomy_config(raw.autonomy)?),
     })
+}
+
+/// Validate the GUI-editable autonomy block (L0–L3 + fallback); keep unknown fields intact
+/// so the merged core's full AutonomyConfig round-trips without loss.
+fn normalize_autonomy_config(raw: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    let Some(value) = raw else {
+        return Ok(default_autonomy_config());
+    };
+    let Some(obj) = value.as_object() else {
+        return Err(OrchestratorError::new(
+            ErrorCode::InvalidInput,
+            "autonomy must be a JSON object",
+        ));
+    };
+    let level = match obj.get("level") {
+        None | Some(serde_json::Value::Null) => "l2".to_string(),
+        Some(serde_json::Value::String(s)) => {
+            let lower = s.trim().to_ascii_lowercase();
+            if !matches!(lower.as_str(), "l0" | "l1" | "l2" | "l3") {
+                return Err(OrchestratorError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid autonomy level {s:?}; expected l0, l1, l2 or l3"),
+                ));
+            }
+            lower
+        }
+        Some(_) => {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidInput,
+                "autonomy.level must be a string (l0|l1|l2|l3)",
+            ));
+        }
+    };
+    let mut out = obj.clone();
+    out.insert("level".to_string(), serde_json::Value::String(level));
+    Ok(serde_json::Value::Object(out))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2317,5 +2369,52 @@ mod tests {
             TaskAttachment::File { added_at, .. } => assert!(added_at > 0),
             TaskAttachment::Image { .. } => panic!("expected a file attachment"),
         }
+    }
+
+    #[test]
+    fn routing_config_defaults_and_validates_autonomy_level() {
+        let def = ModelRoutingConfig::default();
+        assert_eq!(
+            def.autonomy
+                .as_ref()
+                .and_then(|a| a.get("level"))
+                .and_then(serde_json::Value::as_str),
+            Some("l2")
+        );
+        let preserved = normalize_routing_config(ModelRoutingConfig {
+            manager_model: None,
+            acceptance_model: None,
+            ai_auto_select: true,
+            escalation_ladder: vec!["sensenova/deepseek-flash".into()],
+            autonomy: Some(serde_json::json!({ "level": "L0", "questionGraceMs": 1 })),
+        })
+        .unwrap();
+        let auto = preserved.autonomy.unwrap();
+        assert_eq!(auto.get("level").and_then(serde_json::Value::as_str), Some("l0"));
+        assert_eq!(auto.get("questionGraceMs").and_then(serde_json::Value::as_i64), Some(1));
+        let missing = normalize_routing_config(ModelRoutingConfig {
+            manager_model: None,
+            acceptance_model: None,
+            ai_auto_select: true,
+            escalation_ladder: vec![],
+            autonomy: None,
+        })
+        .unwrap();
+        assert_eq!(
+            missing
+                .autonomy
+                .as_ref()
+                .and_then(|a| a.get("level"))
+                .and_then(serde_json::Value::as_str),
+            Some("l2")
+        );
+        let bad = normalize_routing_config(ModelRoutingConfig {
+            manager_model: None,
+            acceptance_model: None,
+            ai_auto_select: true,
+            escalation_ladder: vec![],
+            autonomy: Some(serde_json::json!({ "level": "l9" })),
+        });
+        assert!(bad.is_err());
     }
 }
