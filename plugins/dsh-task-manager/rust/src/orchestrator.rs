@@ -724,7 +724,7 @@ impl TaskManagerEngine {
                 .then_with(|| a.first_seen_at.cmp(&b.first_seen_at))
                 .then_with(|| a.key.cmp(&b.key))
         });
-        let counts = alerts::count_alerts(&merged);
+        let counts = alerts::count_alerts(&merged, now);
         Ok((AlertsView { alerts: merged, counts }, new_keys))
     }
 

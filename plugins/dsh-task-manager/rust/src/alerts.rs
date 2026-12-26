@@ -7,8 +7,8 @@
 
 use crate::device_probe::DeviceObservation;
 use crate::graph::{
-    goal_own_issue, is_gate_ready_for_human, is_goal_ready_for_gate, is_goal_ready_to_run,
-    is_task_dependencies_met,
+    goal_own_issue, is_gate_ready_for_human, is_gate_satisfied, is_goal_ready_for_gate,
+    is_goal_ready_to_run, is_task_dependencies_met,
 };
 use crate::models::{AcceptanceState, AutoDecision, ProjectGraph, Status, TaskRecord};
 use serde::{Deserialize, Serialize};
@@ -742,9 +742,17 @@ fn queued_blocked_root(
             }
         }
     }
-    // 2. Goal-level blockage: goal not ready to run because of an upstream issue/gate.
+    // 2. Goal-level blockage: only an actionable root counts.
+    //    - Unfinalized auto-draft goals (created by sync for a fresh queued card) are never
+    //      a blocker by themselves: is_goal_ready_to_run returns false for them, but that is
+    //      just "not dispatched yet", not a stuck condition.
+    //    - Only a *hard* upstream gate that this goal actually depends on (goal.depends_on)
+    //      is a root. A soft gate (e.g. auto gate-auto-accept, blocking=false) that merely
+    //      lists this goal in goal_ids is this task's own acceptance bucket, not a prerequisite,
+    //      so it must never make a fresh card report itself as blocked.
     if let (Some(g), Some(goal_id)) = (graph, task.goal_id.as_deref())
         && let Some(goal) = g.goals.iter().find(|x| x.id == goal_id)
+        && goal.finalized
         && !is_goal_ready_to_run(goal, g, project_tasks)
     {
         if let Some(issue) = goal_own_issue(goal, project_tasks) {
@@ -767,17 +775,10 @@ fn queued_blocked_root(
             ));
         }
         for gate in &g.gates {
-            let referenced =
-                goal.depends_on.contains(&gate.id) || gate.goal_ids.iter().any(|x| x == goal_id);
-            if !referenced {
+            if !gate.blocking || gate.skip_acceptance || !goal.depends_on.contains(&gate.id) {
                 continue;
             }
-            let unmet_goals = gate.goal_ids.iter().any(|gid| {
-                project_tasks
-                    .iter()
-                    .any(|t| t.goal_id.as_deref() == Some(gid.as_str()) && t.status != Status::Done)
-            });
-            if unmet_goals || gate.acceptance_state != AcceptanceState::Idle {
+            if !is_gate_satisfied(gate, project_tasks) {
                 return Some((
                     "gate".into(),
                     gate.id.clone(),
@@ -1096,12 +1097,14 @@ pub fn reconcile_state_rows(
     (upserts, resolved)
 }
 
-/// Counts over the merged alert set (unread = active, i.e. not acked).
-pub fn count_alerts(alerts: &[Alert]) -> AlertCounts {
+/// Counts over the merged alert set (unread = active, not acked, and not currently snoozed).
+/// A snoozed alert stays active in the list but leaves the unread badge until the snooze
+/// expires, so clicking "稍后" gives immediate visible feedback in the counts.
+pub fn count_alerts(alerts: &[Alert], now: i64) -> AlertCounts {
     let mut counts = AlertCounts::default();
     for a in alerts {
         counts.total += 1;
-        if !a.active {
+        if !a.active || a.snoozed_until.is_some_and(|u| u > now) {
             continue;
         }
         counts.unread += 1;
@@ -1684,6 +1687,125 @@ mod tests {
         d.depends_on = vec!["root".into()];
         let out = derive_alerts(&input(&[running, d], &[], &[], &BTreeMap::new(), 1000));
         assert!(out.is_empty(), "pure waiting must not alert: {out:?}");
+    }
+
+    #[test]
+    fn fresh_queued_card_with_unfinalized_goal_and_soft_auto_gate_is_silent() {
+        let goal = GoalNode {
+            id: "goal-auto-1".into(),
+            title: "自动目标".into(),
+            finalized: false,
+            ..Default::default()
+        };
+        let mut gt = gate("gate-auto-accept", AcceptanceState::Idle, &["goal-auto-1"]);
+        gt.title = "阶段验收".into();
+        gt.blocking = false;
+        let graph = ProjectGraph {
+            project: "/p".into(),
+            goals: vec![goal],
+            gates: vec![gt],
+            updated_at: 10,
+            requirements: Vec::new(),
+        };
+        let mut t = task("t1", Status::Queued);
+        t.goal_id = Some("goal-auto-1".into());
+        let out = derive_alerts(&input(&[t], &[graph], &[], &BTreeMap::new(), 1000));
+        assert!(
+            out.iter().all(|a| a.kind != AlertKind::DependencyDigest),
+            "fresh queued card must not alert itself: {out:?}"
+        );
+    }
+
+    #[test]
+    fn finalized_goal_with_soft_self_gate_is_silent() {
+        let mut goal = GoalNode {
+            id: "goal1".into(),
+            title: "目标1".into(),
+            ..Default::default()
+        };
+        goal.finalized = true;
+        // Soft auto gate that merely lists this goal as its own acceptance bucket.
+        let mut gt = gate("gate-auto-accept", AcceptanceState::Idle, &["goal1"]);
+        gt.title = "阶段验收".into();
+        gt.blocking = false;
+        let graph = ProjectGraph {
+            project: "/p".into(),
+            goals: vec![goal],
+            gates: vec![gt],
+            updated_at: 10,
+            requirements: Vec::new(),
+        };
+        let mut t = task("t1", Status::Queued);
+        t.goal_id = Some("goal1".into());
+        let out = derive_alerts(&input(&[t], &[graph], &[], &BTreeMap::new(), 1000));
+        assert!(
+            out.iter().all(|a| a.kind != AlertKind::DependencyDigest),
+            "a soft gate listing the goal itself must not block it: {out:?}"
+        );
+    }
+
+    #[test]
+    fn finalized_goal_blocked_by_hard_upstream_gate_alerts() {
+        let mut g1 = GoalNode {
+            id: "goal1".into(),
+            title: "目标1".into(),
+            ..Default::default()
+        };
+        g1.finalized = true;
+        let mut g2 = GoalNode {
+            id: "goal2".into(),
+            title: "目标2".into(),
+            ..Default::default()
+        };
+        g2.finalized = true;
+        g2.depends_on = vec!["gate-hard".into()];
+        let gt = gate("gate-hard", AcceptanceState::Idle, &["goal1"]);
+        // blocking = true by helper default: the gate needs goal1 explicitly Accepted.
+        let graph = ProjectGraph {
+            project: "/p".into(),
+            goals: vec![g1, g2],
+            gates: vec![gt],
+            updated_at: 10,
+            requirements: Vec::new(),
+        };
+        let mut t1 = task("t1", Status::Queued);
+        t1.goal_id = Some("goal1".into());
+        let mut t2 = task("t2", Status::Queued);
+        t2.goal_id = Some("goal2".into());
+        let out = derive_alerts(&input(&[t1, t2], &[graph], &[], &BTreeMap::new(), 1000));
+        let digests: Vec<_> = out
+            .iter()
+            .filter(|a| a.kind == AlertKind::DependencyDigest)
+            .collect();
+        assert_eq!(digests.len(), 1, "hard gate root must alert: {out:?}");
+        assert_eq!(digests[0].key, "dep-root:/p:gate:gate-hard");
+        assert_eq!(digests[0].severity, AlertSeverity::Urgent);
+    }
+
+    #[test]
+    fn snoozed_alert_leaves_unread_counts_until_snooze_expires() {
+        let key = "question:t1:q1";
+        let d = vec![DerivedAlert {
+            key: key.into(),
+            kind: AlertKind::WaitingQuestion,
+            severity: AlertSeverity::Urgent,
+            project: "/p".into(),
+            task_id: Some("t1".into()),
+            gate_id: None,
+            goal_id: None,
+            title: "t".into(),
+            detail: "d".into(),
+        }];
+        let mut states = HashMap::new();
+        let mut row = AlertStateRow::new(key.into(), "{}".into(), 100);
+        row.snoozed_until = Some(5_000);
+        row.next_remind_at = Some(5_000);
+        states.insert(key.to_string(), row);
+        let merged = merge_with_state(d, &states, 1_000);
+        let snoozed = count_alerts(&merged, 1_000);
+        assert_eq!((snoozed.total, snoozed.unread, snoozed.urgent), (1, 0, 0));
+        let after = count_alerts(&merged, 6_000);
+        assert_eq!((after.total, after.unread, after.urgent), (1, 1, 1));
     }
 
     #[test]

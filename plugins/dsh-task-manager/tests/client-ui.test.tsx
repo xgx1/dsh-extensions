@@ -24,8 +24,10 @@ import {
   SIDEBAR_CHANNEL,
   SIDEBAR_DONE_PATH,
   STATUSES,
+  countActiveAlerts,
   publishTasks,
   resetSharedTaskTitles,
+  type Alert,
   type ClientContext,
   type ContextInfo,
   type SessionListState,
@@ -2248,3 +2250,46 @@ describe('Schema v3 unified 3-view UI, mode capsule, pending decisions & accepta
     }
   })
 })
+describe('AlertCenter snooze feedback in TaskPanel', () => {
+  it('snooze click immediately shows the snoozed badge, count change and disabled button in the task panel', async () => {
+    const env = installDomEnv(); cleanups.push(env.restore)
+    const now = Date.now()
+    let alerts: Alert[] = [
+      { key: 'question:t1:q1', kind: 'waiting_question', severity: 'attention', project: '/p', title: '非阻塞问题', detail: '确认颜色', firstSeenAt: 1, updatedAt: 2, active: true },
+      { key: 'failed:t2:9', kind: 'failed', severity: 'urgent', project: '/p', title: '失败任务', detail: '执行失败', firstSeenAt: 1, updatedAt: 2, active: true },
+    ]
+    const snoozeBodies: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.endsWith('/state')) return jsonResp({ tasks: [], projects: [], console: { projects: {} }, alerts, alertCounts: countActiveAlerts(alerts, Date.now()) })
+      if (url.endsWith('/context')) return jsonResp({ defaultDirectory: '/p', workspaces: [] })
+      if (url.endsWith('/alerts/snooze')) {
+        snoozeBodies.push(body)
+        const until = now + Number(body.minutes ?? 30) * 60_000
+        alerts = alerts.map((a) => a.key === body.key ? { ...a, snoozedUntil: until } : a)
+        return jsonResp({ ok: true, snoozed: true })
+      }
+      return jsonResp({}, 404)
+    })
+    ;(globalThis as Record<string, unknown>).fetch = fetchMock
+    const container = env.doc.createElement('div')
+    env.doc.body.appendChild(container)
+    const root = createRoot(container as unknown as HTMLElement)
+    cleanups.push(() => { act(() => { root.unmount() }) })
+    await act(async () => { root.render(<TaskPanel localeId="zh" onOpenSession={() => {}} />) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    expect(container.querySelector('[data-alert-summary]')?.textContent).toContain('2 项待处理')
+    expect(container.querySelector('[data-alert-key="question:t1:q1"]')?.getAttribute('data-alert-snoozed')).toBeNull()
+    await clickNode(container.querySelector('[data-alert-snooze="question:t1:q1"]') as unknown as StubNode)
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+    expect(snoozeBodies).toEqual([{ key: 'question:t1:q1', minutes: 30 }])
+    const row = container.querySelector('[data-alert-key="question:t1:q1"]')!
+    expect(row.getAttribute('data-alert-snoozed')).toBe('1')
+    expect(row.textContent).toContain('已稍后，30 分钟后提醒')
+    expect(row.querySelector('[data-alert-snooze="question:t1:q1"]')?.textContent).toBe('已推迟提醒')
+    expect((row.querySelector('[data-alert-snooze="question:t1:q1"]') as unknown as StubNode).disabled).toBe(true)
+    expect(container.querySelector('[data-alert-summary]')?.textContent).toContain('1 项待处理')
+    expect(container.querySelector('[data-alert-counts]')?.getAttribute('data-alert-counts')).toBe('1/0/0')
+  })
+})
+

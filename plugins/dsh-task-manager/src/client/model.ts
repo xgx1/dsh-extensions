@@ -381,7 +381,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     stuckTitle: '重大卡死阻断告警',
     alertCenterTitle: '任务台提醒', alertUrgent: '紧急', alertAttention: '关注', alertInfo: '提示',
     alertUnreadUnit: '项待处理', alertAck: '知道了', alertAckAll: '全部已读', alertSnooze: '稍后 30 分',
-    alertSnoozed: '已推迟提醒', alertAcked: '已读', alertResolved: '已自动解除',
+    alertSnoozed: '已推迟提醒', alertSnoozedRemain: '已稍后，{n} 分钟后提醒', alertAcked: '已读', alertResolved: '已自动解除',
     taskbarAlerts: '待处理提醒', taskbarAlertsUrgent: '紧急',
   },
   en: {
@@ -502,7 +502,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     stuckTitle: 'Blocking Stuck Alert',
     alertCenterTitle: 'Task Alerts', alertUrgent: 'Urgent', alertAttention: 'Attention', alertInfo: 'Info',
     alertUnreadUnit: 'pending', alertAck: 'Got it', alertAckAll: 'Ack all', alertSnooze: 'Snooze 30m',
-    alertSnoozed: 'Snoozed', alertAcked: 'Acked', alertResolved: 'Auto-resolved',
+    alertSnoozed: 'Snoozed', alertSnoozedRemain: 'Snoozed, reminds in {n}m', alertAcked: 'Acked', alertResolved: 'Auto-resolved',
     taskbarAlerts: 'Pending alerts', taskbarAlertsUrgent: 'urgent',
   },
 }
@@ -714,11 +714,15 @@ export function resetSharedTaskTitles(): void { sharedTaskTitles = new Map(); ta
 
 // --- Shared Alert Counts Store (links TaskPanel -> SidebarBar unread badge) ---
 export const EMPTY_ALERT_COUNTS: AlertCounts = { urgent: 0, attention: 0, info: 0, unread: 0, total: 0 }
-export function countActiveAlerts(alerts: readonly Alert[]): AlertCounts {
+/** A snoozed alert stays listed but leaves the unread badge until its snooze expires. */
+export function isAlertSnoozed(a: Pick<Alert, 'snoozedUntil'>, now: number = Date.now()): boolean {
+  return a.snoozedUntil !== undefined && a.snoozedUntil > now
+}
+export function countActiveAlerts(alerts: readonly Alert[], now: number = Date.now()): AlertCounts {
   const counts: AlertCounts = { urgent: 0, attention: 0, info: 0, unread: 0, total: 0 }
   for (const a of alerts) {
     counts.total += 1
-    if (!a.active) continue
+    if (!a.active || isAlertSnoozed(a, now)) continue
     counts.unread += 1
     if (a.severity === 'urgent') counts.urgent += 1
     else if (a.severity === 'attention') counts.attention += 1
@@ -728,8 +732,8 @@ export function countActiveAlerts(alerts: readonly Alert[]): AlertCounts {
 }
 let sharedAlertCounts: AlertCounts = EMPTY_ALERT_COUNTS
 const alertCountListeners = new Set<() => void>()
-export function publishAlerts(alerts: readonly Alert[]): void {
-  sharedAlertCounts = countActiveAlerts(alerts)
+export function publishAlerts(alerts: readonly Alert[], now: number = Date.now()): void {
+  sharedAlertCounts = countActiveAlerts(alerts, now)
   for (const cb of alertCountListeners) cb()
 }
 export function getSharedAlertCounts(): AlertCounts { return sharedAlertCounts }

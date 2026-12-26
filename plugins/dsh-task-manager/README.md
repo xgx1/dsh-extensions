@@ -51,6 +51,7 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
 - **稳定 key**：内容变化即新 key（新 question id、验收轮次/`manualGuide.updatedAt`、pause 原因 hash、report.at）；条件消失自动写 `resolvedAt`。
 - **通道分档**：GUI `AlertCenter`（持久列表、知道了/全部已读/稍后 30 分）+ 侧栏未读角标；`pstool-desktop --notice` 非抢焦点浮窗（仅 attention/urgent，单飞、8s 自退）；`notify-send -a dsh-task-manager -u critical -p` 存档（DND 下仍进通知历史与 waybar 计数）；可选 `canberra-gtk-play` 声音（默认关，仅 urgent 且非静默时段且 DND 关）。
 - **不抢焦点**：浮窗显式钉生产桌面环境（`WAYLAND_DISPLAY=wayland-1`、活着的 `niri.wayland-1.<pid>.sock`，剔除 `AGENT_DESKTOP*`），绝不调用 `niri msg action focus-window`、不切 workspace、不移动指针。
+- **稍后提醒**：点「稍后 30 分」立即在该条显示「已稍后，N 分钟后提醒」徽章、按钮变为不可点的「已推迟提醒」，未读角标与汇总即时减一（`snoozedUntil` 与 `nextRemindAt` 同步延后 30 分钟，期间不发任何 OS 提醒，到期自动恢复计数与提醒）。
 - **去重限频**：10s 聚合窗、浮窗全局最小间隔 30s/每小时最多 4 个、同项目最多 1 条未已读 urgent 桌面提醒、同 key 重复提醒最多 3 次（urgent +30m/+120m，attention +120m/+240m）、已读抑制后续提醒；`NotifyConfig` 全部阈值与开关可通过 `GET|PUT /alerts/config` 调整（配置损坏回落默认并写 stderr 日志）。
 - **失败降级**：`pstool-desktop` 缺失/无生产桌面 socket/`notify-send` 失败只写 stderr 一行日志，不重试、不阻塞巡检；子进程全部走 `CommandRunner` 可注入单测；`DSH_TASK_MANAGER_NOTIFY=0` 可整体静默 OS 通道（E2E 夹具用）。
 

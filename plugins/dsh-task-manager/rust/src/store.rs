@@ -876,7 +876,7 @@ impl Store {
         let conn = self.lock_conn();
         let n = conn
             .execute(
-                "UPDATE alert_state SET snoozed_until = ?2 WHERE key = ?1",
+                "UPDATE alert_state SET snoozed_until = ?2, next_remind_at = ?2 WHERE key = ?1",
                 params![key, until],
             )
             .map_err(|e| db_err("snooze_alert", e))?;

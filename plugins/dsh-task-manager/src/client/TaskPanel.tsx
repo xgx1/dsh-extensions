@@ -843,11 +843,17 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
   const handleAlertSnooze = useCallback(async (key: string, minutes: number): Promise<void> => {
     try {
       await apiJson('/alerts/snooze', { method: 'POST', body: JSON.stringify({ key, minutes }) })
+      // Optimistic local update so the row/counts/summary react immediately (no 5s wait).
+      const until = Date.now() + Math.max(1, minutes) * 60_000
+      const next = alerts.map((a) => (a.key === key ? { ...a, snoozedUntil: until } : a))
+      setAlerts(next)
+      setAlertCounts(countActiveAlerts(next))
+      publishAlerts(next)
       void fetchState(false)
     } catch (err) {
       setError(formatError(err))
     }
-  }, [fetchState, formatError])
+  }, [alerts, fetchState, formatError])
 
   return (
     <div

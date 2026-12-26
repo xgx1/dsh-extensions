@@ -484,6 +484,8 @@ export const CLIENT_CSS = [
   '.dsh-taskm-alert-item{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:5px 8px;border-radius:var(--tm-r-md);background:var(--tm-bg-card);border:1px solid var(--tm-border);font-size:12.5px;line-height:18px;}',
   '.dsh-taskm-alert-item.is-urgent{border-color:color-mix(in srgb,var(--tm-st-failed) 45%,transparent);}',
   '.dsh-taskm-alert-item.is-attention{border-color:color-mix(in srgb,var(--tm-st-waiting) 45%,transparent);}',
+  '.dsh-taskm-alert-item.is-snoozed{opacity:.72;}',
+  '.dsh-taskm-alert-snoozed{color:var(--tm-fg-2);background:color-mix(in srgb,var(--tm-border) 45%,transparent);}',
   '.dsh-taskm-alert-pill.is-urgent{color:var(--tm-st-failed);background:color-mix(in srgb,var(--tm-st-failed) 16%,transparent);}',
   '.dsh-taskm-alert-pill.is-attention{color:var(--tm-st-waiting);background:color-mix(in srgb,var(--tm-st-waiting) 18%,transparent);}',
   '.dsh-taskm-alert-pill.is-info{color:var(--tm-fg-2);background:color-mix(in srgb,var(--tm-border) 40%,transparent);}',

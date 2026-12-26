@@ -4,6 +4,7 @@ import { AlertCenter } from '../src/client/index.tsx'
 import {
   countActiveAlerts,
   getSharedAlertCounts,
+  isAlertSnoozed,
   publishAlerts,
   resetSharedAlerts,
   type Alert,
@@ -73,5 +74,27 @@ describe('AlertCenter', () => {
     expect(getSharedAlertCounts().unread).toBe(0)
     publishAlerts([makeAlert({ key: 'x', severity: 'urgent' })])
     expect(getSharedAlertCounts()).toEqual({ urgent: 1, attention: 0, info: 0, unread: 1, total: 1 })
+  })
+
+  it('snoozed alert shows a badge, disables its snooze button and leaves the unread counts', () => {
+    const now = Date.now()
+    const snoozed = makeAlert({ key: 'question:t9:q9', severity: 'attention', title: '非阻塞问题', detail: '稍后再提醒', snoozedUntil: now + 29 * 60_000 })
+    const fresh = makeAlert({ key: 'question:t1:q1', severity: 'urgent', title: '紧急问题', detail: '立刻处理' })
+    const counts = countActiveAlerts([snoozed, fresh], now)
+    expect(counts).toEqual({ urgent: 1, attention: 0, info: 0, unread: 1, total: 2 })
+    const html = renderToStaticMarkup(
+      <AlertCenter alerts={[snoozed, fresh]} counts={counts} onAck={() => {}} onAckAll={() => {}} onSnooze={() => {}} />,
+    )
+    expect(html).toContain('data-alert-snoozed="1"')
+    expect(html).toContain('data-alert-snoozed-badge=""')
+    expect(html).toMatch(/已稍后，\d+ 分钟后提醒/)
+    expect(html).toContain('data-alert-counts="1/0/0"')
+    expect(html).toContain('1 项待处理')
+    // snoozed row's button becomes the snoozed label and is blocked
+    const snoozeBtn = html.slice(html.indexOf('data-alert-snooze="question:t9:q9"'), html.indexOf('data-alert-snooze="question:t9:q9"') + 160)
+    expect(snoozeBtn).toContain('disabled')
+    expect(html).toContain('已推迟提醒')
+    // effect expires: counts include it again
+    expect(countActiveAlerts([snoozed, fresh], now + 31 * 60_000)).toEqual({ urgent: 1, attention: 1, info: 0, unread: 2, total: 2 })
   })
 })

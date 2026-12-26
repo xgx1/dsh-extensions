@@ -150,4 +150,4 @@ export function apply(ctx: ClientContext): void {
 export { AcceptanceWorkbenchView, PendingDecisionsSection, ProjectMasterControlBar, StuckAndPauseBanners } from './V3Workbench.tsx'
 export { AlertCenter } from './AlertCenter.tsx'
 export { CLIENT_CSS, CreateTaskModal, DICTS, MarkdownView, SidebarBar, SidebarGroup, StatusBadge, TaskAttachmentPicker, TaskAttachments, TaskPanel, installStyles, mountSidebarBar }
-export { publishAlerts, getSharedAlertCounts, subscribeSharedAlertCounts, countActiveAlerts, EMPTY_ALERT_COUNTS } from './model.ts'
+export { publishAlerts, getSharedAlertCounts, subscribeSharedAlertCounts, countActiveAlerts, isAlertSnoozed, EMPTY_ALERT_COUNTS } from './model.ts'
