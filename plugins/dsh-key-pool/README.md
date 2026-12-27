@@ -1,15 +1,31 @@
 # dsh-key-pool
 
-DSH 侧边栏的「API 池」面板：把本地 auto-router（`~/.dsh/bin/auto-router.mjs`）
-里每个模型账号池的实时状态显示出来——每 key 并发占用、冷却倒计时、已转发请求数、最近成功时间、
-上游额度读数（每窗口剩余百分比/重置时间、余额或积分，每 10 分钟由 auto-router 刷新，`usagePollMs` 可调）、最近错误。
+DSH 侧边栏的「API 池」插件（Rust core 版）：插件本体等价承载原本地 auto-router 服务——
+多账号池 `/v1/chat/completions` 转发（并发闸、冷却/故障切换、TPM 重试、会话粘性、图片压缩）、
+`/status` 与 `/api/*` 控制面、上游额度轮询（opencode / open-design / sensenova / agy）、
+用量台账（`usageSummary`）、探活与登录巡检。实现是 Rust core（`dsh-key-pool-core`）+
+薄 TS DSH 宿主桥接（租赁并监管子进程）；浏览器半边仍是侧边栏「API 池」面板。
+面板显示每个模型账号池的实时状态——每 key 并发占用、冷却倒计时、已转发请求数、最近成功时间、
+上游额度读数（每窗口剩余百分比/重置时间、余额或积分，每 10 分钟刷新，`usagePollMs` 可调）、最近错误。
 
 ## 形态
 
-- 宿主半边（`lib/index.js`）是空载入壳：面板数据由浏览器直接向 auto-router 取，宿主不注册服务或路由。
-- 浏览器半边（`lib/client.js`）手写 CJS，走 shell 的 `window.__ModuleLoader__` 契约，只依赖 `react`。
+- **Rust core**（`rust/`，crate `dsh-key-pool-core`，lib + bin）：整个 auto-router 服务的实现。
+  二进制 `rust/target/release/dsh-key-pool-core`；CLI 与旧 `auto-router.mjs` 兼容：
+  `--config <path>`（默认 `$AUTO_ROUTER_CONFIG` 或 `~/.dsh/bin/auto-router.json`）、
+  `--extra <path>`（默认同目录 `auto-router.pools.json`，env `AUTO_ROUTER_EXTRA`）、
+  `--selftest`、`--help`、`--version`；配置与 env 键（`statePath`/`pinsPath`/`usageLedgerPath`/
+  `credentials`/`AUTO_ROUTER_STATE`/`AUTO_ROUTER_PINS`/`AUTO_ROUTER_USAGE_LEDGER`/`AUTO_ROUTER_NODE`/`AUTO_ROUTER_LOGIN_SCRIPT`/
+  `AUTO_ROUTER_NOTIFY_CMD` 等）与旧版一致。
+- **宿主半边**（`lib/index.js`，由 `src/index.ts` + `src/core.ts` 经 tsdown 构建）：
+  `name = 'dsh-key-pool'` 的 Cordis 插件，只负责解析二进制与配置路径、spawn 子进程、
+  按行转日志、崩溃退避重启（`restartDelayMs` 默认 3000，上限 30s）、`ctx.effect` 关闭时
+  SIGTERM→2s→SIGKILL。spawn 失败只 log 不抛。配置项：`configPath`、`extraConfigPath`、`core`、
+  `env`、`restartDelayMs`、`enabled`。不注册 DSH 服务/路由/provider。
+- **浏览器半边**（`lib/client.js`）手写 CJS，走 shell 的 `window.__ModuleLoader__` 契约，只依赖 `react`。
   没有构建链：宿主按请求读插件文件，改完 `lib/client.js` 刷新页面即生效（无需重启 `dsh-web`）。
-- 注册两个 slot：`sidebar.panellist`（侧边栏「API 池」图标，order 14）与 `main`（主面板，key `key-pool`）。
+  注册两个 slot：`sidebar.panellist`（侧边栏「API 池」图标，order 14）与 `main`（主面板，key `key-pool`）。
+  （tsdown 只输出 `lib/index.js`/`lib/index.d.ts` 且 `clean: false`，不覆盖 `lib/client.js`。）
 
 ## 界面
 
@@ -28,7 +44,7 @@ DSH 侧边栏的「API 池」面板：把本地 auto-router（`~/.dsh/bin/auto-r
 
 ## 依赖的数据源
 
-`GET http://127.0.0.1:<routerPort>/status`，由 `dsh-auto-router.service` 提供（见 `~/.dsh/bin/auto-router.mjs`）。
+`GET http://127.0.0.1:<routerPort>/status`。由本插件宿主拉起的 Rust core 子进程提供（2026-12-27 已从旧 Node 服务切换；同端口 10003 / 10004）。
 `<routerPort>` 由 GUI 的 `window.location.port` 决定：10001→10003、10002→10004（Linux，主实例与梨子实例），3080→10003（Windows，2026-12-15 起与 Linux 主实例共用 10003）；映射表在 `lib/client.js` 的 `ROUTER_PORT_BY_UI_PORT`。
 auto-router 没跑时面板顶部显示「连不上 auto-router」，不影响 GUI 其余部分。
 
@@ -43,6 +59,42 @@ auto-router 没跑时面板顶部显示「连不上 auto-router」，不影响 G
 - `agy-cli`：不参与转发的只读外部额度源（`usageOnly: true` 成员，不在任何 `models[].pools` 里）。auto-router 调 `~/.local/bin/agy usage --json`，显示 Antigravity（Google AI Ultra）账号的 Gemini、Claude / GPT 两个模型组各自的周 / 5 小时剩余百分比与重置时间；不需要 API key，池标题只显示「只读额度」。
 - 读不到（浏览器未登录、登录态过期、key 不在当前登录账号下、CDP 端口没开）时该格只显示原因文本，不影响转发。
 
+## 构建
+
+```bash
+cd dsh-extensions/plugins/dsh-key-pool
+nub install --prefer-offline                 # 安装 TS 构建/测试 devDependencies
+cargo build --release --manifest-path rust/Cargo.toml   # 构建 Rust core → rust/target/release/dsh-key-pool-core
+./node_modules/.bin/tsdown                   # 构建宿主半边 lib/index.js + lib/index.d.ts（保留 lib/client.js）
+```
+
+`npm run build` 等价于 tsdown + cargo build --release。
+
+## 自检
+
+```bash
+cargo test --manifest-path rust/Cargo.toml                                 # Rust 单元测试（图片压缩）
+./rust/target/release/dsh-key-pool-core --config ~/.dsh/bin/auto-router.json --selftest   # 不联网、不写生产路径
+node tests/selftest.cjs && node --test tests/host.test.mjs                # 浏览器面板契约 + 宿主 supervisor
+```
+
+Rust `--selftest` 覆盖：配置/隔离/快照形状、分类函数（402/429/tpm/reset/usageResetHint/400 切号/403 HTML）、
+会话哈希与注入壳剥离、NUL 清洗、媒体模态、usage 归一化与 SSE tap、台账 summary/落盘回读、图片压缩预算、探活默认策略。
+
+## 端口映射（`lib/client.js` 的 `ROUTER_PORT_BY_UI_PORT`）
+
+| GUI 端口 | router 端口 |
+|---|---|
+| 10001（主实例） | 10003 |
+| 10002（梨子实例） | 10004 |
+| 3080（Windows web） | 10003 |
+
+## 迁移（2026-12-27 已切换）
+
+- 旧 `auto-router*.mjs` 与 `dsh-auto-router.service` / `lizi-auto-router.service` 已删除/停用；路由由本插件宿主（随 dsh-web / lizi-dsh）拉起 Rust core 子进程，崩溃退避重启。
+- 路径按 `DSH_HOME` 解析：主实例 `~/.dsh`，lizi 实例 `/home/sx/projects/lizi-ai/home`（配置、台账、state/pins 都在各自 home 下）；Windows 由 `profiles/web/cordis.patch.windows.toml` 把 `configPath` 指到 `bin/auto-router.windows.json`。
+- 改配置生效：杀 core 子进程让插件重拉（`api-pool-retry.py` 已如此），或重启宿主；`api-pool-watchdog.py` 已改为只巡检不重启 router。
+
 ## 安装
 
 1. `~/.dsh/profiles/web/package.json` 的 `dependencies` 加
@@ -51,14 +103,8 @@ auto-router 没跑时面板顶部显示「连不上 auto-router」，不影响 G
 2. `cd ~/.dsh/profiles/web && nub install --prefer-offline`
 3. `systemctl --user restart dsh-web.service`
 
-## 自检
-
-```bash
-node tests/selftest.cjs   # 校验模块契约、两个 slot 的注册形状、样式令牌约束与总览聚合函数（token 格式化 / 最紧窗口 / 周期外推），不需要浏览器
-```
-
 ## 出处
 
 - slot 注册写法照 `dsh-task-manager`（`src/client/index.tsx` 的 `sidebar.panellist` / `main` 双注册）。
-- 「宿主空壳 + 浏览器真身」的包形态照 `dsh-dracula-theme`。
-- 面板数据模型来自 `~/.dsh/bin/auto-router.mjs` 的 `/status` 契约。
+- 「宿主薄桥接 + 子进程 core」的包形态照 `dsh-llm-retry-schedule`；Rust core 从 `~/.dsh/bin/auto-router.mjs` 逐模块移植。
+- 面板数据模型来自原 auto-router 的 `/status` 契约（Rust core 保持同形）。

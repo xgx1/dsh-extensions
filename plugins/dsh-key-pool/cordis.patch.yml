@@ -1,6 +1,7 @@
 # dsh-key-pool bundle patch: 把插件行插进 web profile 的 roster。
-# host 半边（exports "."）是空载入壳；package.json 的 dsh.client 声明让浏览器半边
-# （exports "./client"）在 Web GUI 里加载，注册侧边栏「API 池」入口与主面板。
+# host 半边（exports "."）是 Cordis 桥接，租赁并监管 Rust core（原 auto-router 服务）；
+# package.json 的 dsh.client 声明让浏览器半边（exports "./client"）在 Web GUI 里加载，
+# 注册侧边栏「API 池」入口与主面板（仍直连 Rust core 的 /status）。
 - insert:
     - id: dsh-key-pool
       name: 'dsh-key-pool'

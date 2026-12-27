@@ -1,23 +1,53 @@
 {
   "name": "dsh-key-pool",
-  "version": "0.1.0",
-  "description": "DSH 侧边栏「API 池」面板：显示本地 auto-router（端口随 GUI 实例：Linux 10001→10003、10002→10004，Windows 3080→10003）里每个账号池的并发占用、冷却、已转发请求数与上游额度读数",
+  "version": "0.2.0",
+  "description": "DSH 侧边栏「API 池」插件（Rust core 版）：Rust 核心等价承载原本地 auto-router 服务（多账号池 /v1 转发、/status、额度轮询、用量台账、探活与登录巡检），TS 只保留 DSH 宿主桥接（租赁并监管 Rust 子进程），浏览器半边仍是侧边栏面板。",
   "type": "module",
   "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
   "exports": {
-    ".": { "default": "./lib/index.js" },
-    "./client": { "default": "./lib/client.js" },
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
     "./package.json": "./package.json"
   },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
-    "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-sidebar"] }
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
   },
-  "files": ["lib", "src", "cordis.patch.yml", "README.md"],
+  "files": [
+    "lib",
+    "src",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "rust/src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
   "license": "Apache-2.0",
-  "scripts": { "build": "tsdown", "typecheck": "tsc --noEmit --pretty false" },
-  "peerDependencies": { "react": "~18.3.1" },
+  "scripts": {
+    "build": "tsdown && cargo build --release --manifest-path rust/Cargo.toml",
+    "typecheck": "tsc --noEmit --pretty false",
+    "rust:build": "cargo build --release --manifest-path rust/Cargo.toml",
+    "rust:test": "cargo test --manifest-path rust/Cargo.toml",
+    "test": "node tests/selftest.cjs && node --test tests/host.test.mjs"
+  },
+  "peerDependencies": {
+    "react": "~18.3.1"
+  },
   "devDependencies": {
+    "@deepseek-ai/cordis": "link:../../../deepseek-harness/vendor/cordis",
     "@types/node": "~22.20.0",
     "@types/react": "~18.3.1",
     "react": "~18.3.1",
