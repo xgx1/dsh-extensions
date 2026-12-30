@@ -285,6 +285,9 @@ export interface ClientContext {
 }
 
 // --- Compact zh/en i18n Dictionary ---
+export const READER_FONT_SIZES = [20, 24, 28] as const
+export type ReaderFontSize = (typeof READER_FONT_SIZES)[number]
+
 export const DICTS: Record<LocaleId, Record<string, string>> = {
   zh: {
     sideLabel: '任务管理', navLabel: '会话任务栏', groupWaiting: '等待回复', groupRunning: '运行中',
@@ -342,7 +345,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     stageDoneWaitAccept: '已完成 · 待验收', stageAccepted: '验收已通过', stageRunningNoTl: '执行中（等待 Timeline 步骤）',
     stageReady: '前置已满足 · 可定型执行', stageEmpty: '前置已满足 · 尚未挂载执行任务', stageDraft: '待定型草案', stageFailed: '执行失败 · 后续已暂停',
     summaryAccepted: '已验收', summaryAwait: '待验收', summaryRunning: '执行中', summaryBlocked: '暂停/阻塞', summaryPending: '待执行',
-    routingBtn: '模型路由', routingModalTitle: '模型路由与返工升级策略',
+    routingBtn: '设置', routingModalTitle: '任务台设置',
     routingManagerLabel: '大/项目管理器模型', routingManagerHint: '推荐稳定快速的模型专职路由与重构，把强模型额度留给执行与返工',
     routingAutoSelect: '允许 AI 为各任务自动选择执行模型',
     routingLadderLabel: '执行与返工升级阶梯（按顺序由弱到强）',
@@ -405,7 +408,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     humanRejectBtn: '打回 dev-tk', lockedDoneBadge: '已锁死终态', createReworkBtn: '建返工卡',
     wtUnmergedTitle: '待合入 Worktree 分支（零自动合并）', wtPreviewBtn: '预检冲突与 Diff',
     wtMergeBtn: '合入主干并清理分支/worktree', wtCleanBadge: '无冲突可安全合入', wtConflictBadge: '检测到冲突',
-    readerFontLabel: '阅读字号',
+    readerFontLabel: '界面字号', readerFontHint: '整个任务台默认 20px，可整体切到 24px / 28px（点击即时生效）。',
     pauseSourceUser: '人工暂停', pauseSourceManager: '主控暂缓', pauseSourceEngine: '安全门/引擎暂停',
     autoPausedBanner: '有 {n} 个任务被自动暂停，等待你确认是否恢复', autoPausedView: '查看暂停任务',
     autoPausedTag: '自动暂停', pauseReasonLabel: '暂停原因', pauseSourceLabel: '暂停来源',
@@ -482,7 +485,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     stageDoneWaitAccept: 'Done · Ready to accept', stageAccepted: 'Accepted', stageRunningNoTl: 'Running (awaiting Timeline)',
     stageReady: 'Dependencies met · Ready', stageEmpty: 'Dependencies met · No tasks linked', stageDraft: 'Draft (unfinalized)', stageFailed: 'Failed · Downstream paused',
     summaryAccepted: 'Accepted', summaryAwait: 'To Accept', summaryRunning: 'Running', summaryBlocked: 'Paused/Blocked', summaryPending: 'Pending',
-    routingBtn: 'Model Routing', routingModalTitle: 'Model Routing & Rework Escalation',
+    routingBtn: 'Settings', routingModalTitle: 'Task Manager Settings',
     routingManagerLabel: 'Manager Model (Global + Project)', routingManagerHint: 'Use a fast reliable model for routing/refactoring; reserve stronger tiers for execution & rework',
     routingAutoSelect: 'Allow AI to auto-select execution model per task',
     routingLadderLabel: 'Execution & Rework Escalation Ladder (weakest → strongest)',
@@ -545,7 +548,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     humanRejectBtn: 'Reject to dev-tk', lockedDoneBadge: 'Locked Done', createReworkBtn: 'Create Rework',
     wtUnmergedTitle: 'Unmerged Worktree Branches (0 Auto-Merge)', wtPreviewBtn: 'Preview Conflicts & Diff',
     wtMergeBtn: 'Merge & Cleanup Branch/Worktree', wtCleanBadge: 'Clean merge', wtConflictBadge: 'Conflicts detected',
-    readerFontLabel: 'Reader Font',
+    readerFontLabel: 'Interface Font Size', readerFontHint: 'Default 20px across the task manager; switch all areas to 24px / 28px (applies immediately).',
     pauseSourceUser: 'Paused by user', pauseSourceManager: 'Paused by owner', pauseSourceEngine: 'Paused by safety gate/engine',
     autoPausedBanner: '{n} task(s) auto-paused; confirm whether to resume', autoPausedView: 'View paused tasks',
     autoPausedTag: 'Auto-paused', pauseReasonLabel: 'Pause reason', pauseSourceLabel: 'Paused by',

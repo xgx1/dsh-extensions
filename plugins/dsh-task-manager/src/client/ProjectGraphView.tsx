@@ -6,7 +6,6 @@
 import { useEffect, useId, useMemo, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import {
-  GANTT_ROW_H,
   METRO_GATE_HALF,
   METRO_GOAL_R,
   computeGanttPlan,
@@ -17,6 +16,7 @@ import {
   type GoalComputed,
 } from './graph-layout.ts'
 import {
+  READER_FONT_SIZES,
   apiJson,
   gateReviewWindowLabel,
   isGateGoalAutoAccepted,
@@ -31,6 +31,7 @@ import {
   type ModelCatalogEntry,
   type ModelRoutingConfig,
   type ProjectGraph,
+  type ReaderFontSize,
   type TaskRecord,
   type TimelineSessionSummary,
 } from './model.ts'
@@ -86,11 +87,17 @@ export interface ProjectGraphViewProps {
   readonly onSelectTask: (taskId: string) => void
   readonly onRefresh: () => void
   readonly renderMarkdown: (text: string) => ReactNode
+  readonly readerFontSize?: ReaderFontSize
+  readonly onReaderFontChange?: (size: ReaderFontSize) => void
 }
 
 export function ProjectGraphView(props: ProjectGraphViewProps) {
-  const { project, graph, tasks, timeline, routing, localeId, onOpenSession, onSelectTask, onRefresh, renderMarkdown } = props
+  const { project, graph, tasks, timeline, routing, localeId, onOpenSession, onSelectTask, onRefresh, renderMarkdown, readerFontSize = 20 } = props
   const t = (key: string): string => lookupTranslation(localeId, key)
+  const graphScale = readerFontSize / 12
+  const goalR = METRO_GOAL_R * graphScale
+  const gateHalf = METRO_GATE_HALF * graphScale
+  const ganttRowH = Math.round(readerFontSize * 2.2)
 
   const [activeGoalId, setActiveGoalId] = useState<string | null>(null)
   const [activeGateId, setActiveGateId] = useState<string | null>(null)
@@ -124,11 +131,11 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [graph, projectTasks, timeline, localeId],
   )
-  const metro = useMemo(() => (layout ? computeMetroLayout(layout) : null), [layout])
+  const metro = useMemo(() => (layout ? computeMetroLayout(layout, graphScale) : null), [layout, graphScale])
   const gantt = useMemo(
-    () => (layout && graphMode === 'gantt' ? computeGanttPlan(layout, ganttExpanded, t) : null),
+    () => (layout && graphMode === 'gantt' ? computeGanttPlan(layout, ganttExpanded, t, ganttRowH) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [layout, graphMode, ganttExpanded, localeId],
+    [layout, graphMode, ganttExpanded, localeId, ganttRowH],
   )
   const connectedNodes = useMemo(() => {
     if (!hoveredNodeId || !metro) return null
@@ -263,8 +270,8 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
   }
 
   const ladder = routing?.escalationLadder ?? []
-  const circum = 2 * Math.PI * (METRO_GOAL_R + 4)
-  const gateCircum = 2 * Math.PI * (METRO_GATE_HALF + 8)
+  const circum = 2 * Math.PI * (goalR + 4 * graphScale)
+  const gateCircum = 2 * Math.PI * (gateHalf + 8 * graphScale)
   const isAutoGraph = Boolean(graph && graph.goals.length > 0 && graph.goals.every((g) => g.id.startsWith('goal-auto-')))
 
   const gateVisualState = (gt: GateComputed): 'accepting' | 'blocked' | 'rejected' | 'accepted' | 'ready-human' | 'ready' | 'pending' => {
@@ -390,8 +397,8 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
 
               {metro.trackYs.map((ty, idx) => (
                 <g key={`track-${idx}`} className="dsh-taskm-metro-guide" aria-hidden="true">
-                  <line x1={38} y1={ty} x2={metro.width - 24} y2={ty} className="dsh-taskm-metro-guide-line" />
-                  <text x={14} y={ty + 4} className="dsh-taskm-metro-track-lbl" data-rail-lane={idx % 4}>{`L${idx + 1}`}</text>
+                  <line x1={38 * graphScale} y1={ty} x2={metro.width - 24 * graphScale} y2={ty} className="dsh-taskm-metro-guide-line" />
+                  <text x={14 * graphScale} y={ty + 4 * graphScale} className="dsh-taskm-metro-track-lbl" data-rail-lane={idx % 4}>{`L${idx + 1}`}</text>
                 </g>
               ))}
 
@@ -411,7 +418,7 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                     {isFlow ? <path d={e.pathD} className="dsh-taskm-metro-flow" data-flow-kind={e.kind} fill="none" /> : null}
                     {e.kind === 'rework' && e.labelX !== undefined && e.labelY !== undefined ? (
                       <g transform={`translate(${e.labelX}, ${e.labelY})`}>
-                        <rect x="-42" y="-9" width="84" height="18" rx="9" className="dsh-taskm-pill-bg" data-pill-kind="rework" />
+                        <rect x={-42 * graphScale} y={-9 * graphScale} width={84 * graphScale} height={18 * graphScale} rx={9 * graphScale} className="dsh-taskm-pill-bg" data-pill-kind="rework" />
                         <text className="dsh-taskm-pill-txt" textAnchor="middle" dominantBaseline="central">{`◀ ${t('pillRework')} #${e.round ?? 1}`}</text>
                       </g>
                     ) : null}
@@ -479,11 +486,11 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                     onKeyDown={(ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setActiveGoalId(g.goal.id) } }}
                   >
                     <title>{`${g.goal.title} — ${g.stageText}`}</title>
-                    {isLive ? <circle r={METRO_GOAL_R + 10} className="dsh-taskm-node-pulse" data-pulse-kind={pulseKind} fill="none" /> : null}
-                    <circle r={METRO_GOAL_R + 4} className="dsh-taskm-node-track" fill="none" />
+                    {isLive ? <circle r={goalR + 10 * graphScale} className="dsh-taskm-node-pulse" data-pulse-kind={pulseKind} fill="none" /> : null}
+                    <circle r={goalR + 4 * graphScale} className="dsh-taskm-node-track" fill="none" />
                     {g.progressPct > 0 ? (
                       <circle
-                        r={METRO_GOAL_R + 4}
+                        r={goalR + 4 * graphScale}
                         className="dsh-taskm-node-arc"
                         data-arc-phase={isTesting ? 'testing' : 'dev'}
                         fill="none"
@@ -493,30 +500,30 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                       />
                     ) : isLive ? (
                       <circle
-                        r={METRO_GOAL_R + 4}
+                        r={goalR + 4 * graphScale}
                         className="dsh-taskm-node-spinner"
                         data-spinner-kind={pulseKind}
                         fill="none"
                         strokeDasharray="36 140"
                       />
                     ) : null}
-                    <circle r={METRO_GOAL_R} className="dsh-taskm-node-body" />
+                    <circle r={goalR} className="dsh-taskm-node-body" />
                     <text className="dsh-taskm-node-metric" textAnchor="middle" dominantBaseline="central">{centerText}</text>
                     {goalPill ? (
-                      <g transform={`translate(0, ${-METRO_GOAL_R - 17})`} data-goal-pill={goalPill.kind}>
-                        <rect x="-34" y="-10" width="68" height="19" rx="9" className="dsh-taskm-pill-bg" data-pill-kind={goalPill.kind} />
+                      <g transform={`translate(0, ${-goalR - 17 * graphScale})`} data-goal-pill={goalPill.kind}>
+                        <rect x={-34 * graphScale} y={-10 * graphScale} width={68 * graphScale} height={19 * graphScale} rx={9 * graphScale} className="dsh-taskm-pill-bg" data-pill-kind={goalPill.kind} />
                         <text className="dsh-taskm-pill-txt" textAnchor="middle" dominantBaseline="central">{goalPill.text}</text>
                       </g>
                     ) : null}
-                    <g transform={`translate(0, ${METRO_GOAL_R + 10})`} className="dsh-taskm-metro-plaque">
-                      <rect x="-90" y="0" width="180" height="52" rx="9" className="dsh-taskm-plaque-box" />
-                      <text className="dsh-taskm-node-label" x="0" y="17" textAnchor="middle">{truncate(g.goal.title, 15)}</text>
-                      <g transform="translate(-76, 36)" aria-hidden="true">
-                        <circle cx="0" cy="0" r="3" className="dsh-taskm-pipe-dot" data-dot-state={devDotState} />
-                        <line x1="5" y1="0" x2="13" y2="0" className="dsh-taskm-pipe-line" />
-                        <circle cx="18" cy="0" r="3" className="dsh-taskm-pipe-dot" data-dot-state={testDotState} />
+                    <g transform={`translate(0, ${goalR + 10 * graphScale})`} className="dsh-taskm-metro-plaque">
+                      <rect x={-90 * graphScale} y="0" width={180 * graphScale} height={52 * graphScale} rx={9 * graphScale} className="dsh-taskm-plaque-box" />
+                      <text className="dsh-taskm-node-label" x="0" y={17 * graphScale} textAnchor="middle">{truncate(g.goal.title, 15)}</text>
+                      <g transform={`translate(${-76 * graphScale}, ${36 * graphScale})`} aria-hidden="true">
+                        <circle cx="0" cy="0" r={3 * graphScale} className="dsh-taskm-pipe-dot" data-dot-state={devDotState} />
+                        <line x1={5 * graphScale} y1="0" x2={13 * graphScale} y2="0" className="dsh-taskm-pipe-line" />
+                        <circle cx={18 * graphScale} cy="0" r={3 * graphScale} className="dsh-taskm-pipe-dot" data-dot-state={testDotState} />
                       </g>
-                      <text className="dsh-taskm-node-sub" data-live={isLive ? 'true' : undefined} x="12" y="39" textAnchor="middle">{truncate(liveSubText, 16)}</text>
+                      <text className="dsh-taskm-node-sub" data-live={isLive ? 'true' : undefined} x={12 * graphScale} y={39 * graphScale} textAnchor="middle">{truncate(liveSubText, 16)}</text>
                     </g>
                   </g>
                 )
@@ -572,10 +579,10 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                     onKeyDown={(ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setActiveGateId(gt.gate.id); setRejectTargetGoal(null) } }}
                   >
                     <title>{`${gt.gate.title} (${gt.gate.blocking ? t('gateHard') : t('gateSoft')}) — ${gt.acceptanceStageText}`}</title>
-                    {isAccepting ? <circle r={METRO_GATE_HALF + 13} className="dsh-taskm-node-pulse" data-pulse-kind="accepting" fill="none" /> : null}
+                    {isAccepting ? <circle r={gateHalf + 13 * graphScale} className="dsh-taskm-node-pulse" data-pulse-kind="accepting" fill="none" /> : null}
                     {isAccepting && gt.acceptanceProgressPct > 0 ? (
                       <circle
-                        r={METRO_GATE_HALF + 8}
+                        r={gateHalf + 8 * graphScale}
                         className="dsh-taskm-node-arc"
                         data-arc-phase="accepting"
                         fill="none"
@@ -585,7 +592,7 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                       />
                     ) : isAccepting ? (
                       <circle
-                        r={METRO_GATE_HALF + 8}
+                        r={gateHalf + 8 * graphScale}
                         className="dsh-taskm-node-spinner"
                         data-spinner-kind="accepting"
                         fill="none"
@@ -593,10 +600,10 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                       />
                     ) : null}
                     <rect
-                      x={-METRO_GATE_HALF}
-                      y={-METRO_GATE_HALF}
-                      width={METRO_GATE_HALF * 2}
-                      height={METRO_GATE_HALF * 2}
+                      x={-gateHalf}
+                      y={-gateHalf}
+                      width={gateHalf * 2}
+                      height={gateHalf * 2}
                       rx="6"
                       transform="rotate(45)"
                       className="dsh-taskm-gate-outer"
@@ -604,15 +611,15 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                     />
                     <text className="dsh-taskm-node-metric" textAnchor="middle" dominantBaseline="central">{gateCenter}</text>
                     {gatePill ? (
-                      <g transform={`translate(0, ${-METRO_GATE_HALF - 20})`} data-gate-pill={gatePill.kind}>
-                        <rect x={-gatePill.width / 2} y="-10" width={gatePill.width} height="19" rx="9" className="dsh-taskm-pill-bg" data-pill-kind={gatePill.kind} />
+                      <g transform={`translate(0, ${-gateHalf - 20 * graphScale})`} data-gate-pill={gatePill.kind}>
+                        <rect x={-gatePill.width * graphScale / 2} y={-10 * graphScale} width={gatePill.width * graphScale} height={19 * graphScale} rx={9 * graphScale} className="dsh-taskm-pill-bg" data-pill-kind={gatePill.kind} />
                         <text className="dsh-taskm-pill-txt" textAnchor="middle" dominantBaseline="central">{gatePill.text}</text>
                       </g>
                     ) : null}
-                    <g transform={`translate(0, ${METRO_GATE_HALF + 14})`} className="dsh-taskm-metro-plaque">
-                      <rect x="-84" y="0" width="168" height="46" rx="8" className="dsh-taskm-plaque-box is-gate" />
-                      <text className="dsh-taskm-node-label" x="0" y="17" textAnchor="middle">{truncate(gt.gate.title, 14)}</text>
-                      <text className="dsh-taskm-node-sub" data-live={isAccepting ? 'true' : undefined} x="0" y="35" textAnchor="middle">{truncate(gateSub1, 17)}</text>
+                    <g transform={`translate(0, ${gateHalf + 14 * graphScale})`} className="dsh-taskm-metro-plaque">
+                      <rect x={-84 * graphScale} y="0" width={168 * graphScale} height={46 * graphScale} rx={8 * graphScale} className="dsh-taskm-plaque-box is-gate" />
+                      <text className="dsh-taskm-node-label" x="0" y={17 * graphScale} textAnchor="middle">{truncate(gt.gate.title, 14)}</text>
+                      <text className="dsh-taskm-node-sub" data-live={isAccepting ? 'true' : undefined} x="0" y={35 * graphScale} textAnchor="middle">{truncate(gateSub1, 17)}</text>
                     </g>
                   </g>
                 )
@@ -691,7 +698,7 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                           data-goal-circle={g.goal.id}
                           data-goal-status={g.status}
                           data-goal-phase={g.activePhase}
-                          style={{ height: `${GANTT_ROW_H}px` }}
+                          style={{ height: `${ganttRowH}px` }}
                           onClick={() => setActiveGoalId(g.goal.id)}
                         >
                           <div className="dsh-taskm-gantt-left">
@@ -739,7 +746,7 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                           key={`gt-${task.id}`}
                           className="dsh-taskm-gantt-row is-task"
                           data-gantt-task={task.id}
-                          style={{ height: `${GANTT_ROW_H}px` }}
+                          style={{ height: `${ganttRowH}px` }}
                           onClick={() => onSelectTask(task.id)}
                         >
                           <div className="dsh-taskm-gantt-left is-child">
@@ -777,7 +784,7 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                         data-gate-state={gState}
                         data-acceptance-state={gt.acceptanceState}
                         data-gate-ready={gt.readyGoalIds.length}
-                        style={{ height: `${GANTT_ROW_H}px` }}
+                        style={{ height: `${ganttRowH}px` }}
                         onClick={() => { setActiveGateId(gt.gate.id); setRejectTargetGoal(null) }}
                       >
                         <div className="dsh-taskm-gantt-left">
@@ -1264,10 +1271,12 @@ export interface ModelRoutingModalProps {
   readonly warnings: readonly string[]
   readonly onClose: () => void
   readonly onSaved: (routing: ModelRoutingConfig, warnings: readonly string[]) => void
+  readonly readerFontSize?: ReaderFontSize
+  readonly onReaderFontChange?: (size: ReaderFontSize) => void
 }
 
 export function ModelRoutingModal(props: ModelRoutingModalProps) {
-  const { localeId, initialRouting, availableModels, warnings, onClose, onSaved } = props
+  const { localeId, initialRouting, availableModels, warnings, onClose, onSaved, readerFontSize = 20, onReaderFontChange } = props
   const t = (key: string): string => lookupTranslation(localeId, key)
   const titleId = useId()
   const [managerModel, setManagerModel] = useState(initialRouting.managerModel ?? '')
@@ -1386,6 +1395,25 @@ export function ModelRoutingModal(props: ModelRoutingModalProps) {
                 <option value="l3">{t('autonomyLevelL3')}</option>
               </select>
               <span className="dsh-taskm-hint-inline">{t('routingAutonomyHint')}</span>
+            </div>
+
+            <div className="dsh-taskm-field" data-display-settings="">
+              <label>{t('readerFontLabel')}</label>
+              <div className="dsh-taskm-font-switch" role="group" aria-label={t('readerFontLabel')} data-reader-font-control="">
+                {READER_FONT_SIZES.map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    data-reader-font-size={sz}
+                    aria-pressed={readerFontSize === sz}
+                    className={readerFontSize === sz ? 'dsh-taskm-font-btn is-on' : 'dsh-taskm-font-btn'}
+                    onClick={() => onReaderFontChange?.(sz)}
+                  >
+                    {`${sz}px`}
+                  </button>
+                ))}
+              </div>
+              <span className="dsh-taskm-hint-inline">{t('readerFontHint')}</span>
             </div>
 
             <label className="dsh-taskm-check">

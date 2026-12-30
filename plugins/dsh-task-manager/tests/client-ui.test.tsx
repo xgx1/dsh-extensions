@@ -461,7 +461,11 @@ describe('Dracula semantic CSS & responsive layout invariants', () => {
     expect(CLIENT_CSS).not.toContain('max-height:180px')
     expect(CLIENT_CSS).toContain('.dsh-taskm-acceptance-report')
     expect(CLIENT_CSS).toContain('.dsh-taskm-table')
-    expect(CLIENT_CSS).toContain('.dsh-taskm-field .dsh-taskm-input,.dsh-taskm-field .dsh-taskm-select{width:100%;height:36px;flex:none;}')
+    expect(CLIENT_CSS).toContain('--tm-fs:20px')
+    expect(CLIENT_CSS).toContain('.dsh-taskm-root[data-reader-font="24"]{--tm-fs:24px;}')
+    expect(CLIENT_CSS).toContain('.dsh-taskm-root[data-reader-font="28"]{--tm-fs:28px;}')
+    expect(CLIENT_CSS).not.toContain('data-reader-font="14"')
+    expect(CLIENT_CSS).toContain('.dsh-taskm-field .dsh-taskm-input,.dsh-taskm-field .dsh-taskm-select{width:100%;min-height:calc(var(--tm-fs,20px) * 2.2);height:auto;flex:none;}')
     expect(CLIENT_CSS.indexOf('.dsh-taskm-dialog-foot-split')).toBeGreaterThan(CLIENT_CSS.indexOf('.dsh-taskm-dialog-foot{'))
   })
 
@@ -2423,9 +2427,16 @@ describe('Schema v3 unified 3-view UI, mode capsule, pending decisions & accepta
       await clickNode(capsule)
       expect(calls.some((c) => c.url.endsWith('/mode') && (c.body as { action?: string })?.action === 'cycle')).toBe(true)
 
-      // Scoped reader font size switch to 20px (t-ui-font20)
-      await clickNode(container.querySelector('button[data-reader-font-size="20"]')!)
+      // Whole task manager defaults to 20px; the font switch lives only inside the settings dialog.
       expect(container.querySelector('.dsh-taskm-root')!.getAttribute('data-reader-font')).toBe('20')
+      expect(container.querySelector('.dsh-taskm-root [data-reader-font-control]')).toBeNull()
+      await clickNode(container.querySelector('button[data-routing-trigger]')!)
+      expect(container.querySelector('[data-routing-dialog] [data-reader-font-control]')).not.toBeNull()
+      await clickNode(container.querySelector('[data-routing-dialog] button[data-reader-font-size="24"]')!)
+      expect(container.querySelector('.dsh-taskm-root')!.getAttribute('data-reader-font')).toBe('24')
+      await clickNode(container.querySelector('[data-routing-dialog] button[data-reader-font-size="28"]')!)
+      expect(container.querySelector('.dsh-taskm-root')!.getAttribute('data-reader-font')).toBe('28')
+      await clickNode(container.querySelector('[data-routing-dialog] button[aria-label]')!)
 
       // Confirm all pending decisions -> POST /decisions
       await clickNode(container.querySelector('button[data-decisions-confirm-all]')!)

@@ -1,6 +1,6 @@
 /**
  * Schema v3 Unified Workbench components:
- * - ProjectMasterControlBar (owner session + rollover, 3-state mode capsule, pending decisions badge, scoped reader font size)
+ * - ProjectMasterControlBar (owner session + rollover, 3-state mode capsule, pending decisions badge)
  * - PendingDecisionsSection (4-column table + confirm all / submit & wake owner main session)
  * - AcceptanceWorkbenchView (4-slot batch AI acceptance, ☑ OK human checklist, Worktree git merge-tree preview & human one-click merge)
  * - StuckAlertBanner & PauseSourceBanner
@@ -14,27 +14,22 @@ import {
   type SystemModeView, type TaskRecord, type Translate,
 } from './model.ts'
 
-export const READER_FONT_SIZES = [14, 16, 18, 20] as const
-export type ReaderFontSize = (typeof READER_FONT_SIZES)[number]
-
 export function ProjectMasterControlBar({
   localeId, project, ownerSession, systemMode, pendingDecisionCount,
-  readerFontSize, busy, onCycleMode, onToggleAutoTs, onRolloverOwner,
-  onOpenSession, onJumpDecisions, onReaderFontChange, onStructureReview,
+  busy, onCycleMode, onToggleAutoTs, onRolloverOwner,
+  onOpenSession, onJumpDecisions, onStructureReview,
 }: {
   localeId: LocaleId
   project: string
   ownerSession?: OwnerSessionRecord
   systemMode?: SystemModeView
   pendingDecisionCount: number
-  readerFontSize: ReaderFontSize
   busy: string | null
   onCycleMode: () => void
   onToggleAutoTs: () => void
   onRolloverOwner: (project: string) => void
   onOpenSession: (sessionId: string) => void
   onJumpDecisions: () => void
-  onReaderFontChange: (size: ReaderFontSize) => void
   onStructureReview: (project: string) => void
 }) {
   const t: Translate = (k) => lookupTranslation(localeId, k)
@@ -111,21 +106,6 @@ export function ProjectMasterControlBar({
         >
           {`auto-ts: ${systemMode?.autoTsEnabled ? 'ON' : 'OFF'}`}
         </button>
-        <div className="dsh-taskm-font-switch" role="group" aria-label={t('readerFontLabel')} data-reader-font-control="">
-          <span className="dsh-taskm-font-label">{t('readerFontLabel')}</span>
-          {READER_FONT_SIZES.map((sz) => (
-            <button
-              key={sz}
-              type="button"
-              data-reader-font-size={sz}
-              aria-pressed={readerFontSize === sz}
-              className={readerFontSize === sz ? 'dsh-taskm-font-btn is-on' : 'dsh-taskm-font-btn'}
-              onClick={() => onReaderFontChange(sz)}
-            >
-              {sz}
-            </button>
-          ))}
-        </div>
       </div>
     </div>
   )

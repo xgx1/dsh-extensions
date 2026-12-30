@@ -45,6 +45,7 @@ import {
   type ModelRoutingConfig,
   type PendingAcceptanceGate,
   type ProjectGraph,
+  type ReaderFontSize,
   type RunMode,
   type StateSnapshot,
   type Status,
@@ -60,7 +61,7 @@ import { TaskAttachmentPicker, TaskAttachments } from './attachments.tsx'
 import { AlertCenter } from './AlertCenter.tsx'
 import {
   AcceptanceWorkbenchView, DecisionsAuditSection, PendingDecisionsSection, ProjectMasterControlBar,
-  StuckAndPauseBanners, type ReaderFontSize,
+  StuckAndPauseBanners,
 } from './V3Workbench.tsx'
 
 const POLL_MS = 5000
@@ -400,7 +401,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
   const [alerts, setAlerts] = useState<Alert[]>([])
   const [alertCounts, setAlertCounts] = useState<AlertCounts>(EMPTY_ALERT_COUNTS)
   const [structureReview, setStructureReview] = useState<StructureReviewReport | null>(null)
-  const [readerFontSize, setReaderFontSize] = useState<ReaderFontSize>(14)
+  const [readerFontSize, setReaderFontSize] = useState<ReaderFontSize>(20)
   const [showDecisionsPanel, setShowDecisionsPanel] = useState(true)
   const [statusTab, setStatusTab] = useState<FilterTab>('all')
   const [projectFilter, setProjectFilter] = useState('')
@@ -916,14 +917,12 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
         ownerSession={activeOwnerSession}
         systemMode={systemMode}
         pendingDecisionCount={unresolvedDecisionCount}
-        readerFontSize={readerFontSize}
         busy={busyAction}
         onCycleMode={() => { void handleCycleMode() }}
         onToggleAutoTs={() => { void handleToggleAutoTs() }}
         onRolloverOwner={(proj) => { void handleRolloverOwner(proj) }}
         onOpenSession={openSession}
         onJumpDecisions={() => { setViewMode('list'); setShowDecisionsPanel(true) }}
-        onReaderFontChange={setReaderFontSize}
         onStructureReview={(proj) => { void handleStructureReview(proj) }}
       />
 
@@ -1043,6 +1042,8 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
           onSelectTask={(tid) => { setSelectedId(tid); setViewMode('list'); setMobileDetailOpen(true) }}
           onRefresh={() => { void fetchState(false) }}
           renderMarkdown={(md) => <MarkdownView text={md} />}
+          readerFontSize={readerFontSize}
+          onReaderFontChange={setReaderFontSize}
         />
       ) : (<div className="dsh-taskm-split">
         <section className="dsh-taskm-list-pane" aria-label={t('sideLabel')}>
@@ -1423,6 +1424,8 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
           warnings={routingWarnings}
           onClose={() => setRoutingModalOpen(false)}
           onSaved={(saved, warnings) => { setRouting(saved); setRoutingWarnings([...warnings]) }}
+          readerFontSize={readerFontSize}
+          onReaderFontChange={setReaderFontSize}
         />
       ) : null}
 

@@ -643,7 +643,7 @@ function metroElbowPath(x1: number, y1: number, x2: number, y2: number): string 
   return `M ${x1} ${y1} L ${b1} ${y1} L ${b2} ${y2} L ${x2} ${y2}`
 }
 
-export function computeMetroLayout(layout: ProjectGraphLayout): MetroLayout {
+export function computeMetroLayout(layout: ProjectGraphLayout, scale = 1): MetroLayout {
   const goalById = new Map(layout.goals.map((g) => [g.goal.id, g]))
   const sortedGoals = [...layout.goals].sort((a, b) => a.layer - b.layer || a.goal.order - b.goal.order || a.goal.id.localeCompare(b.goal.id))
   const trackOf = new Map<string, number>()
@@ -685,10 +685,12 @@ export function computeMetroLayout(layout: ProjectGraphLayout): MetroLayout {
   const orderedSlots = [...slotBuckets.keys()].sort((a, b) => a - b)
   const slotToCol = new Map(orderedSlots.map((s, idx) => [s, idx]))
 
-  const PAD_X = 122
-  const COL_STEP = 224
-  const TOP_Y = 74
-  const TRACK_STEP = 148
+  const goalR = METRO_GOAL_R * scale
+  const gateHalf = METRO_GATE_HALF * scale
+  const PAD_X = 122 * scale
+  const COL_STEP = 224 * scale
+  const TOP_Y = 74 * scale
+  const TRACK_STEP = 148 * scale
   const goalPos = new Map<string, MetroNodePos>()
   for (const g of sortedGoals) {
     const col = slotToCol.get(g.layer * 2) ?? 0
@@ -703,7 +705,7 @@ export function computeMetroLayout(layout: ProjectGraphLayout): MetroLayout {
     const ys = gt.gate.goalIds.map((id) => goalPos.get(id)?.y).filter((v): v is number => v !== undefined)
     let y = ys.length > 0 ? Math.round(ys.reduce((a, b) => a + b, 0) / ys.length) : TOP_Y
     const taken = usedGateCols.get(col) ?? []
-    while (taken.some((ty) => Math.abs(ty - y) < 116)) y += TRACK_STEP
+    while (taken.some((ty) => Math.abs(ty - y) < 116 * scale)) y += TRACK_STEP
     taken.push(y)
     usedGateCols.set(col, taken)
     gatePos.set(gt.gate.id, { x: PAD_X + col * COL_STEP, y, track: 0 })
@@ -711,10 +713,10 @@ export function computeMetroLayout(layout: ProjectGraphLayout): MetroLayout {
 
   const allNodeYs = [...[...goalPos.values()].map((p) => p.y), ...[...gatePos.values()].map((p) => p.y)]
   const lowestNodeY = allNodeYs.length > 0 ? Math.max(...allNodeYs) : TOP_Y
-  const baseBottomY = lowestNodeY + 96
+  const baseBottomY = lowestNodeY + 96 * scale
   const reworkEdges = layout.edges.filter((e) => e.kind === 'rework')
-  const height = Math.max(250, baseBottomY + (reworkEdges.length > 0 ? 44 + Math.min(reworkEdges.length, 3) * 22 : 16))
-  const width = Math.max(640, PAD_X * 2 + Math.max(0, orderedSlots.length - 1) * COL_STEP + 36)
+  const height = Math.max(250 * scale, baseBottomY + (reworkEdges.length > 0 ? 44 * scale + Math.min(reworkEdges.length, 3) * 22 * scale : 16 * scale))
+  const width = Math.max(640 * scale, PAD_X * 2 + Math.max(0, orderedSlots.length - 1) * COL_STEP + 36 * scale)
   const trackYs = Array.from({ length: maxTrack + 1 }, (_, i) => TOP_Y + i * TRACK_STEP)
 
   const posOf = (id: string): MetroNodePos | undefined => goalPos.get(id) ?? gatePos.get(id)
@@ -726,14 +728,14 @@ export function computeMetroLayout(layout: ProjectGraphLayout): MetroLayout {
     const b = posOf(e.toId)
     if (!a || !b) continue
     if (e.kind === 'rework') {
-      const railY = baseBottomY + 12 + (reworkIdx % 3) * 22
+      const railY = baseBottomY + 12 * scale + (reworkIdx % 3) * 22 * scale
       reworkIdx += 1
       const sx = a.x
-      const sy = a.y + METRO_GATE_HALF + 8
+      const sy = a.y + gateHalf + 8 * scale
       const ex = b.x
-      const ey = b.y + METRO_GOAL_R + 72
+      const ey = b.y + goalR + 72 * scale
       const dir = ex <= sx ? -1 : 1
-      const r = 10
+      const r = 10 * scale
       const pathD = `M ${sx} ${sy} L ${sx} ${railY - r} Q ${sx} ${railY} ${sx + dir * r} ${railY} L ${ex - dir * r} ${railY} Q ${ex} ${railY} ${ex} ${railY - r} L ${ex} ${ey}`
       edges.push({
         id: e.id, fromId: e.fromId, toId: e.toId, pathD, kind: 'rework', railLane: 0,
@@ -787,6 +789,7 @@ export function computeGanttPlan(
   layout: ProjectGraphLayout,
   expandedMap: Readonly<Record<string, boolean>>,
   t: Translate = (k) => k,
+  rowHeight = GANTT_ROW_H,
 ): GanttPlan {
   const goalById = new Map(layout.goals.map((g) => [g.goal.id, g]))
   const stageCount = layout.goals.reduce((mx, g) => Math.max(mx, g.layer), 0) + 1
@@ -845,7 +848,7 @@ export function computeGanttPlan(
   }))
 
   const connectors: GanttConnector[] = []
-  const yOf = (rowIdx: number): number => rowIdx * GANTT_ROW_H + Math.round(GANTT_ROW_H / 2)
+  const yOf = (rowIdx: number): number => rowIdx * rowHeight + Math.round(rowHeight / 2)
   for (const e of layout.edges) {
     if (e.kind === 'gate') continue
     const a = rowOfNode.get(e.fromId)
@@ -868,5 +871,5 @@ export function computeGanttPlan(
     connectors.push({ id: e.id, kind: 'dep', pathD: `M ${sx} ${sy} L ${midX} ${sy} L ${midX} ${ey} L ${ex} ${ey}` })
   }
 
-  return { columns, rows, gateLines, connectors, totalHeight: Math.max(GANTT_ROW_H, rows.length * GANTT_ROW_H) }
+  return { columns, rows, gateLines, connectors, totalHeight: Math.max(rowHeight, rows.length * rowHeight) }
 }
