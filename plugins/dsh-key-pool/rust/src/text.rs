@@ -9,12 +9,12 @@ pub const MS_DAY: i64 = 86_400_000;
 pub const QUOTA_COOL_1_MS: i64 = 3 * MS_HOUR;
 pub const QUOTA_COOL_2_MS: i64 = 3 * MS_DAY;
 
-static RE_QUOTA: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)quota|exhaust|insufficient_balance|freeusagelimit|tier_limit_exceeded|free-models-per-day|(?:usage|credit|daily|monthly|weekly|plan|spending)[_\s-]?limit|billing").unwrap());
+static RE_QUOTA: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)quota|exhaust|insufficient[_\s-]?balance|overdue|freeusagelimit|tier_limit_exceeded|free-models-per-day|(?:usage|credit|daily|monthly|weekly|plan|spending)[_\s-]?limit|billing").unwrap());
 static RE_RATE_WINDOW: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:^|[^a-z])(?:tpm|rpm|tpd|rpd|per[ _-]?minute|rate[ _-]?limit)(?:[^a-z]|$)").unwrap());
 static RE_LONG_WINDOW: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)free-models-per-day|(?:^|[^a-z])(?:per[ _-]?(?:day|week|month)|daily|weekly|monthly|perday)(?:[^a-z]|$)|/\s*(?:day|week|month)\b").unwrap());
 static RE_PROVIDER_400: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)degraded function|missing(?: a)? thought[ _-]?signature|inference request is invalid|rejected for security reasons|inappropriate input/output|content safety|content filter").unwrap());
 static RE_QUOTA_422: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:key|account|daily|monthly|weekly|usage|credit|quota|plan|billing)[ _-]?limit|(?:quota|credits?)[ _-]?(?:exceeded|exhausted)|insufficient[ _-]?(?:quota|credits?|balance)").unwrap());
-static RE_403_SWITCH: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)quota|limit|exhaust|cloudflare|access denied|<!doctype html").unwrap());
+static RE_403_SWITCH: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)quota|limit|exhaust|overdue|balance|cloudflare|access denied|<!doctype html").unwrap());
 static RE_422_SWITCH: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)content safety|content filter|moderation|safety|policy").unwrap());
 static RE_DURATION: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*(ms|milliseconds?|secs?|seconds?|s|mins?|minutes?|m|hrs?|hours?|h|days?|d|weeks?|w)\b").unwrap());
 static RE_RESET_FIELD: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)"(?:reset_at|resets_at|resetAt|resetsAt|reset_time|resetTime)"\s*:\s*(?:"([^"]+)"|(-?\d+(?:\.\d+)?))"#).unwrap());
@@ -193,29 +193,38 @@ pub fn strip_injected_envelope(text: &str) -> String {
 }
 
 /// Session fingerprint: explicit X-DSH-Session-Id / x-session-id header, else first substantive user message.
+fn content_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => {
+            let texts: Vec<&str> = parts.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect();
+            if texts.is_empty() { serde_json::to_string(v).unwrap_or_default() } else { texts.join("\n") }
+        }
+        Value::Object(o) => o.get("text").and_then(|t| t.as_str()).map(str::to_string)
+            .unwrap_or_else(|| serde_json::to_string(v).unwrap_or_default()),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
 pub fn session_key(body: &Value, explicit_header: Option<&str>) -> Option<i64> {
     if let Some(h) = explicit_header {
         if !h.trim().is_empty() { return Some(hash_session_str(&format!("hdr:{}", h.trim()))); }
     }
     let msgs = body.get("messages")?.as_array()?;
     if msgs.is_empty() { return None; }
-    let mut fallback: Option<String> = None;
+    // 只取正文文本再剥注入壳：DSH 把 OpenViking 注入单独作为 parts 数组的 user 消息，
+    // 剥掉标签后 JSON 壳（[{"type":"text","text":""}]）还在，会让所有会话撞到同一个 sid。
+    let mut saw_user = false;
     for m in msgs {
         if m.get("role").and_then(|r| r.as_str()) != Some("user") { continue; }
-        let raw = match m.get("content") {
-            Some(Value::String(s)) => s.clone(),
-            Some(v) => serde_json::to_string(v).unwrap_or_default(),
-            None => String::new(),
-        };
-        if fallback.is_none() { fallback = Some(raw.clone()); }
+        saw_user = true;
+        let raw = m.get("content").map(content_text).unwrap_or_default();
         let stripped = strip_injected_envelope(&raw);
         if !stripped.is_empty() { return Some(hash_session_str(&stripped)); }
     }
-    let anchor = fallback.unwrap_or_else(|| match msgs.first().and_then(|m| m.get("content")) {
-        Some(Value::String(s)) => s.clone(),
-        Some(v) => serde_json::to_string(v).unwrap_or_default(),
-        None => String::new(),
-    });
+    // 全是空注入壳时不回退到壳文本（否则又是全局同值），让请求按容量分配；没有 user 消息时才用首条消息兜底。
+    if saw_user { return None; }
+    let anchor = msgs.first().and_then(|m| m.get("content")).map(content_text).unwrap_or_default();
     Some(hash_session_str(&anchor))
 }
 

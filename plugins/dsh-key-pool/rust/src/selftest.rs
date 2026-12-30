@@ -60,6 +60,18 @@ pub async fn run(router: Arc<Router>) -> bool {
     a(session_key(&key_body, Some("sess-1")) == Some(hash_session_str("hdr:sess-1")), "sessionKey 优先显式头");
     let ov_body = json!({"messages": [{"role": "user", "content": "<openviking-context>xx</openviking-context>real"}]});
     a(session_key(&ov_body, None) == Some(hash_session_str("real")), "sessionKey 剥离注入壳");
+    let ov_parts = json!({"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "<openviking-context source=\"session-start\">profile</openviking-context>"}]},
+        {"role": "user", "content": [{"type": "text", "text": "real one"}]},
+    ]});
+    a(session_key(&ov_parts, None) == Some(hash_session_str("real one")), "sessionKey 数组 content 剥注入壳后取真实 user 文本");
+    let ov_parts2 = json!({"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "<openviking-context source=\"session-start\">profile</openviking-context>"}]},
+        {"role": "user", "content": [{"type": "text", "text": "real two"}]},
+    ]});
+    a(session_key(&ov_parts, None) != session_key(&ov_parts2, None), "相同注入壳、不同真实消息得到不同 sid");
+    let ov_only = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "<openviking-context>same</openviking-context>"}]}]});
+    a(session_key(&ov_only, None).is_none(), "只有注入壳的请求不返回全局碰撞 sid");
     a(is_first_turn_body(&key_body), "首轮判定");
     a(!request_has_tool_history(&key_body), "无工具历史");
     a(request_has_tool_history(&json!({"messages": [{"role": "tool", "content": "x"}]})), "工具历史识别");
