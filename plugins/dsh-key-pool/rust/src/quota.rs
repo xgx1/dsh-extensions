@@ -474,6 +474,91 @@ async fn read_agy_usage(router: &Router) -> Result<Value, UsageErr> {
     Ok(usage_from_agy(&data, now_ms()))
 }
 
+/// Read the openai-codex OAuth payload (access/accountId/expires) from the DSH credentials YAML.
+fn read_codex_credentials(path: &std::path::Path) -> Option<(String, String, i64)> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let (mut in_record, mut record_indent) = (false, 0usize);
+    let (mut in_payload, mut payload_indent) = (false, 0usize);
+    let (mut access, mut account_id, mut expires) = (String::new(), String::new(), 0i64);
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
+        let indent = raw.len() - raw.trim_start().len();
+        if !in_record {
+            if trimmed.starts_with("llm-pi-ai/openai-codex:") { in_record = true; record_indent = indent; }
+            continue;
+        }
+        if indent <= record_indent { break; }
+        if !in_payload {
+            if trimmed == "payload:" { in_payload = true; payload_indent = indent; }
+            continue;
+        }
+        if indent <= payload_indent { in_payload = false; continue; }
+        let unquote = |v: &str| v.trim().trim_matches('"').trim_matches('\'').to_string();
+        if let Some(v) = trimmed.strip_prefix("access:") { access = unquote(v); }
+        else if let Some(v) = trimmed.strip_prefix("accountId:") { account_id = unquote(v); }
+        else if let Some(v) = trimmed.strip_prefix("expires:") { expires = unquote(v).parse().unwrap_or(0); }
+    }
+    if access.is_empty() { None } else { Some((access, account_id, expires)) }
+}
+
+pub fn usage_from_chatgpt(data: &Value, now: i64) -> Value {
+    let window_label = |secs: i64| -> String {
+        if secs > 0 && secs % 86_400 == 0 { format!("{} 天", secs / 86_400) }
+        else if secs > 0 && secs % 3_600 == 0 { format!("{} 小时", secs / 3_600) }
+        else if secs > 0 { format!("{} 分钟", (secs / 60).max(1)) }
+        else { "窗口".to_string() }
+    };
+    let mut windows = Vec::new();
+    if let Some(rl) = data.get("rate_limit") {
+        for (key, fallback) in [("primary_window", "主窗口"), ("secondary_window", "次窗口")] {
+            let Some(w) = rl.get(key).filter(|w| w.is_object()) else { continue; };
+            let secs = num(w.get("limit_window_seconds")).unwrap_or(0.0) as i64;
+            windows.push(json!({
+                "key": key,
+                "label": if secs > 0 { window_label(secs) } else { fallback.to_string() },
+                "usedPct": clamp_pct(num(w.get("used_percent"))),
+                "resetsAt": w.get("reset_at").filter(|v| !v.is_null()).cloned(),
+            }));
+        }
+    }
+    if windows.is_empty() {
+        return json!({"kind": "chatgpt-codex", "status": "error", "at": now, "message": "响应里没有额度窗口"});
+    }
+    let plan = data.get("plan_type").and_then(|p| p.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+    let balance = data.get("credits").and_then(|c| {
+        let has = c.get("has_credits").and_then(|b| b.as_bool()).unwrap_or(false);
+        match (has, num(c.get("balance"))) {
+            (true, Some(a)) => Some(json!({"amount": a, "currency": "USD", "label": "Credits"})),
+            _ => None,
+        }
+    });
+    json!({"kind": "chatgpt-codex", "status": "ok", "at": now, "plan": plan, "windows": windows, "balance": balance})
+}
+
+async fn read_chatgpt_usage(router: &Router) -> Result<Value, UsageErr> {
+    let Some((access, account_id, expires)) = read_codex_credentials(&router.paths.credentials_path) else {
+        return Err(UsageErr::Unavailable("未找到 ChatGPT Codex 登录凭据（在 DSH 里登录 openai-codex 一次）".to_string()));
+    };
+    if expires > 0 && expires < now_ms() {
+        return Err(UsageErr::Unavailable("ChatGPT 登录态已过期（在 DSH 里用一次 openai-codex 刷新）".to_string()));
+    }
+    let headers = vec![
+        ("authorization", format!("Bearer {access}")),
+        ("chatgpt-account-id", account_id),
+        ("accept", "application/json".to_string()),
+        ("user-agent", "codex-cli/0.0.0".to_string()),
+    ];
+    let (status, _url, text, data) = get_json(router, "https://chatgpt.com/backend-api/wham/usage", headers, 15_000).await;
+    if status == 401 || status == 403 {
+        return Err(UsageErr::Unavailable("ChatGPT 登录态已过期（在 DSH 里用一次 openai-codex 刷新）".to_string()));
+    }
+    if !(200..300).contains(&status) || data.is_none() {
+        return Err(UsageErr::Error(format!("wham/usage {status} {}", text.chars().take(100).collect::<String>())));
+    }
+    Ok(usage_from_chatgpt(data.as_ref().unwrap(), now_ms()))
+}
+
 pub async fn read_usage_for(router: &Router, m: &Member, kind: &str) -> Result<(Value, Option<(String, i64)>), UsageErr> {
     match kind {
         "opencode-go" => Ok((read_opencode_usage(router, m).await?, None)),
@@ -481,6 +566,7 @@ pub async fn read_usage_for(router: &Router, m: &Member, kind: &str) -> Result<(
         "odedign" => Ok((Value::Null, None)),
         "agy-cli" => Ok((read_agy_usage(router).await?, None)),
         "sensenova" => Ok((read_sensenova_usage(router, m).await?, None)),
+        "chatgpt-codex" => Ok((read_chatgpt_usage(router).await?, None)),
         _ => Ok((Value::Null, None)),
     }
 }

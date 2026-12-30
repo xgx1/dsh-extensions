@@ -702,10 +702,8 @@ function UsageCell({ m }) {
     return h('div', { key: w.key, className: 'kp-usage-row' }, cells)
   })
   const meta = []
-  if (u.balance) {
-    if (u.plan) meta.push(h('span', { key: 'plan', className: 'kp-tag' }, u.plan))
-    meta.push(h('span', { key: 'bal' }, fmtMoney(u.balance)))
-  }
+  if (u.plan) meta.push(h('span', { key: 'plan', className: 'kp-tag' }, u.plan))
+  if (u.balance) meta.push(h('span', { key: 'bal' }, fmtMoney(u.balance)))
   if (meta.length > 0) rows.push(h('div', { key: 'meta', className: 'kp-usage-meta' }, meta))
   if (rows.length === 0) return h('div', { className: 'kp-usage' }, h('span', { className: 'kp-empty' }, '暂无额度读数'))
   return h('div', { className: 'kp-usage', 'data-amounts': hasAmounts ? 'true' : 'false' }, rows)

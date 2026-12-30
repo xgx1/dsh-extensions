@@ -64,6 +64,7 @@ impl Member {
                 "opendesign" => "opendesign",
                 "sensenova" => "sensenova",
                 "agy-cli" => "agy-cli",
+                "chatgpt-codex" => "chatgpt-codex",
                 _ => "none",
             };
         }

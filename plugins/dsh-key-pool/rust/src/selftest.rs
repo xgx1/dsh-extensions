@@ -81,6 +81,19 @@ pub async fn run(router: Arc<Router>) -> bool {
     a(request_media_modalities(&json!({"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]})) == vec!["audio"], "音频模态识别");
     a(member_supports_media(Some(&vec!["text".to_string(), "audio".to_string()]), &["audio"]), "成员支持媒体模态");
     a(!member_supports_media(None, &["audio"]), "未声明 input 不支持音视频");
+    let cg = crate::quota::usage_from_chatgpt(&json!({
+        "plan_type": "prolite",
+        "rate_limit": {
+            "primary_window": {"used_percent": 1, "limit_window_seconds": 604800, "reset_at": 1799218551},
+            "secondary_window": null
+        },
+        "credits": {"has_credits": false, "balance": "0"}
+    }), 0);
+    a(cg["status"] == json!("ok") && cg["plan"] == json!("prolite"), "chatgpt usage 解析套餐");
+    a(cg.pointer("/windows/0/label").and_then(|v| v.as_str()) == Some("7 天"), "chatgpt usage 窗口按秒数命名");
+    a(cg.pointer("/windows/0/usedPct").and_then(|v| v.as_f64()) == Some(1.0), "chatgpt usage 已用百分比");
+    a(cg.pointer("/windows/0/resetsAt").and_then(|v| v.as_i64()) == Some(1799218551), "chatgpt usage 重置时间");
+    a(cg["balance"].is_null(), "chatgpt usage 无 credits 不伪造余额");
 
     // usage normalization & tap
     let nu = normalize_usage(&json!({"prompt_tokens": 1000, "completion_tokens": 200, "prompt_tokens_details": {"cached_tokens": 600}})).unwrap();
