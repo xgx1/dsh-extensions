@@ -27,6 +27,17 @@ import {
   type TaskRecord,
   type Translate,
 } from './model.ts'
+import { PSTOOL_DOC_START_CMD, extractDocPaths } from './doc-links.ts'
+
+function openDocLabel(t: Translate): string {
+  return t('manualGuideTitle') === '人工测试文档' ? '打开文档' : 'Open doc'
+}
+
+function openDocHint(t: Translate): string {
+  return t('manualGuideTitle') === '人工测试文档'
+    ? `文档链接由本机 pstool doc 服务提供；打不开请运行：${PSTOOL_DOC_START_CMD}`
+    : `Doc links open in the local pstool doc service; if they fail run: ${PSTOOL_DOC_START_CMD}`
+}
 
 function gateStateLabel(t: Translate, state: GateGoalState): string {
   if (state === 'accepted') return t('gateAcceptedLabel')
@@ -99,14 +110,33 @@ export function ManualGuideView({ guide, project, gateId, taskId, t, renderMarkd
           {readingList.length > 0 ? (
             <div data-guide-field="readingList">
               <h4 className="dsh-taskm-section-title">{t('guideReadingList')}</h4>
+              <div className="dsh-taskm-hint-inline" data-guide-doc-hint="">{openDocHint(t)}</div>
               <ol className="dsh-taskm-guide-reading">
-                {readingList.map((item, i) => (
-                  <li key={i} data-guide-reading-item={i}>
-                    <strong>{item.title}</strong>
-                    <code className="dsh-taskm-guide-location" data-guide-reading-location="">{item.location}</code>
-                    <div className="dsh-taskm-guide-focus" data-guide-reading-focus="">{renderMarkdown(item.focus)}</div>
-                  </li>
-                ))}
+                {readingList.map((item, i) => {
+                  const docs = extractDocPaths(item.location, project)
+                  return (
+                    <li key={i} data-guide-reading-item={i}>
+                      <strong>{item.title}</strong>
+                      <code className="dsh-taskm-guide-location" data-guide-reading-location="">{item.location}</code>
+                      {docs.length > 0 ? (
+                        <div className="dsh-taskm-guide-docs" data-guide-doc-links="" style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                          {docs.map((doc) => (
+                            <a
+                              key={doc.abs}
+                              data-guide-doc-link={doc.abs}
+                              href={doc.href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="pstool doc 文档预览（127.0.0.1:10011）"
+                              style={{ color: 'var(--dsw-alias-link, var(--tm-accent))', textDecoration: 'underline' }}
+                            >{openDocLabel(t) + ': ' + doc.name}</a>
+                          ))}
+                        </div>
+                      ) : null}
+                      <div className="dsh-taskm-guide-focus" data-guide-reading-focus="">{renderMarkdown(item.focus)}</div>
+                    </li>
+                  )
+                })}
               </ol>
             </div>
           ) : null}
