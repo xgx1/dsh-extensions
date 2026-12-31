@@ -1,6 +1,7 @@
 pub mod text;
 pub mod config;
 pub mod image;
+mod media;
 pub mod usage;
 pub mod engine;
 pub mod upstream;

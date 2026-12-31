@@ -243,6 +243,9 @@ async fn handle(State(router): State<Arc<Router>>, req: Request) -> Response {
             Err(_) => return err_resp(400, "invalid json"),
         };
         let mut body = body;
+        if let Err(message) = crate::media::prepare(&mut body).await {
+            return err_resp(422, message);
+        }
         let (_, before_b64) = image_payload_stats(&body);
         if let Some(sh) = router.shrinker.clone() {
             if before_b64 > sh.budget_base64_bytes() {

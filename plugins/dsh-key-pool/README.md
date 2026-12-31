@@ -8,6 +8,12 @@ DSH 侧边栏的「API 池」插件（Rust core 版）：插件本体等价承�
 面板显示每个模型账号池的实时状态——每 key 并发占用、冷却倒计时、已转发请求数、最近成功时间、
 上游额度读数（每窗口剩余百分比/重置时间、余额或积分，每 10 分钟刷新，`usagePollMs` 可调）、最近错误。
 
+## Omni 音视频输入
+
+`POST /v1/chat/completions` 的 `model: "omni"` 默认在选池及重试前转换内联 Base64（含 data URL）。需要 PATH 中支持 `fd:` 的 ffmpeg / ffprobe 与 libmp3lame。音频转 16 kHz 单声道 24 kbps MP3；视频每秒最多一帧，全片最多 24 张长边 ≤512 的低细节 JPEG，另附首条音轨。短暂动作可能遗漏，音频按时长计费时降码率不降低其 token 数。
+
+请求顶层 `"raw": true` 跳过音视频转换，该字段不发往上游。原生视频仍需支持 video 的池成员。默认不下载远程链接，转换失败返回 422，不回退原件。单项限时 90 秒；原请求仍受 128 MiB 限制。
+
 ## 形态
 
 - **Rust core**（`rust/`，crate `dsh-key-pool-core`，lib + bin）：整个 auto-router 服务的实现。
