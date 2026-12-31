@@ -9,6 +9,8 @@
 import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+// Brings the userQuestions projection entry into SessionProjectionSummaryValues.
+import type {} from '@deepseek-ai/dsh-user-questions/types'
 
 /** One task-bar row. */
 export interface TaskRow {
@@ -38,6 +40,15 @@ function isTaskConsole(session: SessionSummary): boolean {
 
 export function isTaskbarRoot(session: SessionSummary): boolean {
   return !isSubagentSession(session) && !isTaskConsole(session)
+}
+
+/**
+ * Whether the Session still holds an unanswered ask_user_question card. Cards
+ * mode leaves the question pending (in the projection's active list) while the
+ * turn continues or ends, so no pendingInteraction exists for it.
+ */
+export function hasPendingQuestions(session: SessionSummary): boolean {
+  return (session.projectionValues?.userQuestions?.active.length ?? 0) > 0
 }
 
 /**
@@ -79,8 +90,8 @@ export function runningRoots(
 
 /**
  * Root conversations waiting on user input, including any subagent descendant
- * with a pending interaction (so a root blocked on a subagent question does
- * not falsely look finished).
+ * with a pending interaction or an unanswered question card (so a root blocked
+ * on a subagent question does not falsely look finished).
  */
 export function waitingRoots(
   list: SessionListState,
@@ -88,7 +99,7 @@ export function waitingRoots(
 ): ReadonlySet<SessionId> {
   const waiting = new Set<SessionId>()
   for (const row of Object.values(list.byId)) {
-    if (status.get(row.id)?.pendingInteraction === undefined) continue
+    if (status.get(row.id)?.pendingInteraction === undefined && !hasPendingQuestions(row)) continue
     const root = rootOf(list, row)
     if (root !== undefined) waiting.add(root)
   }

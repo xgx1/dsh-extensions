@@ -26,6 +26,9 @@ importers:
       '@deepseek-ai/dsh-session':
         specifier: link:../../../deepseek-harness/packages/core/session
         version: link:../../../deepseek-harness/packages/core/session
+      '@deepseek-ai/dsh-user-questions':
+        specifier: link:../../../deepseek-harness/packages/interaction/user-questions
+        version: link:../../../deepseek-harness/packages/interaction/user-questions
       '@types/node':
         specifier: ^22.20.0
         version: 22.20.1

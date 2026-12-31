@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatus, SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { classifyTasks, runningRoots, waitingRoots } from '../src/client/tasks.ts'
 import {
@@ -55,6 +56,16 @@ function pending(sessionId: string): NonNullable<SessionStatus['pendingInteracti
   return { key: 'k', kind: 'question', sessionId: sid(sessionId) }
 }
 
+const openQuestion = {
+  callId: 'call-1' as ToolCallId,
+  questions: [{ id: 'q', question: 'Which?' }],
+  state: 'continued' as const,
+}
+
+function questions(active: boolean): SessionSummary['projectionValues'] {
+  return { userQuestions: { active: active ? [openQuestion] : [], settled: [] } }
+}
+
 describe('classifyTasks', () => {
   it('excludes task-console roots, descendants and stale completions', () => {
     const preset = (agentPreset: string): SessionSummary['projectionValues'] & { agentPreset: string } => ({ agentPreset })
@@ -97,6 +108,20 @@ describe('classifyTasks', () => {
     }), new Set())
     expect(groups.waiting.map((row) => row.id)).toEqual(['busy-but-asking'])
     expect(groups.running).toEqual([])
+  })
+
+  it('takes the waiting group from an unanswered card-mode question too, ranked above running', () => {
+    const state = list([
+      summary({ id: 'asking', running: true, updatedAt: 1, projectionValues: questions(true) }),
+      summary({ id: 'answered', running: false, updatedAt: 2, projectionValues: questions(false) }),
+    ])
+    const groups = classifyTasks(state, statusOf({
+      asking: { running: true },
+      answered: { running: false, completionUnread: true },
+    }), new Set([sid('answered')]))
+    expect(groups.waiting.map((row) => row.id)).toEqual(['asking'])
+    expect(groups.running).toEqual([])
+    expect(groups.done.map((row) => row.id)).toEqual(['answered'])
   })
 
   it('sorts finished rows newest-first by updatedAt', () => {
@@ -303,6 +328,15 @@ describe('reduceDone', () => {
     expect(completed.shown).toEqual([sid('ask')])
   })
 
+  it('does not announce done while an unanswered card-mode question remains', () => {
+    const state = list([summary({ id: 'ask', updatedAt: 1, projectionValues: questions(true) })])
+    const seen = new Set<SessionId>()
+    const running = reduceDone(EMPTY_DONE, state, statusOf({ ask: { running: true } }), seen)
+    const paused = reduceDone(running, state, statusOf({ ask: { running: false, completionUnread: true } }), seen)
+    expect(paused.shown).toEqual([])
+    expect(paused.unread).toEqual([])
+  })
+
   it('prunes seenRunning against list.ids even when stale entries remain in byId', () => {
     const kept = summary({ id: 'kept', updatedAt: 1 })
     const unlisted = summary({ id: 'unlisted', updatedAt: 2 })
@@ -483,6 +517,17 @@ describe('subagent activity belongs to its root', () => {
     // reduceDone must not announce root as done while child waits on user.
     const next = reduceDone(EMPTY_DONE, state, status, new Set([sid('root')]))
     expect(next.shown).toEqual([])
+  })
+
+  it('rolls up a subagent unanswered card-mode question to the root waiting group', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'child', origin: 'subagent', parentId: sid('root'), updatedAt: 2, projectionValues: questions(true) }),
+    ])
+    const status = statusOf({ root: { running: false }, child: { running: false } })
+    const groups = classifyTasks(state, status, new Set([sid('root')]))
+    expect(groups.waiting.map((row) => row.id)).toEqual(['root'])
+    expect(groups.done).toEqual([])
   })
 
   it('terminates cleanly on cyclic parentId links', () => {
