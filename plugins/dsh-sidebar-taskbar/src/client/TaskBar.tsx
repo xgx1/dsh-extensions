@@ -9,6 +9,7 @@ import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/c
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { classifyTasks, type TaskRow } from './tasks.ts'
+import { EMPTY_BUSY } from './jobActivity.ts'
 import { TaskBarPrefetcher, type RetainedSessionRef } from './prefetch.ts'
 import {
   createSaveQueue,
@@ -36,6 +37,8 @@ export interface TaskBarSessions {
   list: SnapshotSource<SessionListState>
   /** Unified UI status snapshot from the `uiSession` client service. */
   status: SnapshotSource<SessionStatusSnapshot>
+  /** Sessions owning unfinished background jobs (optional; absent = none). */
+  jobs?: SnapshotSource<ReadonlySet<SessionId>>
   open(id: SessionId): void
   /** Optional non-activating background retention keeping visible taskbar sessions warm. */
   retain?(id: SessionId): RetainedSessionRef
@@ -416,13 +419,24 @@ export function TaskBar({ sessions, host, openMenu }: TaskBarProps) {
     () => sessions.status.getSnapshot(),
     [sessions.status],
   )
+  const subscribeJobs = useCallback(
+    (callback: () => void) => sessions.jobs?.subscribe(callback) ?? (() => {}),
+    [sessions.jobs],
+  )
+  const getJobsSnapshot = useCallback(
+    () => sessions.jobs?.getSnapshot() ?? EMPTY_BUSY,
+    [sessions.jobs],
+  )
   const list = useSyncExternalStore(subscribeList, getListSnapshot, getListSnapshot)
   const status = useSyncExternalStore(subscribeStatus, getStatusSnapshot, getStatusSnapshot)
+  const busyJobs = useSyncExternalStore(subscribeJobs, getJobsSnapshot, getJobsSnapshot)
 
   const latestListRef = useRef(list)
   const latestStatusRef = useRef(status)
+  const latestJobsRef = useRef(busyJobs)
   latestListRef.current = list
   latestStatusRef.current = status
+  latestJobsRef.current = busyJobs
 
   const [done, setDone] = useState<DoneState>(EMPTY_DONE)
   const [persistence, setPersistence] = useState<PersistenceState>('loading')
@@ -467,14 +481,14 @@ export function TaskBar({ sessions, host, openMenu }: TaskBarProps) {
           lastPersistedRef.current = remote
           persistenceRef.current = 'ready'
           setPersistence('ready')
-          setDone(reduceDone(remote, latestListRef.current, latestStatusRef.current, seenRunning.current))
+          setDone(reduceDone(remote, latestListRef.current, latestStatusRef.current, seenRunning.current, latestJobsRef.current))
         },
         () => {
           if (!alive) return
           if (persistenceRef.current === 'loading') {
             persistenceRef.current = 'offline'
             setPersistence('offline')
-            setDone(previous => reduceDone(previous, latestListRef.current, latestStatusRef.current, seenRunning.current))
+            setDone(previous => reduceDone(previous, latestListRef.current, latestStatusRef.current, seenRunning.current, latestJobsRef.current))
           }
           if (persistenceRef.current === 'offline' && retryAttempt < RETRY_MAX_ATTEMPTS) {
             const delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * (2 ** retryAttempt))
@@ -493,7 +507,7 @@ export function TaskBar({ sessions, host, openMenu }: TaskBarProps) {
         const incoming = parseDoneState(data.state)
         if (incoming === undefined) return
         lastPersistedRef.current = incoming
-        setDone(reduceDone(incoming, latestListRef.current, latestStatusRef.current, seenRunning.current))
+        setDone(reduceDone(incoming, latestListRef.current, latestStatusRef.current, seenRunning.current, latestJobsRef.current))
       }
     }
 
@@ -525,10 +539,10 @@ export function TaskBar({ sessions, host, openMenu }: TaskBarProps) {
   // Populate seenRunning immediately even while loadDone() is in flight;
   // fold reduceDone once hydrated (or locally when offline).
   useEffect(() => {
-    recordRunning(list, status, seenRunning.current)
+    recordRunning(list, status, seenRunning.current, busyJobs)
     if (persistenceRef.current === 'loading') return
-    setDone(previous => reduceDone(previous, list, status, seenRunning.current))
-  }, [list, status])
+    setDone(previous => reduceDone(previous, list, status, seenRunning.current, busyJobs))
+  }, [list, status, busyJobs])
 
   // Serialize writes through a single latest-state queue only when ready;
   // never fire PUT while loading/offline or when matching lastPersistedRef.
@@ -570,7 +584,7 @@ export function TaskBar({ sessions, host, openMenu }: TaskBarProps) {
     }
   }, [host])
 
-  const groups = classifyTasks(list, status, new Set(done.shown))
+  const groups = classifyTasks(list, status, new Set(done.shown), busyJobs)
   const doneRowsRef = useRef(groups.done)
   doneRowsRef.current = groups.done
 

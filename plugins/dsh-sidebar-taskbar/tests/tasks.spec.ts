@@ -625,3 +625,39 @@ describe('subagent activity belongs to its root', () => {
     expect(next.shown).not.toContain(sid('fork'))
   })
 })
+
+describe('unfinished background jobs keep a session running', () => {
+  it('classifies an idle root that owns a running job as running', () => {
+    const state = list([summary({ id: 'job-root', updatedAt: 1 })])
+    const groups = classifyTasks(state, statusOf({}), new Set([sid('job-root')]), new Set([sid('job-root')]))
+    expect(groups.running.map((row) => row.id)).toEqual(['job-root'])
+    expect(groups.done).toEqual([])
+  })
+
+  it('rolls a subagent\'s running job up to its root row', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'child', origin: 'subagent', parentId: sid('root'), updatedAt: 2 }),
+    ])
+    const groups = classifyTasks(state, statusOf({}), new Set(), new Set([sid('child')]))
+    expect(groups.running.map((row) => row.id)).toEqual(['root'])
+  })
+
+  it('keeps an announced completion out of the finished group while a job runs', () => {
+    const state = list([summary({ id: 'busy', updatedAt: 1 })])
+    const busy = new Set([sid('busy')])
+    const held = reduceDone(EMPTY_DONE, state, statusOf({ busy: { completionUnread: true } }), new Set(), busy)
+    expect(held.shown).toEqual([])
+    const earlier = reduceDone(EMPTY_DONE, state, statusOf({ busy: { completionUnread: true } }))
+    expect(earlier.shown).toEqual([sid('busy')])
+    const cleared = reduceDone(earlier, state, statusOf({}), new Set(), busy)
+    expect(cleared.shown).toEqual([])
+  })
+
+  it('records a job-running session in seenRunning', () => {
+    const state = list([summary({ id: 'busy', updatedAt: 1 })])
+    const seen = new Set<SessionId>()
+    recordRunning(state, statusOf({}), seen, new Set([sid('busy')]))
+    expect([...seen]).toEqual([sid('busy')])
+  })
+})

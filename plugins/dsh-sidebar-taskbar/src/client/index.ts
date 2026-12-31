@@ -16,6 +16,7 @@ import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { mountTaskBar } from './mount.tsx'
+import { createJobActivitySource } from './jobActivity.ts'
 import type { SessionMenuTarget } from './TaskBar.tsx'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -72,6 +73,7 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => mountTaskBar({
     list: ctx.sessions.list,
     status: ctx.uiSession.sessionStatus,
+    jobs: createJobActivitySource(),
     open: (id) => { uiWorkspace.openSession(id) },
     retain: (id) => ctx.sessions.retain(id, { source: 'taskbar', facets: { conversation: true } }),
   }, (target, point) => {

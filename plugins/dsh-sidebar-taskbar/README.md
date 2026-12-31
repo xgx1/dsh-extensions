@@ -9,6 +9,7 @@ DSH Web GUI 侧边栏会话任务栏（纯 profile-bundle 覆盖层，**零官�
 - 过滤任务台专用会话（`task-console-global`、`task-console-project`、`task-exec`）与其子会话，不依赖任务台插件。
 - 状态实时变化（运行中→结束自动移动分组）；侧边栏折叠为窄条时任务栏自动隐藏
 - **只列主会话，子 agent 与分叉会话都归到根会话一行**：子 agent 判定用官方同一个 `origin === 'subagent'` 标记（与工作区浏览器的过滤条件一致）；带 `parentId` 的 fork 子会话也沿 `parentId` 归并到根会话。**主会话本轮结束但子 agent 还在跑时，这一行留在「运行中」**——派出去的子 agent 是这一轮还没做完的活（见「子 agent 与分叉会话」）
+- **还有后台任务没结束时也算「运行中」**：一轮的 `running` 落了，但它启动的后台任务（`run_in_background` 等）还没结束（`running` / `stopping`）时，这一行留在「运行中」，不会被放进「运行结束」（见「后台任务」）
 - 数据复用官方两个只读源：`sessions.list`（标题、父子链接与更新顺序）与 `uiSession.sessionStatus`（`running` / `pendingInteraction` / `completionUnread`）。「运行结束」组另有一份自己的确认态（宿主侧 Rust 侧车 + SQLite，见「持久化」）：官方 `completionUnread` 对「正看着的那个会话」是抑制的（跑完不升旗标），光靠它在主视图里跑完的会话永远进不了这一组
 
 ## 安装
@@ -25,8 +26,9 @@ systemctl --user restart dsh-web
 | `src/client/mount.tsx` | 等待官方 `[data-slot="sidebar.workspaces"]` 容器（MutationObserver），在它之前插入任务栏锚点并 `createRoot` 挂载（aionui-panel 同款 DOM 挂载先例） |
 | `src/client/TaskBar.tsx` | `useSyncExternalStore` 订阅官方 sessions 快照与统一 UI 状态快照；三组分类渲染；点击 `uiWorkspace.openSession(id)` 跳转；ResizeObserver 检测侧边栏折叠（宽度 < 100px 隐藏）。每个行按钮与关闭按钮都带 `data-session-id`（同名会话也能按 id 区分），行 `title` 用完整标题 |
 | `src/client/tasks.ts` | 纯函数分类：`runningRoots` 沿 `parentId` 把「自己或任一后代在跑」的根会话算作运行中；`waitingRoots` 把 `pendingInteraction` 非空或摘要 `userQuestions.active` 非空（未答的 cards 提问）的会话（含 subagent 后代；分叉会话只归自己）算作等待回复；等待回复优先于运行中，运行中优先于绿色结束态；结束组按 `updatedAt` 最新在前，运行/等待组最旧在前；`origin === 'subagent'` 与带 `parentId` 的分叉子会话都不单列，状态归到根会话 |
+| `src/client/jobActivity.ts` | 轮询宿主 `/plugins/dsh-sidebar-taskbar/jobs`（有订阅者且页面可见时每 1.5s，`shortcut:` 要即时更新就换事件流），把「还有未结束后台任务」的会话集合喂给分类与确认态 |
 | `src/client/dismissals.ts` | 「运行结束」组的确认态：官方 `completionUnread` 上升**或**会话的 `running` 由真变假（本浏览器见过它运行）时入列、点 ✕ 出列，另在会话重新运行或离开列表时出列；子树还在跑时（`runningRoots`）暂不入列。持久化走宿主路由（`GET` / `PUT` 同一路径） |
-| `src/index.ts` | 宿主侧薄胶水：仅注册 `/plugins/dsh-sidebar-taskbar/done` 路由、按 512 KiB 上限读原始 body 并透传给 `store.handleHttp()`，以及管理 Cordis 释放周期与 500 脱敏日志 |
+| `src/index.ts` | 宿主侧薄胶水：注册 `/plugins/dsh-sidebar-taskbar/done` 路由（按 512 KiB 上限读原始 body 并透传给 `store.handleHttp()`）与 `/plugins/dsh-sidebar-taskbar/jobs` 路由（订阅 `ctx.jobs.events` 的 `{ owners: 'all' }`，维护「有 `running`/`stopping` 后台任务」的会话 id 集合，无 `jobs` 服务时返回空表），以及管理 Cordis 释放周期与 500 脱敏日志 |
 | `src/store.ts` | 侧车客户端：spawn `rust/target/release/dsh-sidebar-taskbar-core`，暴露 `handleHttp` / `read` / `write` / `close`，按行发 JSON、按行收答复（并发请求按发送顺序配对），进程死了下次请求自动重启 |
 | `rust/` | 侧车本体（Rust crate `dsh-sidebar-taskbar-core`）：NDJSON over stdio + `http.rs`（HTTP 方法分发、Content-Type / 体积 / JSON / 会话 ID 校验与 trim+去重）+ rusqlite(bundled) 管 `<DSH_HOME>/taskbar.db` 的 `done` 表，每次写入单事务整表替换 |
 
@@ -51,6 +53,10 @@ systemctl --user restart dsh-web
 **子 agent / 分叉还在跑时，父会话留在「运行中」**：父会话派子 agent 的那一轮，工具调用一返回父会话的 `running` 就变假，可子 agent 还在干活——那一轮对用户没结束。所以 `runningRoots`（`tasks.ts`）沿 `parentId` 向上归并：自己 `running` 为真、或**任一 subagent / 分叉后代**在跑，根会话就算运行中；结束组也要等这棵子树都静下来才入列（否则「主会话已结束」会先冒出来，再被子树拉回运行中）。等待回复只沿 subagent 链向上（见上）：subagent 后代挂着未答问题卡，根会话也算等待回复；分叉的不算。只看运行、不看等待：等待回复的子 agent 是它自己的待办，不是父会话在跑。子会话的实时 `running` 优先于行上的 `running` 标志（官方 ui-subagent 的目录也是这么判的），子行在 `byId` 而不在 `ids` 时也照样算数。
 
 结束组的本地确认态同样跳过子 agent 与分叉子会话：既不会把它们的完成写入 `shown`，规则上线前已记录的旧条目也会在下次快照时被清掉，不会留到用户去点 ✕。
+
+### 后台任务
+
+「运行中」不只看官方 `running`（Agent 正在跑一轮）：会话名下还有没结束的后台任务（`JobView.status` 为 `running` 或 `stopping`）也算运行中，即使这一轮已经结束。子 agent / 分叉会话的后台任务同样沿 `parentId` 归到根会话行。结束组也要等后台任务都结束才入列；后台任务还在跑时这一行不会落进「运行结束」。无主（`owner` 缺省）的任务不属于任何会话，不计入。
 
 ### 结束组的确认语义
 
@@ -80,6 +86,7 @@ cargo test --manifest-path rust/Cargo.toml              # 侧车单测（不开�
 
 ## 变更记录
 
+- **0.6.5** — 后台任务未结束也算「运行中」：宿主 `/plugins/dsh-sidebar-taskbar/jobs` 路由订阅 `ctx.jobs.events`（`{ owners: 'all' }`）维护有 `running`/`stopping` 后台任务的会话集合，浏览器半新增 `jobActivity.ts` 轮询这个路由（每 1.5s，可订阅且页面可见时），`runningRoots` / `classifyTasks` / `reduceDone` / `recordRunning` 多收一个忙碌会话集合：有未结束后台任务的根会话（含子 agent / 分叉后代）算运行中，结束组等它结束才入列。补 `tests/jobActivity.spec.ts`、`tests/jobs-route.spec.ts` 与 `tests/tasks.spec.ts` 后台任务用例。**升级后要重启 dsh-web**。
 - **0.6.4** — 分叉会话的未答问题不再上送根会话行：根会话的问题答完后，历史分叉（fork）里残留的未答卡片仍会把合并后的根行钉在「等待回复」（根会话自己 `userQuestions.active` 已空、投影已 settled，可等待组照样显示）。现在 `waitingRoots` 改用 `conversationRootOf`（只沿 subagent 链向上归并），`runningRoots` 仍沿完整 `parentId` 链归并。补 `tests/tasks.spec.ts` 分叉未答卡不落根行、分叉自己的等待只算自己两条用例。
 - **0.6.3** — 分叉（fork）子会话归并到根会话一行：`tasks.ts` 的 `rootOf` 现在沿 `parentId` 归并所有分支（subagent、fork、side），`isTaskbarRoot(list, session)` 只让根会话占行；父会话不在列表里的孤儿分叉仍以自己为根显示（与官方 `flattenLineage` 一致）。子会话的 running / 等待回复（`pendingInteraction` 或 `userQuestions.active`）/ 完成宣布都归到根会话行，8 个同名分叉不再各自占一行。`dismissals.ts` 的根判定同步改为 `isTaskbarRoot(list, summary)`。补 `tests/tasks.spec.ts` 分叉归并用例。
 - **0.6.2** — 等待回复补认 cards 模式的未答提问：`ask_user_question` 的 cards 模式默认不等待、立即返回 pending，不再有 `pendingInteraction`，于是提问后会话直接落进「运行结束」。现在 `waitingRoots` 同时把 `sessions.list` 摘要里 `userQuestions.active` 非空的会话（含子 agent 后代）算作等待回复，并先于运行中/运行结束；回答后投影把该调用移入 `settled`，自动离开等待组。新增 `@deepseek-ai/dsh-user-questions` 类型依赖（仅取 projection 视图类型）。补 `tests/tasks.spec.ts` 分类与 `reduceDone` 用例。

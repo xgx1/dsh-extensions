@@ -11,6 +11,7 @@ import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-s
 import type { SessionId } from '@deepseek-ai/dsh-session'
 // Brings the userQuestions projection entry into SessionProjectionSummaryValues.
 import type {} from '@deepseek-ai/dsh-user-questions/types'
+import { EMPTY_BUSY } from './jobActivity.ts'
 
 /** One task-bar row. */
 export interface TaskRow {
@@ -96,16 +97,18 @@ function conversationRootOf(list: SessionListState, start: SessionSummary): Sess
 
 /**
  * Root conversations that count as running, including work their branch
- * descendants (subagents, forks) are still doing. Reads `byId` because
+ * descendants (subagents, forks) are still doing, and sessions that still own
+ * an unfinished background job. Reads `byId` because
  * subagent rows may be projected into `byId` without appearing in `ids`.
  */
 export function runningRoots(
   list: SessionListState,
   status: SessionStatusSnapshot,
+  busyJobs: ReadonlySet<SessionId> = EMPTY_BUSY,
 ): ReadonlySet<SessionId> {
   const running = new Set<SessionId>()
   for (const row of Object.values(list.byId)) {
-    if ((status.get(row.id)?.running ?? row.running) !== true) continue
+    if ((status.get(row.id)?.running ?? row.running) !== true && !busyJobs.has(row.id)) continue
     const root = rootOf(list, row)
     if (root !== undefined) running.add(root)
   }
@@ -149,11 +152,12 @@ export function classifyTasks(
   list: SessionListState,
   status: SessionStatusSnapshot,
   finished: ReadonlySet<SessionId>,
+  busyJobs: ReadonlySet<SessionId> = EMPTY_BUSY,
 ): TaskGroups {
   const done: TaskRow[] = []
   const running: TaskRow[] = []
   const waiting: TaskRow[] = []
-  const busy = runningRoots(list, status)
+  const busy = runningRoots(list, status, busyJobs)
   const pendingSet = waitingRoots(list, status)
   for (const id of list.ids) {
     const summary = list.byId[id]

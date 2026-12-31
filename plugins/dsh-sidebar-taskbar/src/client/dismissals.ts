@@ -11,6 +11,7 @@
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { EMPTY_BUSY } from './jobActivity.ts'
 import { isTaskbarRoot, runningRoots, waitingRoots } from './tasks.ts'
 
 /** Finished-group state, JSON-shaped so the host can store it. */
@@ -40,6 +41,7 @@ export function recordRunning(
   list: SessionListState,
   status: SessionStatusSnapshot,
   seenRunning: Set<SessionId>,
+  busyJobs: ReadonlySet<SessionId> = EMPTY_BUSY,
 ): void {
   if (list.phase === 'ready') {
     const listedIds = new Set(list.ids)
@@ -50,7 +52,7 @@ export function recordRunning(
       }
     }
   }
-  for (const id of runningRoots(list, status)) {
+  for (const id of runningRoots(list, status, busyJobs)) {
     seenRunning.add(id)
   }
 }
@@ -68,13 +70,14 @@ export function reduceDone(
   list: SessionListState,
   status: SessionStatusSnapshot,
   seenRunning: Set<SessionId> = new Set(),
+  busyJobs: ReadonlySet<SessionId> = EMPTY_BUSY,
 ): DoneState {
   // A list still arriving is empty, not truly empty: folding it would drop
   // persisted rows before the session list hydrates.
   if (list.phase !== 'ready') return state
   const shown = new Set(state.shown)
   const announced = new Set(state.unread)
-  const running = runningRoots(list, status)
+  const running = runningRoots(list, status, busyJobs)
   const waiting = waitingRoots(list, status)
   const listedIds = new Set(list.ids)
   for (const id of [...seenRunning]) {

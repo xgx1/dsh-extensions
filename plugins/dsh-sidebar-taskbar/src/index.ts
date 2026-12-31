@@ -9,6 +9,7 @@ import { DoneStore } from './store.ts'
 
 export const inject = ['webServer']
 export const DONE_PATH = '/plugins/dsh-sidebar-taskbar/done'
+export const JOBS_PATH = '/plugins/dsh-sidebar-taskbar/jobs'
 const MAX_BODY_BYTES = 512 * 1024
 const WARMUP_DELAY_MS = 1500
 const WARMUP_CONCURRENCY = 2
@@ -24,6 +25,18 @@ interface WebServer {
     path: string
     handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
   }): () => void
+}
+
+interface JobEventLike {
+  readonly type: string
+  readonly job?: { readonly id: string; readonly owner?: string; readonly status: string }
+}
+
+/** Structural face of the Host job registry this route reads. */
+interface JobsHost {
+  readonly events: {
+    subscribe(filter: { owners: 'all' }, listener: (event: JobEventLike) => void): () => void
+  }
 }
 
 type HomePath = (...segments: string[]) => string
@@ -52,6 +65,45 @@ export function apply(ctx: Context, config?: TaskbarHostConfig): void {
     ctx.logger.warn('dsh-sidebar-taskbar: dshHomePath or webServer unavailable; persistence route skipped')
     return
   }
+  // Session ids that own at least one running/stopping background job.
+  const busyOwners = new Map<string, Set<string>>()
+  ctx.inject(['jobs'], (jobsCtx) => {
+    const jobs = jobsCtx.get('jobs') as JobsHost | undefined
+    if (jobs === undefined) return
+    jobsCtx.effect(() => jobs.events.subscribe({ owners: 'all' }, (event) => {
+      const job = event.job
+      if (job === undefined || job.owner === undefined) return
+      const live = job.status === 'running' || job.status === 'stopping'
+      const owned = busyOwners.get(job.owner)
+      if (live) {
+        if (owned === undefined) busyOwners.set(job.owner, new Set([job.id]))
+        else owned.add(job.id)
+      } else if (owned !== undefined) {
+        owned.delete(job.id)
+        if (owned.size === 0) busyOwners.delete(job.owner)
+      }
+    }), 'dsh-sidebar-taskbar: track busy jobs')
+  })
+  ctx.effect(() => webServer.register({
+    kind: 'exact',
+    path: JOBS_PATH,
+    handler: (req, res) => {
+      if ((req.method ?? '') !== 'GET') {
+        res.writeHead(405, {
+          allow: 'GET',
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        })
+        res.end(JSON.stringify({ error: 'method not allowed' }))
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      })
+      res.end(JSON.stringify({ sessions: [...busyOwners.keys()] }))
+    },
+  }), 'dsh-sidebar-taskbar: jobs route')
   const store = new DoneStore(home('taskbar.db'), config?.core)
   ctx.effect(() => () => store.close(), 'dsh-sidebar-taskbar: close the done store')
   ctx.inject(['sessionController'], (warmCtx) => {
