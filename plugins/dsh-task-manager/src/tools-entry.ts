@@ -44,8 +44,8 @@ const MANAGER_ALLOWED_INHERITED: Record<ManagerRole, readonly string[]> = {
   // PTC 模式下模型只能直接调用 run_code，task_* 都要经程序里的 tools.<name> 调用；
   // guard 仍会检查程序内的每次嵌套调用，restrict 也禁止把 run_code 放进 deny，
   // 所以 run_code 本身必须放行，否则管理会话一个任务工具都调不到（2026-12-17 修）。
-  global: ['run_code'],
-  project: ['run_code', 'timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply'],
+  global: ['run_code', 'ask_user_question'],
+  project: ['run_code', 'ask_user_question', 'timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply'],
 }
 
 // Baseline execution/shell/terminal/fs/browser tools denied even before root registries settle.

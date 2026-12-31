@@ -17,7 +17,7 @@ use crate::graph;
 use crate::notifier::{CommandRunner, Notifier};
 use crate::store::DeviceStatusRow;
 use crate::models::{
-    AcceptanceGate, AcceptanceState, AnswerSource, AutoDecision, AutonomyConfig, AutonomyLevel,
+    AcceptanceGate, AcceptanceState, AutoDecision, AutonomyConfig, AutonomyLevel,
     ContextInfo, DispatchBundle, EXEC_PRESET, ErrorCode, FeaturePoint, GLOBAL_MANAGER_PRESET,
     GateDecision, GateVerdict, GoalNode, MAX_ACCEPTANCE_ROUNDS, MAX_AUTO_RETRIES,
     MAX_CONCURRENT_PER_PROJECT, MAX_TEST_ROUNDS, MAX_VERDICT_NUDGES, ManagerEntry,
@@ -129,7 +129,7 @@ pub struct CreateTaskInput {
     pub skip_review: Option<bool>,
 }
 
-/// 登记问题时的完整输入（自治自动决策用：安全门、默认值、选项）。
+/// 任务问题卡片：安全门、参考答案与候选项。
 #[derive(Debug, Clone, Default)]
 pub struct QuestionInput {
     pub text: String,
@@ -1044,6 +1044,34 @@ impl TaskManagerEngine {
         }
         self.store.get_task(trimmed)?.ok_or_else(|| {
             OrchestratorError::new(ErrorCode::TaskNotFound, format!("task {trimmed} not found"))
+        })
+    }
+
+    pub(crate) fn pending_answers(&self, task: &TaskRecord, test_action: bool) -> Result<bool> {
+        if task.questions.iter().any(|q| q.blocks() && !(test_action && q.is_test_action())) {
+            return Ok(true);
+        }
+        self.has_blocking_decision(task)
+    }
+
+    fn has_blocking_decision(&self, task: &TaskRecord) -> Result<bool> {
+        let pending = self.store.list_pending_decisions(Some(&task.project), true)?;
+        Ok(pending.iter().any(|d| {
+            (d.blocking || d.risk_level.is_high_risk())
+                && (d.task_id == task.id || task.display_code.as_ref() == Some(&d.task_id))
+        }))
+    }
+
+    pub(crate) fn require_answers(&self, task: &TaskRecord, test_action: bool) -> Result<()> {
+        if self.pending_answers(task, test_action)? {
+            return Err(OrchestratorError::new(ErrorCode::Forbidden, "请先在卡片上回答全部阻塞问题"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn session_ended(&self, sid: &str) -> bool {
+        self.bridge.probe_session(sid.to_string()).await.is_ok_and(|p| {
+            !p.live || matches!(p.status.as_deref(), Some("idle" | "ended" | "stopped" | "completed" | "failed"))
         })
     }
 
@@ -2306,6 +2334,7 @@ impl TaskManagerEngine {
         handoff_note: Option<&str>,
     ) -> Result<StartResult> {
         let task = self.load_task(task_id)?;
+        self.require_answers(&task, false)?;
         let dir_exists = Path::new(&task.directory).is_dir();
         if !force_new_session
             && dir_exists
@@ -2566,10 +2595,7 @@ impl TaskManagerEngine {
         .await
     }
 
-    /// 登记问题；按自治等级与安全门自动决策：
-    /// - 安全门（不可逆/数据删除/凭据/生产/对外/金钱/系统）：永不自动答复，标 needsAttention 等人工。
-    /// - 显式默认（recommendation > defaultAnswer > options[isDefault]）：L2+ 立即 auto 答复；L1 排期 timeout-default。
-    /// - 无显式默认：L2+ 采用保守默认并记假设；L1 排期超时默认；L0 只登记等人工。
+    /// 只登记卡片；推荐和默认选项仅供用户手动选择。
     pub async fn add_question_full(
         &self,
         task_id: &str,
@@ -2591,13 +2617,12 @@ impl TaskManagerEngine {
         let autonomy = self.autonomy();
         let now = now_ms();
         let safety = autonomy.safety_category(input.safety.as_deref(), trimmed);
-        let _task_guard = self.task_locks.lock(task_id).await;
-        let task = self.load_task(task_id)?;
-        let mut question = TaskQuestion {
+        let _task_guard = self.task_locks.lock(task_id.trim()).await;
+        let question = TaskQuestion {
             id: format!("q-{}", short_task_id(&uuid::Uuid::new_v4().to_string())),
             text: trimmed.to_string(),
             recommendation: rec,
-            blocking: input.blocking,
+            blocking: input.blocking || safety.is_some(),
             at: now,
             answer: None,
             safety: safety.clone(),
@@ -2608,144 +2633,31 @@ impl TaskManagerEngine {
             options: input.options,
             deadline_at: None,
         };
-        let mut decision: Option<AutoDecision> = None;
-        let mut assumption: Option<String> = None;
-        if let Some(cat) = safety.as_deref() {
-            decision = Some(
+        let updated = self.store.mutate_task(task_id.trim(), |t| {
+            if let Some(cat) = &safety {
+                t.mark_attention(format!("安全门（{cat}）：{trimmed}"));
+            }
+            if question.blocking && !t.locked_done && t.status != Status::Paused {
+                t.status = Status::Waiting;
+                t.pause_reason = Some(trimmed.to_string());
+            }
+            t.questions.push(question.clone());
+            Ok(())
+        })?;
+        if let Some(cat) = safety {
+            self.record_decision(
                 AutoDecision::autonomy(
                     "question-safety-gate",
                     "system",
                     format!("问题 {} 命中安全门（{cat}），等待人工确认：{trimmed}", question.id),
                     now,
                 )
-                .for_project(task.project.clone())
-                .for_task(task.id.clone()),
+                .for_project(updated.project.clone())
+                .for_task(updated.id.clone()),
             );
-        } else if let Some(explicit) = question.explicit_default().map(str::to_string) {
-            let source = if question
-                .recommendation
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-            {
-                AnswerSource::Recommendation
-            } else {
-                AnswerSource::Default
-            };
-            if autonomy.level.auto_defaults() {
-                question.answer = Some(QuestionAnswer::auto(explicit.clone(), now, source));
-                assumption = Some(format!("问题「{trimmed}」按{}({})自动采用：{explicit}", if source == AnswerSource::Recommendation { "推荐" } else { "默认" }, source.as_str()));
-                decision = Some(
-                    AutoDecision::autonomy(
-                        "question-auto-answer",
-                        source.as_str(),
-                        format!("问题 {} 自动采用显式默认：{explicit}", question.id),
-                        now,
-                    )
-                    .for_project(task.project.clone())
-                    .for_task(task.id.clone()),
-                );
-            } else if autonomy.level.accepts_timeout_defaults() {
-                let deadline = now + autonomy.question_grace_ms.max(0);
-                question.deadline_at = Some(deadline);
-                decision = Some(
-                    AutoDecision::autonomy(
-                        "question-default-scheduled",
-                        "timeout-default",
-                        format!("问题 {} 将在 {deadline} 超时后按默认执行：{explicit}", question.id),
-                        now,
-                    )
-                    .for_project(task.project.clone())
-                    .for_task(task.id.clone()),
-                );
-            }
-        } else if autonomy.level.auto_defaults() {
-            let fallback = "按最保守的最小改动方案继续，不改动现有数据与配置".to_string();
-            question.answer = Some(QuestionAnswer::auto(fallback.clone(), now, AnswerSource::Default));
-            assumption = Some(format!("问题「{trimmed}」无显式默认，按保守默认自动推进：{fallback}"));
-            decision = Some(
-                AutoDecision::autonomy(
-                    "question-auto-answer",
-                    "default",
-                    format!("问题 {} 无显式默认，采用保守默认：{fallback}", question.id),
-                    now,
-                )
-                .for_project(task.project.clone())
-                .for_task(task.id.clone()),
-            );
-        } else if autonomy.level.accepts_timeout_defaults() {
-            let deadline = now + autonomy.question_grace_ms.max(0);
-            question.deadline_at = Some(deadline);
-            decision = Some(
-                AutoDecision::autonomy(
-                    "question-default-scheduled",
-                    "timeout-default",
-                    format!("问题 {} 无显式默认，将在 {deadline} 超时后按保守默认执行", question.id),
-                    now,
-                )
-                .for_project(task.project.clone())
-                .for_task(task.id.clone()),
-            );
-        }
-        let open = question.answer.is_none();
-        let qid = question.id.clone();
-        let q_clone = question.clone();
-        let blocking = question.blocking;
-        let safety_cat = safety.clone();
-        let updated = self.store.mutate_task(task_id.trim(), |t| {
-            t.questions.push(q_clone);
-            if let Some(note) = assumption {
-                t.push_assumption(note);
-            }
-            if let Some(cat) = safety_cat.as_deref() {
-                t.mark_attention(format!("安全门（{cat}）：{trimmed}"));
-            }
-            if open {
-                t.status = Status::Waiting;
-                if blocking {
-                    t.pause_reason = Some(trimmed.to_string());
-                }
-            }
-            Ok(())
-        })?;
-        if let Some(d) = decision {
-            self.record_decision(d);
-        }
-        let final_q = updated
-            .questions
-            .iter()
-            .find(|q| q.id == qid)
-            .cloned()
-            .unwrap_or(question);
-        if let Some(ans) = final_q.answer.as_ref()
-            && ans.source.is_auto()
-        {
-            let brief = briefs::auto_answer_brief(&updated, &final_q, ans);
-            for target in [
-                updated.exec_session_id.as_deref(),
-                updated.project_session_id.as_deref(),
-                updated.global_session_id.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if self
-                    .bridge
-                    .deliver_message(DeliverMessageRequest {
-                        session_id: target.to_string(),
-                        text: brief.clone(),
-                        source: MessageSourceKind::TaskManager,
-                        attachments: Vec::new(),
-                    })
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-            }
         }
         let _ = self.notify_tick().await;
-        Ok((updated, final_q))
+        Ok((updated, question))
     }
 
     pub async fn answer_question(
@@ -2753,18 +2665,6 @@ impl TaskManagerEngine {
         task_id: &str,
         question_id: &str,
         text: &str,
-    ) -> Result<AnswerResult> {
-        self.answer_question_with_source(task_id, question_id, text, AnswerSource::User)
-            .await
-    }
-
-    /// 答复问题：`source` 区分人工答复与超时/自动默认（后者写审计并允许人工覆盖）。
-    async fn answer_question_with_source(
-        &self,
-        task_id: &str,
-        question_id: &str,
-        text: &str,
-        source: AnswerSource,
     ) -> Result<AnswerResult> {
         let qid = question_id.trim();
         let answer_text = text.trim();
@@ -2774,185 +2674,116 @@ impl TaskManagerEngine {
                 "questionId and answer text are required",
             ));
         }
-        let (updated, delivered, reopened_from_done) = {
-            let _task_guard = self.task_locks.lock(task_id).await;
-            let mut answered_question: Option<TaskQuestion> = None;
-            let mut reopened_from_done = false;
-            let mut overrode_auto = false;
-            let updated = self.store.mutate_task(task_id.trim(), |t| {
-                let q = t
-                    .questions
-                    .iter_mut()
-                    .find(|q| q.id == qid)
-                    .ok_or_else(|| {
-                        OrchestratorError::new(
-                            ErrorCode::QuestionNotFound,
-                            format!("question {qid} not found"),
-                        )
-                    })?;
-                // 自动决策的答案可被用户覆盖（记下被覆盖来源）；真人答案不可重复作答。
-                let overridden = q.answer.as_ref().map(|a| a.source);
-                match overridden {
-                    Some(src) if src.is_auto() && !source.is_auto() => {
-                        overrode_auto = true;
-                        q.answer = Some(QuestionAnswer {
-                            text: answer_text.to_string(),
-                            at: now_ms(),
-                            source,
-                            overridden_from: Some(src),
-                        });
-                    }
-                    Some(_) => {
-                        return Err(OrchestratorError::new(
-                            ErrorCode::AlreadyAnswered,
-                            format!("question {qid} is already answered"),
-                        ));
-                    }
-                    None => {
-                        q.answer = Some(QuestionAnswer {
-                            text: answer_text.to_string(),
-                            at: now_ms(),
-                            source,
-                            overridden_from: None,
-                        });
-                    }
-                }
-                let answered_safety = q.safety.is_some();
-                answered_question = Some(q.clone());
-                if answered_safety {
-                    t.clear_attention();
-                }
-                let was_done = t.status == Status::Done;
-                if !t.has_open_questions() {
-                    if t.exec_session_id.is_some() {
-                        if matches!(
-                            t.status,
-                            Status::Waiting
-                                | Status::Done
-                                | Status::Failed
-                                | Status::Paused
-                                | Status::Queued
-                        ) {
-                            t.status = Status::Running;
-                            t.clear_pause();
-                            t.test_nudge_count = 0;
-                            t.acknowledged = false;
-                            t.title = strip_done_title_suffix(&t.title);
-                            reopened_from_done = was_done;
-                        }
-                    } else if t.status == Status::Waiting {
-                        t.clear_pause();
-                        t.status = Status::Queued;
-                        t.title = strip_done_title_suffix(&t.title);
-                    }
-                } else if was_done {
-                    t.status = Status::Waiting;
-                    t.acknowledged = false;
-                    t.title = strip_done_title_suffix(&t.title);
-                    reopened_from_done = true;
-                }
-                Ok(())
+        let tid = task_id.trim();
+        let guard = self.task_locks.lock(tid).await;
+        // mutate_task holds the SQLite connection lock, so read decisions before entering it.
+        let decision_blocks = self.has_blocking_decision(&self.load_task(tid)?)?;
+        let mut reopened = false;
+        let updated = self.store.mutate_task(tid, |t| {
+            let q = t.questions.iter_mut().find(|q| q.id == qid).ok_or_else(|| {
+                OrchestratorError::new(ErrorCode::QuestionNotFound, format!("question {qid} not found"))
             })?;
-
-            if updated.status == Status::Running || reopened_from_done {
-                self.clear_sidebar_shown(updated.exec_session_id.as_deref());
-            }
-
-            let Some(answered) = answered_question.as_ref() else {
-                return Err(OrchestratorError::new(
-                    ErrorCode::InternalError,
-                    "answered question missing after mutation",
-                ));
-            };
-            if overrode_auto {
-                self.record_decision(
-                    AutoDecision::autonomy(
-                        "question-user-override",
-                        "user",
-                        format!("用户覆盖问题 {} 的自动答案：{answer_text}", answered.id),
-                        now_ms(),
-                    )
-                    .for_project(updated.project.clone())
-                    .for_task(updated.id.clone()),
-                );
-            } else if source.is_auto() {
-                self.record_decision(
-                    AutoDecision::autonomy(
-                        "question-timeout-default",
-                        source.as_str(),
-                        format!("问题 {} 超时按默认答复：{answer_text}", answered.id),
-                        now_ms(),
-                    )
-                    .for_project(updated.project.clone())
-                    .for_task(updated.id.clone()),
-                );
-            }
-            let brief = if source.is_auto() {
-                match answered.answer.as_ref() {
-                    Some(ans) => briefs::auto_answer_brief(&updated, answered, ans),
-                    None => briefs::question_answer_brief(&updated, answered, answer_text),
+            let mut answer = QuestionAnswer::user(answer_text, now_ms());
+            if let Some(prev) = &q.answer {
+                if !prev.source.is_auto() {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::AlreadyAnswered, format!("question {qid} is already answered"),
+                    ));
                 }
-            } else {
-                briefs::question_answer_brief(&updated, answered, answer_text)
-            };
-            let mut final_updated = updated.clone();
-            let mut delivered = "none".to_string();
-            let mut switched_test_session = false;
-            if let Ok(Some(switched)) = self
-                .switch_test_session_if_quota_locked(&updated, "人工回复配额切换", Some(&brief))
-                .await
+                answer.overridden_from = Some(prev.source);
+            }
+            let was_blocking = q.blocks();
+            let safety = q.safety.is_some();
+            q.answer = Some(answer);
+            if safety && !t.questions.iter().any(|q| q.safety.is_some() && q.blocks()) {
+                t.clear_attention();
+            }
+            if t.locked_done || decision_blocks || t.has_open_blocking_questions() {
+                return Ok(());
+            }
+            reopened = t.status == Status::Done || (was_blocking && t.phase == TaskPhase::Done);
+            if matches!(t.status, Status::Waiting | Status::Done | Status::Failed)
+                || (was_blocking && t.status == Status::Paused && t.pause_source != Some(PauseSource::User))
             {
-                final_updated = switched;
-                delivered = "new-session".to_string();
-                switched_test_session = true;
-            }
-            if !switched_test_session {
-                let primary_sid = if updated.phase == TaskPhase::Testing {
-                    updated
-                        .test_session_id
-                        .as_deref()
-                        .or(updated.exec_session_id.as_deref())
-                } else {
-                    updated.exec_session_id.as_deref()
-                };
-                let targets = [
-                    primary_sid,
-                    updated.exec_session_id.as_deref(),
-                    updated.project_session_id.as_deref(),
-                    updated.global_session_id.as_deref(),
-                ];
-                for target in targets.into_iter().flatten() {
-                    if let Ok(resp) = self
-                        .bridge
-                        .deliver_message(DeliverMessageRequest {
-                            session_id: target.to_string(),
-                            text: brief.clone(),
-                            source: if source.is_auto() {
-                                MessageSourceKind::TaskManager
-                            } else {
-                                MessageSourceKind::User
-                            },
-                            attachments: Vec::new(),
-                        })
-                        .await
-                    {
-                        delivered = resp.transport.as_str().to_string();
-                        break;
+                t.clear_pause();
+                t.test_nudge_count = 0;
+                t.acknowledged = false;
+                t.title = strip_done_title_suffix(&t.title);
+                if t.exec_session_id.is_some() || reopened {
+                    t.status = Status::Running;
+                    t.workflow_stage = Some(crate::models::TaskWorkflowStage::Running);
+                    if reopened {
+                        t.phase = TaskPhase::Dev;
                     }
+                } else {
+                    t.status = Status::Queued;
                 }
             }
-            (final_updated, delivered, reopened_from_done)
-        };
-
-        if reopened_from_done && let Some(gid) = updated.goal_id.as_deref() {
+            Ok(())
+        })?;
+        let answered = updated.questions.iter().find(|q| q.id == qid).ok_or_else(|| {
+            OrchestratorError::new(ErrorCode::InternalError, "answered question missing after mutation")
+        })?;
+        if answered.answer.as_ref().is_some_and(|a| a.overridden_from.is_some()) {
+            self.record_decision(
+                AutoDecision::autonomy(
+                    "question-user-override", "user",
+                    format!("用户覆盖问题 {qid} 的自动答案：{answer_text}"), now_ms(),
+                )
+                .for_project(updated.project.clone())
+                .for_task(updated.id.clone()),
+            );
+        }
+        let mut result = AnswerResult { task: updated.clone(), delivered: "none".into() };
+        if updated.status == Status::Running && !updated.locked_done && !self.pending_answers(&updated, false)? {
+            self.clear_sidebar_shown(updated.exec_session_id.as_deref());
+            let brief = briefs::question_answer_brief(&updated, answered, answer_text);
+            match self.deliver_answer_locked(&updated, &brief, reopened).await {
+                Ok(sent) => result = sent,
+                Err(err) => {
+                    result.task = self.store.mutate_task(tid, |t| {
+                        t.mark_attention(format!("回答已保存，但续做失败，请重试：{err}"));
+                        t.status = Status::Failed;
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        drop(guard);
+        if reopened && let Some(gid) = updated.goal_id.as_deref() {
             self.clear_goal_acceptance(&updated.project, gid).await;
         }
-
         let _ = self.notify_tick().await;
-        Ok(AnswerResult {
-            task: updated,
-            delivered,
-        })
+        Ok(result)
+    }
+
+    async fn deliver_answer_locked(
+        &self, task: &TaskRecord, brief: &str, reopened: bool,
+    ) -> Result<AnswerResult> {
+        if let Some(switched) = self
+            .switch_test_session_if_quota_locked(task, "人工回复配额切换", Some(brief)).await?
+        {
+            return Ok(AnswerResult { task: switched, delivered: "new-session".into() });
+        }
+        let testing = task.phase == TaskPhase::Testing;
+        let sid = if testing { &task.test_session_id } else { &task.exec_session_id };
+        if !reopened && let Some(sid) = sid && !self.session_ended(sid).await
+            && let Ok(resp) = self.bridge.deliver_message(DeliverMessageRequest {
+                session_id: sid.clone(), text: brief.into(), source: MessageSourceKind::User,
+                attachments: Vec::new(),
+            }).await
+        {
+            return Ok(AnswerResult { task: task.clone(), delivered: resp.transport.as_str().into() });
+        }
+        let task = if testing {
+            self.launch_or_wake_test_session_inner_locked(
+                &task.id, task.report.as_ref(), task.pending_acceptance_feedback.as_deref(),
+                true, None, Some(brief),
+            ).await?
+        } else {
+            self.start_execution_inner_locked(&task.id, None, true, None, Some(brief)).await?.task
+        };
+        Ok(AnswerResult { task, delivered: "new-session".into() })
     }
 
     /// Launch (first time) or wake (subsequent rounds) the per-task independent Test Session.
@@ -3210,6 +3041,7 @@ impl TaskManagerEngine {
         let (updated, post, summary) = {
             let _task_guard = self.task_locks.lock(tid).await;
             let existing = self.load_task(tid)?;
+            self.require_answers(&existing, false)?;
             let is_test_caller = caller.is_some() && existing.test_session_id.as_deref() == caller;
 
             if is_test_caller {
@@ -3545,6 +3377,9 @@ impl TaskManagerEngine {
             ));
         }
         let _task_guard = self.task_locks.lock(tid).await;
+        if matches!(action.trim(), "done" | "continue_test" | "skip_test" | "resume" | "retry" | "rework") {
+            self.require_answers(&self.load_task(tid)?, matches!(action.trim(), "continue_test" | "skip_test"))?;
+        }
         let result = match action.trim() {
             "acknowledge" => {
                 let updated = self.store.mutate_task(tid, |t| {
@@ -3586,15 +3421,8 @@ impl TaskManagerEngine {
                     t.test_round = t.test_round.saturating_sub(1);
                     t.test_nudge_count = 0;
                     t.clear_pause();
-                    for q in &mut t.questions {
-                        if q.blocking && q.answer.is_none() {
-                            q.answer = Some(QuestionAnswer {
-                                text: "用户操作：继续再跑 1 轮开发↔测试".into(),
-                                at: now_ms(),
-                source: AnswerSource::User,
-                overridden_from: None,
-            });
-                        }
+                    for q in t.questions.iter_mut().filter(|q| q.blocks() && q.is_test_action()) {
+                        q.answer = Some(QuestionAnswer::user("用户操作：继续再跑 1 轮开发↔测试", now_ms()));
                     }
                     Ok(())
                 })?;
@@ -3632,15 +3460,8 @@ impl TaskManagerEngine {
                     t.clear_pause();
                     t.acknowledged = false;
                     t.test_nudge_count = 0;
-                    for q in &mut t.questions {
-                        if q.blocking && q.answer.is_none() {
-                            q.answer = Some(QuestionAnswer {
-                                text: "用户操作：跳过测试直接放行".into(),
-                                at: now_ms(),
-                source: AnswerSource::User,
-                overridden_from: None,
-            });
-                        }
+                    for q in t.questions.iter_mut().filter(|q| q.blocks() && q.is_test_action()) {
+                        q.answer = Some(QuestionAnswer::user("用户操作：跳过测试直接放行", now_ms()));
                     }
                     Ok(())
                 })?;
@@ -7097,9 +6918,10 @@ impl TaskManagerEngine {
                     rec.status = Status::Done;
                     rec.clear_pause();
                     for q in &mut rec.questions {
-                        if q.answer.is_none()
+                        if q.blocks() && q.safety.is_none() && !q.id.starts_with("q-")
                             && (q.text.starts_with("[验收外环熔断]")
-                                || q.text.starts_with("[验收会话无结论]"))
+                                || q.text.starts_with("[验收会话无结论]")
+                                || q.text.starts_with("[验收会话未提交裁决]"))
                         {
                             q.answer = Some(QuestionAnswer::user(note.to_string(), now_ms()));
                         }
@@ -7291,38 +7113,6 @@ impl TaskManagerEngine {
         let now = now_ms();
         let autonomy = self.autonomy();
 
-        // 自动决策扫描（L1 超时默认 / L2+ 自动验收接受 / 复议窗口到期审计）。
-        if autonomy.level.accepts_timeout_defaults() {
-            let due: Vec<(String, String, String)> = self
-                .store
-                .list_tasks()
-                .unwrap_or_default()
-                .into_iter()
-                .flat_map(|t| {
-                    t.questions
-                        .iter()
-                        .filter(|q| {
-                            q.answer.is_none()
-                                && q.safety.is_none()
-                                && q.deadline_at.is_some_and(|d| d <= now)
-                        })
-                        .map(|q| {
-                            let answer = q
-                                .explicit_default()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| "按最保守的最小改动方案继续，不改动现有数据与配置".to_string());
-                            (t.id.clone(), q.id.clone(), answer)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .take(max_scan)
-                .collect();
-            for (tid, qid, answer) in due {
-                let _ = self
-                    .answer_question_with_source(&tid, &qid, &answer, AnswerSource::TimeoutDefault)
-                    .await;
-            }
-        }
         // L1 草稿目标定时自动定型；L2+ 已在 sync 中立即定型。
         if autonomy.level == AutonomyLevel::L1 {
             let graphs = self.store.list_graphs().unwrap_or_default();
@@ -8597,7 +8387,7 @@ impl TaskManagerEngine {
             return false;
         }
         matches!(task.status, Status::Done | Status::Failed | Status::Queued)
-            || (task.status == Status::Waiting && !task.has_open_questions())
+            || (task.status == Status::Waiting && !task.has_open_blocking_questions())
     }
 
     fn reopen_tasks_for_active_session(&self, session_id: &str, turn_started_at: i64) {
@@ -8661,7 +8451,7 @@ impl TaskManagerEngine {
                 rec.push_report(reply);
                 rec.acknowledged = false;
                 rec.title = strip_done_title_suffix(&rec.title);
-                if had_prior_report && rec.skip_test && !rec.has_open_questions() {
+                if had_prior_report && rec.skip_test && !rec.has_open_blocking_questions() {
                     rec.status = Status::Done;
                     rec.phase = TaskPhase::Done;
                     rec.clear_pause();
@@ -8828,7 +8618,7 @@ async fn move_inbox_file(src: &Path, dest_dir: &Path, file_name: &str) {
 mod tests {
     use super::*;
     use crate::bridge::{BoxFuture, DeliverMessageResponse, ProbeSessionResponse};
-    use crate::models::{FileAttachmentRef, ImageAttachmentRef};
+    use crate::models::{AnswerSource, FileAttachmentRef, ImageAttachmentRef};
     use crate::workspaces::RawWorkspace;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10327,7 +10117,10 @@ mod tests {
             .add_question(&tid, "用哪种格式？", Some("JSON"), false)
             .await
             .unwrap();
-        assert_eq!(waiting.status, Status::Waiting);
+        assert_eq!(waiting.status, Status::Running);
+        bridge.probe_map.lock().unwrap().insert(started.session_id.clone(), ProbeSessionResponse {
+            live: true, status: Some("running".into()), last_activity_ms: None,
+        });
         assert_eq!(
             waiting.exec_session_id.as_deref(),
             Some(started.session_id.as_str())
@@ -10553,6 +10346,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_blockers_stay_paused_after_either_partial_answer() {
+        use crate::v3_engine::{CreatePendingDecisionInput, ResolveDecisionItem};
+
+        for question_first in [false, true] {
+            let (tmp, _bridge, engine) = make_engine();
+            let task = engine.create_task(mk_input(&tmp.path().to_string_lossy(), "混合阻塞", true), None)
+                .await.unwrap();
+            let (_, q) = engine.add_question(&task.id, "格式？", None, true).await.unwrap();
+            let decision = engine.record_pending_decision(CreatePendingDecisionInput {
+                project: task.project.clone(),
+                task_id: task.id.clone(),
+                question: "语言？".into(),
+                purpose: "确定输出语言".into(),
+                recommended_default: "中文".into(),
+                risk_level: None,
+                blocking: true,
+            }).await.unwrap();
+            let answer = || engine.answer_question(&task.id, &q.id, "JSON");
+            let resolve = || engine.resolve_pending_decisions(vec![ResolveDecisionItem {
+                id: decision.id.clone(), user_answer: Some("中文".into()), confirm_default: false, dismiss: false,
+            }]);
+            if question_first {
+                assert_eq!(answer().await.unwrap().delivered, "none");
+            } else {
+                resolve().await.unwrap();
+            }
+            let partial = engine.load_task(&task.id).unwrap();
+            assert_eq!(partial.status, Status::Paused, "question_first={question_first}");
+            assert!(engine.update_status(&task.id, "resume", None).await.is_err());
+            if question_first {
+                resolve().await.unwrap();
+                engine.update_status(&task.id, "resume", None).await.unwrap();
+            } else {
+                answer().await.unwrap();
+            }
+            assert_eq!(engine.load_task(&task.id).unwrap().status, Status::Running);
+        }
+    }
+
+    #[tokio::test]
     async fn multi_question_restores_queued_without_exec_and_start_now_rolls_back() {
         let (tmp, _bridge, engine) = make_engine();
         force_autonomy_l0(&engine);
@@ -10607,13 +10440,18 @@ mod tests {
             .await
             .unwrap();
         let (_, q1) = engine
-            .add_question(&task.id, "问题1", None, false)
+            .add_question(&task.id, "问题1", None, true)
             .await
             .unwrap();
         let (_, q2) = engine
-            .add_question(&task.id, "问题2", None, false)
+            .add_question(&task.id, "问题2", None, true)
             .await
             .unwrap();
+        engine.add_question(&task.id, "以后再答", None, false).await.unwrap();
+        assert!(engine.answer_question(&task.id, &q1.id, " ").await.is_err());
+        assert!(engine.update_status(&task.id, "skip_test", None).await.is_err());
+        assert!(engine.start_execution(&task.id, None).await.is_err());
+        assert!(engine.submit_report(&task.id, Status::Done, "完成", None, None, None).await.is_err());
         let a1 = engine
             .answer_question(&task.id, &q1.id, "答1")
             .await
@@ -10892,6 +10730,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ans.task.status, Status::Running);
+        assert_eq!(ans.delivered, "new-session");
+        let new_sid = ans.task.exec_session_id.as_deref().unwrap();
+        assert_ne!(exec_sid, new_sid);
+        let exec_sid = new_sid.to_string();
         assert!(!ans.task.acknowledged);
         assert!(
             engine
@@ -13212,7 +13054,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn autonomy_l2_auto_answers_with_default_and_user_can_override() {
+    async fn autonomy_l2_questions_stay_open_and_legacy_answers_allow_override() {
         let (tmp, _bridge, engine) = make_engine();
         let proj = tmp.path().join("auto-answer-proj");
         std::fs::create_dir_all(&proj).unwrap();
@@ -13224,14 +13066,16 @@ mod tests {
             .add_question(&t.id, "用哪种格式？", Some("JSON"), false)
             .await
             .unwrap();
-        let ans = q.answer.clone().expect("L2 应立即采用推荐默认");
-        assert_eq!(ans.source, AnswerSource::Recommendation);
-        assert_eq!(ans.text, "JSON");
-        assert_ne!(task.status, Status::Waiting);
-        assert!(engine.list_decisions(20).unwrap().iter().any(|d| {
-            d.action == "question-auto-answer" && d.task_id.as_deref() == Some(t.id.as_str())
-        }));
-        // 用户可覆盖自动答案并留审计；再次人工答复不可重复。
+        assert!(q.answer.is_none());
+        assert!(q.deadline_at.is_none());
+        assert_eq!(task.status, Status::Queued);
+        // Simulate a legacy auto-answer persisted before the switch to human-only cards.
+        engine.store.mutate_task(&t.id, |rec| {
+            rec.questions[0].answer = Some(QuestionAnswer::auto(
+                "JSON", now_ms(), AnswerSource::Recommendation,
+            ));
+            Ok(())
+        }).unwrap();
         let res = engine.answer_question(&t.id, &q.id, "改用 YAML").await.unwrap();
         let answered = res
             .task
@@ -13265,6 +13109,7 @@ mod tests {
             .await
             .unwrap();
         assert!(q.answer.is_none(), "安全门永不自动答复");
+        assert!(q.blocking);
         assert_eq!(q.safety.as_deref(), Some("data-loss"));
         assert_eq!(task.status, Status::Waiting);
         assert!(task.needs_attention);
@@ -13287,7 +13132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn autonomy_l1_question_timeout_default_answers_on_reconcile() {
+    async fn autonomy_l1_reconcile_ignores_legacy_question_deadlines() {
         let (tmp, _bridge, engine) = make_engine();
         set_autonomy(&engine, |a| {
             a.level = AutonomyLevel::L1;
@@ -13304,24 +13149,14 @@ mod tests {
             .await
             .unwrap();
         assert!(q.answer.is_none());
-        assert!(q.deadline_at.is_some());
-        assert_eq!(task.status, Status::Waiting);
+        assert!(q.deadline_at.is_none());
+        assert_eq!(task.status, Status::Queued);
+        engine.store.mutate_task(&t.id, |rec| {
+            rec.questions[0].deadline_at = Some(1);
+            Ok(())
+        }).unwrap();
         engine.reconcile(Some(0), None).await.unwrap();
-        let fresh = engine.load_task(&t.id).unwrap();
-        let answered = fresh
-            .questions
-            .iter()
-            .find(|x| x.id == q.id)
-            .unwrap()
-            .answer
-            .clone()
-            .unwrap();
-        assert_eq!(answered.source, AnswerSource::TimeoutDefault);
-        assert_eq!(answered.text, "JSON");
-        assert_eq!(fresh.status, Status::Queued);
-        let decisions = engine.list_decisions(50).unwrap();
-        assert!(decisions.iter().any(|d| d.action == "question-timeout-default" && d.source == "timeout-default"));
-        assert!(decisions.iter().any(|d| d.action == "question-default-scheduled"));
+        assert!(engine.load_task(&t.id).unwrap().questions[0].answer.is_none());
     }
 
     #[tokio::test]

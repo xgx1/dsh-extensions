@@ -309,12 +309,14 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
                 "name": "task_question",
                 "role": "exec",
                 "callerSessionId": exec_sid,
-                "args": { "taskId": tid, "text": "是否开启严格校验？" }
+                "args": { "taskId": tid, "blocking": true, "text": "是否开启严格校验？" }
             }),
         )
         .await
         .unwrap();
     let qid = q_res["data"]["questionId"].as_str().unwrap().to_string();
+    let query = json!({ "taskId": tid, "questionId": qid });
+    assert!(h.call("task.question_answer", query.clone()).await.unwrap().is_null());
 
     let r_ans = h
         .call(
@@ -332,6 +334,7 @@ async fn e2e_ping_tools_http_bidirectional_resume_and_clean_eof() {
     let ans_body: Value = serde_json::from_str(r_ans["body"].as_str().unwrap()).unwrap();
     assert_eq!(ans_body["delivered"], "live");
     assert_eq!(ans_body["task"]["status"], "running");
+    assert_eq!(h.call("task.question_answer", query).await.unwrap()["text"], "开启");
 
     // Dev reports done -> directly Done + WaitingAiAcceptance (no per-card test or stage gate)
     let rep = h

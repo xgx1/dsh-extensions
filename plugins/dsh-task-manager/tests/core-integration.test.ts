@@ -170,7 +170,7 @@ describe.skipIf(CORE_BIN === undefined)('Rust core v0.8.0 E2E (real binary over 
 
     const resolved = await client.call<HttpResponse>('http.handle', {
       method: 'POST', path: '/plugins/dsh-task-manager/decisions', query: '', contentType: 'application/json',
-      body: JSON.stringify({ items: [{ id: pd.id, confirmDefault: true }] }),
+      body: JSON.stringify({ items: [{ id: pd.id, userAnswer: 'yes' }] }),
       bodyTooLarge: false,
     })
     expect(resolved.status).toBe(200)

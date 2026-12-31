@@ -1308,7 +1308,7 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                             <span className={autoAnswered ? 'dsh-taskm-pill is-await-accept' : 'dsh-taskm-pill'} data-answer-source-pill={source ?? 'user'}>
                               {answerSourceLabel(t, source)}
                             </span>
-                          ) : q.blocking ? (
+                          ) : q.blocking || q.safety ? (
                             <span className="dsh-taskm-pill is-warn" data-awaiting-human="true">{t('pendingHumanTag')}</span>
                           ) : null}
                           {q.answer?.overriddenFrom ? (
@@ -1348,7 +1348,11 @@ export function TaskPanel({ localeId = 'zh', onOpenSession, openUrlMenu }: TaskP
                           </>
                         ) : (
                           <div className="dsh-taskm-q-reply">
-                            <input className="dsh-taskm-input" data-reply-input={q.id} value={replyDrafts[q.id] ?? ''} placeholder={t('replyPlaceholder')} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
+                            {q.options?.filter((o) => o.label.trim()).map(({ label }, i) => (
+                              <button type="button" className="dsh-taskm-btn" key={i} data-reply-option={label} disabled={busyAction !== null}
+                                onClick={() => setReplyDrafts((prev) => ({ ...prev, [q.id]: label }))}>{label}</button>
+                            ))}
+                            <input className="dsh-taskm-input" aria-label={q.text} data-reply-input={q.id} value={replyDrafts[q.id] ?? ''} placeholder={t('replyPlaceholder')} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
                             <button type="button" className="dsh-taskm-btn dsh-taskm-btn-primary" data-reply-submit={q.id} disabled={busyAction !== null || (replyDrafts[q.id] ?? '').trim() === ''} onClick={() => { void handleAnswer(selectedTask.id, q.id, replyDrafts[q.id] ?? '') }}>{t('sendReply')}</button>
                             {defaultAns ? (
                               <button type="button" className="dsh-taskm-btn" data-accept-recommendation={q.id} disabled={busyAction !== null} onClick={() => { void handleAnswer(selectedTask.id, q.id, defaultAns) }}>{t('acceptRec')}</button>

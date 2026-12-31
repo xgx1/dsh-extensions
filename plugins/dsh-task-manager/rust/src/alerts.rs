@@ -455,7 +455,7 @@ fn derive_task_alerts(input: &AlertInput<'_>, out: &mut Vec<DerivedAlert>) {
             let q = t
                 .questions
                 .iter()
-                .filter(|q| q.answer.is_none() && q.blocking)
+                .filter(|q| q.blocks())
                 .min_by_key(|q| q.at);
             let qid = q.map(|q| q.id.clone()).unwrap_or_else(|| "?".into());
             let qtext = q.map(|q| q.text.clone()).unwrap_or_default();

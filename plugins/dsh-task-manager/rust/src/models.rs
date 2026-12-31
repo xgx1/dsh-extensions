@@ -165,7 +165,7 @@ impl ToolRole {
 pub struct QuestionAnswer {
     pub text: String,
     pub at: i64,
-    /// 答案来源：用户亲自回答，或系统按自治策略自动决策（可事后覆盖）。
+    /// 新答复只来自用户；保留旧版自动来源供审计和人工覆盖。
     #[serde(default)]
     pub source: AnswerSource,
     /// 用户覆盖自动答案时，记录被覆盖的原来源。
@@ -183,6 +183,7 @@ impl QuestionAnswer {
         }
     }
 
+    #[cfg(test)]
     pub fn auto(text: impl Into<String>, at: i64, source: AnswerSource) -> Self {
         Self {
             text: text.into(),
@@ -199,11 +200,11 @@ impl QuestionAnswer {
 pub enum AnswerSource {
     #[default]
     User,
-    /// 有 recommendation 时按推荐自动答复。
+    /// 历史推荐答案。
     Recommendation,
-    /// 有 defaultAnswer / options 默认项 / 最保守默认时自动答复。
+    /// 历史默认答案。
     Default,
-    /// 等待超时（questionGraceMs 或验收复议窗口）后按默认执行。
+    /// 历史超时答案。
     TimeoutDefault,
 }
 
@@ -222,7 +223,7 @@ impl AnswerSource {
     }
 }
 
-/// 问题的一个候选选项；`is_default` 标记默认项（供自动决策按默认答复）。
+/// 候选选项；is_default 仅供用户选择。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionOption {
@@ -246,18 +247,27 @@ pub struct TaskQuestion {
     /// 安全门类别（不可逆/数据删除/凭据/生产/对外/金钱/系统）：命中即永不自动答复，等人工。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safety: Option<String>,
-    /// agent 给出的默认答案（无 recommendation 时作为自动默认）。
+    /// agent 提供的参考答案。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_answer: Option<String>,
-    /// 候选选项；其中 isDefault=true 的项可作为自动默认。
+    /// 候选选项，不预选或代答。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<QuestionOption>,
-    /// 超时默认的截止时间（L1 timeout-default 用；L2 立即决策不等待）。
+    /// 兼容历史数据，已不再设置或执行。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_at: Option<i64>,
 }
 
 impl TaskQuestion {
+    pub fn blocks(&self) -> bool {
+        self.answer.is_none() && (self.blocking || self.safety.is_some())
+    }
+
+    pub fn is_test_action(&self) -> bool {
+        self.safety.is_none() && !self.id.starts_with("q-")
+            && (self.text.starts_with("[开发↔测试熔断]") || self.text.starts_with("[测试会话未提交裁决]"))
+    }
+
     /// 问题携带的显式默认：recommendation > defaultAnswer > options[isDefault]。
     pub fn explicit_default(&self) -> Option<&str> {
         if let Some(rec) = self.recommendation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -833,9 +843,7 @@ impl TaskRecord {
     }
 
     pub fn has_open_blocking_questions(&self) -> bool {
-        self.questions
-            .iter()
-            .any(|q| q.answer.is_none() && q.blocking)
+        self.questions.iter().any(TaskQuestion::blocks)
     }
 
     pub fn is_waiting_reply(&self) -> bool {
@@ -1380,11 +1388,6 @@ impl AutonomyLevel {
         }
     }
 
-    /// 是否允许超时后按默认执行（L1+）。
-    pub fn accepts_timeout_defaults(self) -> bool {
-        self != AutonomyLevel::L0
-    }
-
     /// 是否有推荐/默认即立刻自动推进（L2+）。
     pub fn auto_defaults(self) -> bool {
         matches!(self, AutonomyLevel::L2 | AutonomyLevel::L3)
@@ -1484,7 +1487,7 @@ pub struct SafetyGateConfig {
 pub struct AutonomyConfig {
     #[serde(default)]
     pub level: AutonomyLevel,
-    /// 非阻塞/阻塞问题的超时默认宽限（L1 用；L2 有默认立即答）。
+    /// 旧版问题宽限值，仅为兼容已保存的配置，不影响问答。
     #[serde(default = "default_question_grace_ms")]
     pub question_grace_ms: i64,
     /// 自动接受后的复议窗口时长（L2 用；L3 忽略）。
@@ -1806,7 +1809,7 @@ impl PendingDecisionStatus {
     }
 }
 
-/// Per-task pending decision table row (auto-mode fills default & proceeds on safe branches; user backfill wakes owner session).
+/// Manual decision card, including historical auto-applied records awaiting review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingDecision {
@@ -1819,6 +1822,8 @@ pub struct PendingDecision {
     pub recommended_default: String,
     #[serde(default)]
     pub risk_level: DecisionRiskLevel,
+    #[serde(default)]
+    pub blocking: bool,
     #[serde(default)]
     pub status: PendingDecisionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2903,8 +2908,6 @@ mod tests {
         assert!(cfg.level.keeps_review_window());
         assert!(cfg.level.auto_starts_queued());
         assert!(!AutonomyLevel::L0.auto_defaults());
-        assert!(!AutonomyLevel::L0.accepts_timeout_defaults());
-        assert!(AutonomyLevel::L1.accepts_timeout_defaults());
         assert!(!AutonomyLevel::L1.auto_defaults());
         assert!(!AutonomyLevel::L3.keeps_review_window());
         for (raw, want) in [

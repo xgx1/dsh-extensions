@@ -13,6 +13,7 @@ export type ToolRole = 'global' | 'project' | 'exec' | 'general'
 /** Tool execution context slice: the calling agent session id. */
 export interface ToolExec {
   agent?: { id: string }
+  signal?: AbortSignal
 }
 
 /** Structural slice of the host tools registry this module registers into. */
@@ -113,7 +114,16 @@ export async function registerTaskTools(
           ...(caller === undefined ? {} : { callerSessionId: caller }),
           ...(role === undefined ? {} : { role }),
         })
-        return out.data
+        if (spec.name !== 'task_question' || (out.data.question as { blocking?: boolean })?.blocking !== true) return out.data
+        // Each RPC is bounded; the human wait is not. The shared DB also receives replies from other hosts.
+        const { taskId, questionId } = out.data
+        const signal = (exec as ToolExec | undefined)?.signal
+        for (;;) {
+          await new Promise(resolve => setTimeout(resolve, 1000))
+          signal?.throwIfAborted()
+          const reply = await core.call<Record<string, unknown> | null>('task.question_answer', { taskId, questionId })
+          if (reply) return { taskId, questionId, ...reply }
+        }
       },
     } as never)
     effect(() => registrar.register(definition), `task-manager: ${spec.name} tool`)

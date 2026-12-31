@@ -620,6 +620,32 @@ describe('tools & tools-entry (role filtering & degradation)', () => {
     expect(tool.output.render({}, out)).toEqual([{ type: 'text', text: 'reported ok' }])
   })
 
+  it('waits only for blocking task cards, even past the old timeout', async () => {
+    vi.useFakeTimers()
+    try {
+      let answered = false
+      const core: CoreCaller = {
+        async call<T>(method: string, params: Record<string, unknown>) {
+          if (method === 'tool.specs') return [{ name: 'task_question', description: 'ask', parameters: {}, outputSchema: { type: 'json' } }] as T
+          if (method === 'tool.call') return { data: { taskId: 't', questionId: 'q', question: params.args, text: 'pending' } } as T
+          expect(method).toBe('task.question_answer')
+          return (answered ? { text: 'answer', question: { answer: { text: 'answer' } } } : null) as T
+        },
+      }
+      let tool!: { execute(a: unknown, e: unknown): Promise<unknown> }
+      await registerTaskTools({ register: def => { tool = def as typeof tool; return () => {} } }, core, factory => { factory() })
+      expect(await tool.execute({}, {})).toMatchObject({ text: 'pending' })
+      const settled = vi.fn()
+      const wait = tool.execute({ blocking: true }, {}).then(settled)
+      await vi.advanceTimersByTimeAsync(125_000)
+      expect(settled).not.toHaveBeenCalled()
+      answered = true
+      await vi.advanceTimersByTimeAsync(1_000)
+      await wait
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({ text: 'answer' }))
+    } finally { vi.useRealTimers() }
+  })
+
   it('registerTaskTools adapts standard JSON Schema (nested required arrays & omitted additionalProperties) for defineTool', async () => {
     const core: CoreCaller = {
       async call<T>(method: string): Promise<T> {
@@ -739,6 +765,7 @@ describe('tools & tools-entry (role filtering & degradation)', () => {
     // Project manager: allows own task_* + timeline_*, denies/guards terminal/ego/mcp, skips run_code, reacts to tools/change.
     const globalTools = [
       { name: 'run_code' },
+      { name: 'ask_user_question' },
       { name: 'terminal_open' },
       { name: 'terminal_send' },
       { name: 'ego_wait' },
@@ -781,6 +808,8 @@ describe('tools & tools-entry (role filtering & degradation)', () => {
     expect(guards[0]!({ name: 'timeline_tree' })).toBeUndefined()
     // PTC 模式下管理会话只能经 run_code 调任务工具：run_code 本体必须放行（嵌套仍由同一 guard 检查）。
     expect(guards[0]!({ name: 'run_code' })).toBeUndefined()
+    expect(guards[0]!({ name: 'ask_user_question' })).toBeUndefined()
+    expect(restrictCalls[0]!.deny).not.toContain('ask_user_question')
     expect(guards[0]!({ name: 'terminal_open' })).toMatchObject({ reason: expect.stringContaining('已被禁用') })
     expect(guards[0]!({ name: 'ego_wait' })).toMatchObject({ reason: expect.stringContaining('已被禁用') })
 
@@ -799,7 +828,7 @@ describe('tools & tools-entry (role filtering & degradation)', () => {
     const { ctx: globCtx } = makeFakeHostCtx({ [TASK_MANAGER_SERVICE]: makeHost(['task_dispatch', 'task_list']) })
     ;(globCtx as Record<string, unknown>)['tools'] = {
       register: () => () => {},
-      getAll: () => [{ name: 'run_code' }, { name: 'timeline_tree' }, { name: 'terminal_open' }],
+      getAll: () => [{ name: 'run_code' }, { name: 'ask_user_question' }, { name: 'timeline_tree' }, { name: 'terminal_open' }],
       restrict: (f: { deny?: readonly string[] }) => { globalRestricts.push([...(f.deny ?? [])]); return () => {} },
       guard: (fn: (exec: { name: string }) => unknown) => { globalGuards.push(fn); return () => {} },
     }
@@ -809,6 +838,8 @@ describe('tools & tools-entry (role filtering & degradation)', () => {
     expect(globalRestricts[0]).not.toContain('run_code')
     expect(globalGuards[0]!({ name: 'task_dispatch' })).toBeUndefined()
     expect(globalGuards[0]!({ name: 'run_code' })).toBeUndefined()
+    expect(globalGuards[0]!({ name: 'ask_user_question' })).toBeUndefined()
+    expect(globalRestricts[0]).not.toContain('ask_user_question')
     expect(globalGuards[0]!({ name: 'timeline_tree' })).toMatchObject({ reason: expect.stringContaining('已被禁用') })
 
     // Exec & general roles: no restrict or guard installed.

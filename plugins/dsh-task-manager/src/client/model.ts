@@ -80,7 +80,7 @@ export interface PendingDecision {
   id: string; project: string; taskId: string
   question: string; purpose: string; recommendedDefault: string
   riskLevel: DecisionRiskLevel; status: PendingDecisionStatus
-  userAnswer?: string; autoApplied: boolean
+  userAnswer?: string; autoApplied: boolean; blocking?: boolean
   createdAt: number; resolvedAt?: number
 }
 export interface AutoDecision {
@@ -353,8 +353,8 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     routingLadderSingleTier: '阶梯只有 1 档时，测试会话直接用这一档模型（与开发会话相同）；再加一档就能让测试自动换成更强的模型。',
     routingAddModel: '添加模型到阶梯', routingApplyRecommended: '一键填入推荐可用阶梯',
     routingSave: '保存路由', routingSaving: '保存中…', routingTier: '档',
-    routingAutonomyLabel: '自治编排等级', routingAutonomyHint: '默认 L2：问题按推荐自动答复、验收自动接受并保留复议窗口；安全门永远保留人工确认，可随时回退 L0 严格人工。',
-    autonomyLevelL0: 'L0 · 严格人工（回退）', autonomyLevelL1: 'L1 · 超时后按默认执行', autonomyLevelL2: 'L2 · 自动默认（推荐）', autonomyLevelL3: 'L3 · 全自动（立即生效）',
+    routingAutonomyLabel: '自治编排等级', routingAutonomyHint: '默认 L2：所有问题仅由本人答复，验收自动接受并保留复议窗口；安全门永远保留人工确认，可随时回退 L0 严格人工。',
+    autonomyLevelL0: 'L0 · 严格人工（回退）', autonomyLevelL1: 'L1 · 定时定型', autonomyLevelL2: 'L2 · 自动验收（推荐）', autonomyLevelL3: 'L3 · 即时验收',
     autonomyBadgePrefix: '自治',
     reworkEscalateBtn: '打回升级返工', reworkPlaceholder: '说明哪里不行，将自动升级下一档模型交接返工…',
     nextModelHint: '打回后将自动升级切换至', modelLabel: '模型', moveUp: '上移', moveDown: '下移',
@@ -402,7 +402,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     modeCycleHint: '点击切换三态模式（按时段自动 / 锁定人工 / 锁定自动）',
     pendingDecisionsTitle: '待审决策表', pendingDecisionsEmpty: '当前无待审决策',
     decColQuestion: '问题正文', decColPurpose: '回答它是为了干什么', decColDefault: 'AI 推荐默认', decColAnswer: '你的最终选择',
-    decConfirmAll: '全部确认默认', decSubmitWake: '提交回推主会话',
+    decSubmitWake: '提交已填写的回答',
     batchTriggerBtn: '立即触发批量 AI 验收', batchSlotsTitle: '每日 4 档批量 AI 验收',
     humanChecklistTitle: '人工勾选验收清单', humanCheckoffBtn: '☑ OK，这个功能完成了',
     humanRejectBtn: '打回 dev-tk', lockedDoneBadge: '已锁死终态', createReworkBtn: '建返工卡',
@@ -493,8 +493,8 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     routingLadderSingleTier: 'With a single tier the test session runs on that same model; add one more tier to have tests run on a stronger model.',
     routingAddModel: 'Add model to ladder', routingApplyRecommended: 'Fill Recommended Working Tiers',
     routingSave: 'Save Routing', routingSaving: 'Saving…', routingTier: 'Tier',
-    routingAutonomyLabel: 'Autonomy Level', routingAutonomyHint: 'Default L2: auto-answer with recommendations, auto-accept gates with a review window; safety gates always stay human, and L0 strict can be restored anytime.',
-    autonomyLevelL0: 'L0 · Strict Manual (fallback)', autonomyLevelL1: 'L1 · Default on timeout', autonomyLevelL2: 'L2 · Auto Default (recommended)', autonomyLevelL3: 'L3 · Full Auto (immediate)',
+    routingAutonomyLabel: 'Autonomy Level', routingAutonomyHint: 'Default L2: questions always require human answers, auto-accept gates with a review window; safety gates always stay human, and L0 strict can be restored anytime.',
+    autonomyLevelL0: 'L0 · Strict Manual (fallback)', autonomyLevelL1: 'L1 · Scheduled finalization', autonomyLevelL2: 'L2 · Auto acceptance (recommended)', autonomyLevelL3: 'L3 · Immediate acceptance',
     autonomyBadgePrefix: 'Autonomy',
     reworkEscalateBtn: 'Reject & Escalate', reworkPlaceholder: 'Describe issues; automatically hands off to the next stronger model…',
     nextModelHint: 'Next rework tier', modelLabel: 'Model', moveUp: 'Up', moveDown: 'Down',
@@ -542,7 +542,7 @@ export const DICTS: Record<LocaleId, Record<string, string>> = {
     modeCycleHint: 'Click to cycle mode (Auto by time / Locked Manual / Locked Auto)',
     pendingDecisionsTitle: 'Pending Decisions', pendingDecisionsEmpty: 'No pending decisions',
     decColQuestion: 'Question', decColPurpose: 'Why this matters', decColDefault: 'AI Default', decColAnswer: 'Your Decision',
-    decConfirmAll: 'Confirm All Defaults', decSubmitWake: 'Submit & Wake Owner',
+    decSubmitWake: 'Submit filled answers',
     batchTriggerBtn: 'Trigger Batch AI Acceptance', batchSlotsTitle: '4-Slot Batched AI Acceptance',
     humanChecklistTitle: 'Human Acceptance Checklist', humanCheckoffBtn: '☑ OK, Feature Complete',
     humanRejectBtn: 'Reject to dev-tk', lockedDoneBadge: 'Locked Done', createReworkBtn: 'Create Rework',

@@ -125,7 +125,7 @@ function ownIssueOf(goal: GoalNode, tasks: readonly TaskRecord[]): string | unde
   for (const t of goalTasksOf(goal.id, tasks)) {
     if (t.status === 'failed') return t.title
     if (t.status === 'paused') return t.pauseReason ?? t.title
-    if (t.status === 'waiting' && (t.questions ?? []).some((q) => q.answer === undefined && q.blocking)) {
+    if (t.status === 'waiting' && (t.questions ?? []).some((q) => q.answer === undefined && (q.blocking || q.safety))) {
       return t.pauseReason ?? t.title
     }
   }

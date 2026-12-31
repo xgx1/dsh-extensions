@@ -1,11 +1,13 @@
 //! Plain-text / Markdown prompt builders for two-layer managers and execution sessions.
 
 use crate::models::{
-    AcceptanceGate, GoalNode, ManualAcceptanceGuide, QuestionAnswer, StructureDiagnostics,
+    AcceptanceGate, GoalNode, ManualAcceptanceGuide, StructureDiagnostics,
     TaskAttachment, TaskQuestion, TaskRecord, TaskReport, WorkspaceBrief,
 };
 use crate::structure::STRUCTURE_REVIEW_DIRECTIVE;
 use std::fmt::Write;
+
+const QUESTION_RULE: &str = "提问一律用卡片，不在正文提问。普通询问用 `ask_user_question`，默认不等，可多次新增，用户随时补答；只有必须立即由本人决定时显式传 `wait: true`，无限等待全部答完。需留在任务记录的问题改用 `task_question`，默认不阻塞，仅必须立即回答时传 `blocking: true`，不可逆操作另标 `safety`（如 `irreversible`）。`recommendation`、`defaultAnswer` 和候选项仅供参考，不得代答或把未答视为同意。";
 
 /// Shared negative instruction for task-dispatched sessions: all structured reporting goes through
 /// `task_report` / `task_acceptance_submit`, so the chat reply itself must not repeat it as a summary.
@@ -120,8 +122,9 @@ pub fn global_manager_brief(
     out.push_str(
         "\n## 执行要求\n\
         1. 判断该需求归属的项目目录，调用 `task_dispatch` 转交对应项目管理器。\n\
-        2. 能从需求与工作区列表判断归属时直接调用 `task_dispatch`；确有多种可能时按最匹配的目录派发并在说明里写明假设，不要停下来等用户确认；仅当需求会触及不可逆操作（删除数据、改生产配置、对外发布、凭据或金钱）时才用 `task_question` 传 `safety` 与 `blocking: true` 等人工确认。\n",
+        2. 能判断归属时直接派发，并写明假设。\n",
     );
+    out.push_str(QUESTION_RULE);
     out
 }
 
@@ -151,8 +154,9 @@ pub fn project_manager_brief(task: &TaskRecord, reused: bool) -> String {
         2. 用 `task_refactor` 自主重构项目编排图（若发现系统自动生成的 `goal-auto-*` 占位节点，可直接用正式功能目标圆圈替换，引擎会自动清理空占位节点）：按功能点合并去重、梳理先后依赖、重排插队顺序并拆分为多执行会话；重构后引擎会自动按依赖链拉起就绪任务。\n\
         3. **不要创建阶段验收圈（`upsertGates` 已停用）**；所有任务完成本地确定性自检并调用 `task_report(status=\"done\")` 后自动进入「待 AI 验收」队列并放行下游，由系统在每日固定时段（默认 07:00 / 11:00 / 14:00 / 19:00）自动发起批量 AI 验收会话统一核验。\n\
         4. 任务与目标标题只写事项本身，不要在标题里追加「（已完成）」「（进行中）」等状态文字（界面会自动展示实时状态徽章）。\n\
-        5. 调度核心默认按自治等级自动推进：有歧义时自行选择折中方案并在任务内容/汇报里写明假设，不要停下来等用户拍板；确需人工只有两类——(a) 不可逆/安全门（删除数据、改动生产配置、对外发布、凭据、金钱）：`task_question` 传 `safety: \"irreversible\"|\"data-loss\"|\"credentials\"|\"production\"|\"external\"|\"money\"` 且 `blocking: true`，系统不会自动答复；(b) 普通问题：登记时给出 `recommendation`、`defaultAnswer` 或带 `options[].isDefault` 的选项，系统会按默认自动答复并记录，不会阻塞任务。\n",
+        5. 自治范围内可继续推进并写明假设。\n",
     );
+    out.push_str(QUESTION_RULE);
     // 新任务默认进入「先审视、后启动」hold（默认 120s 到期自动放行）；审视后传 reviewSummary 立即放行。
     out.push_str("\n> 本任务已进入结构审视 hold：先审视并调用 `task_refactor(reviewSummary: ...)` 留痕，再自动启动；超时自动放行。\n\n");
     out.push_str(STRUCTURE_REVIEW_DIRECTIVE);
@@ -193,7 +197,7 @@ pub fn execution_brief(task: &TaskRecord, is_retry: bool) -> String {
         out,
         "## 约束与交付要求\n\
         1. 多步骤拆解与进度请使用官方 `@deepseek-ai/dsh-timeline` 工具管理；任务台只维护任务清单。\n\
-        2. 不要停下来等用户：遇到需要决定的点时自行按最保守可行方案推进，并把假设写进汇报。确有不可逆操作（删除数据、改生产配置、对外发布、凭据、金钱）时调用 `task_question` 并传 `safety: \"irreversible\"|\"data-loss\"|\"credentials\"|\"production\"|\"external\"|\"money\"` 与 `blocking: true`（系统只对安全门等人工）；普通问题请带 `recommendation` / `defaultAnswer` / 带 `isDefault` 的 `options`，系统会按默认自动答复并继续，不阻塞。\n\
+        2. 在不依赖答案的范围内继续推进，写明假设。{QUESTION_RULE}\n\
         3. 全部完成后必须调用 `task_report`（`taskId: \"{}\"`, `status: \"done\" | \"failed\"`）提交 Markdown 汇报（含改动文件、实现要点、已做自检与未做项）；{}本工具支持多次/再次汇报，每次响应返工后都必须再次调用 `task_report`。\n\
         4. 若在 worktree 分支工作，严禁自动 `git merge` 到主分支。\n\
         5. `task_report` 已承载面向任务的完整汇报；{}。",
@@ -226,26 +230,6 @@ pub fn question_answer_brief(
     )
 }
 
-/// Auto-answer handoff delivered when the engine answers a task question on the user's behalf.
-pub fn auto_answer_brief(task: &TaskRecord, question: &TaskQuestion, answer: &QuestionAnswer) -> String {
-    format!(
-        "# 系统已自动答复任务问题（{}）\n\n\
-        - 任务 ID：`{}`\n\
-        - 标题：{}\n\
-        - 问题 ID：`{}`\n\
-        - 原问题：{}\n\n\
-        ## 自动采用的答案\n{}\n\n\
-        这是按自治等级自动做出的默认决策（来源：{}），用户之后仍可覆盖该答案。请直接依据上述答案继续推进，不要停下来等待用户回复。",
-        question.id,
-        task.id,
-        task.title,
-        question.id,
-        question.text,
-        answer.text,
-        answer.source.as_str()
-    )
-}
-
 /// Attention queue notification delivered to the project manager (non-blocking).
 pub fn attention_brief(project: &str, items: &[String]) -> String {
     let mut out = format!("# 需关注事项（自动编排，非阻塞）\n\n- 项目目录：`{project}`\n\n");
@@ -254,9 +238,9 @@ pub fn attention_brief(project: &str, items: &[String]) -> String {
     }
     out.push_str(
         "\n## 处理要求\n\
-        1. 这些事项由调度核心自动决策后标记为需人工关注（needsAttention），任务流程不会被阻塞。\n\
-        2. 请用 `task_list` 查看对应任务/验收圈，能自行修复的按最保守方案处理并更新汇报；确属不可逆或需用户拍板的，才用 `task_question` 传 `safety` 等人工。\n",
+        1. 这些事项标为 needsAttention。请用 `task_list` 查看对应任务/验收圈，能自行修复的按最保守方案处理并更新汇报。\n",
     );
+    out.push_str(QUESTION_RULE);
     out
 }
 
@@ -712,7 +696,7 @@ pub fn decision_reval_brief(project: &str, resolved: &[crate::models::PendingDec
         "用户刚完成以下待审决策的确认/覆盖，请对照当前项目进度立即评估：① 是否修改目标；② 是否调整实现逻辑或触发返工卡；③ 是否重排后续并行依赖：".into(),
     ];
     for d in resolved {
-        let ans = d.user_answer.as_deref().unwrap_or(&d.recommended_default);
+        let Some(ans) = d.user_answer.as_deref() else { continue };
         lines.push(format!(
             "- [任务 {}] 状态={} | 问题：{} | 目的：{} | AI默认：{} | 用户决定：{}",
             d.task_id,
@@ -724,6 +708,7 @@ pub fn decision_reval_brief(project: &str, resolved: &[crate::models::PendingDec
         ));
     }
     lines.push(String::new());
+    lines.push(QUESTION_RULE.into());
     lines.push(
         "约束提醒：Owner 主会话硬禁直接写代码，请仅通过只读调研 + subagent/任务台工具推进调整。"
             .into(),
@@ -743,7 +728,7 @@ pub fn owner_rollover_brief(
         format!("# Owner 主会话静默换代交接单（第 {rollover_count} 次）"),
         format!("- 项目：{project}"),
         format!("- 上一代只读归档主会话：{prev_session_id}"),
-        "- 当前在途子代理：0（安全静默换代边界）".to_string(),
+        format!("- 当前执行中任务：{}", active_tasks.iter().filter(|t| t.status == crate::models::Status::Running).count()),
         format!("- 未确认待审决策数：{pending_decisions}"),
         String::new(),
         "## 未完成任务快照".into(),
@@ -764,6 +749,7 @@ pub fn owner_rollover_brief(
     lines.push(String::new());
     lines.push("## Owner 硬约束".into());
     lines.push("- 主会话硬禁直接写代码，仅负责只读调研、需求澄清、文档指纹锁定与派发/唤醒单任务 dev-tk 子代理。".into());
+    lines.push(QUESTION_RULE.into());
     lines.join("\n")
 }
 
@@ -982,26 +968,18 @@ mod tests {
     }
 
     #[test]
-    fn autonomy_prompts_default_instead_of_asking_user() {
+    fn all_roles_ask_via_cards_and_wait_only_when_required() {
         let ws = vec![WorkspaceBrief {
             title: "MyAI".into(),
             path: "/repo/demo".into(),
         }];
         let journal = global_manager_brief("修一下登录页", None, None, &ws, &[], None);
-        assert!(journal.contains("不要停下来等用户确认"));
-        assert!(!journal.contains("直接向用户确认，不要猜测目录"));
-
         let task = sample_task();
-        let pm = project_manager_brief(&task, false);
-        assert!(pm.contains("不要停下来等用户拍板"));
-        assert!(pm.contains("recommendation"));
-        assert!(pm.contains("blocking: true"));
-
-        let exec = execution_brief(&task, false);
-        assert!(exec.contains("不要停下来等用户"));
-        assert!(exec.contains("假设"));
-        assert!(exec.contains("recommendation"));
-        assert!(!exec.contains("等待用户回复"));
+        for brief in [journal, project_manager_brief(&task, false), execution_brief(&task, false)] {
+            for needle in ["ask_user_question", "wait: true", "task_question", "blocking: true", "不得代答"] {
+                assert!(brief.contains(needle));
+            }
+        }
     }
 
     #[test]
@@ -1116,19 +1094,9 @@ mod tests {
         assert!(pm.contains("safety"), "manager brief should explain safety gates");
         assert!(pm.contains("defaultAnswer"));
         let exec = execution_brief(&task, false);
-        assert!(exec.contains("不要停下来等用户"), "exec brief should forbid waiting");
+        assert!(exec.contains("默认不阻塞"));
         assert!(exec.contains("recommendation"));
         assert!(exec.contains("irreversible"));
-
-        let auto = crate::models::QuestionAnswer::auto(
-            "按推荐：删除旧接口",
-            300,
-            crate::models::AnswerSource::Recommendation,
-        );
-        let brief = auto_answer_brief(&task, &task.questions[0], &auto);
-        assert!(brief.contains("自动答复"));
-        assert!(brief.contains("recommendation"));
-        assert!(brief.contains("删除旧接口"));
 
         let att = attention_brief("/p", &["task-x 重试预算耗尽".to_string()]);
         assert!(att.contains("needsAttention"));

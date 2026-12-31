@@ -1,7 +1,7 @@
 /**
  * Schema v3 Unified Workbench components:
  * - ProjectMasterControlBar (owner session + rollover, 3-state mode capsule, pending decisions badge)
- * - PendingDecisionsSection (4-column table + confirm all / submit & wake owner main session)
+ * - PendingDecisionsSection (manual decision cards; submit only filled answers)
  * - AcceptanceWorkbenchView (4-slot batch AI acceptance, ☑ OK human checklist, Worktree git merge-tree preview & human one-click merge)
  * - StuckAlertBanner & PauseSourceBanner
  */
@@ -127,7 +127,10 @@ export function PendingDecisionsSection({
   const unresolved = decisions.filter((d) => d.status === 'pending' || d.status === 'auto_applied')
   if (unresolved.length === 0) return null
 
-  const submitItems = async (items: Array<{ id: string; userAnswer?: string; confirmDefault?: boolean }>) => {
+  const items = unresolved.map(({ id }) => ({ id, userAnswer: (drafts[id] ?? '').trim() }))
+    .filter(({ userAnswer }) => userAnswer !== '')
+  const submitItems = async () => {
+    if (!items.length) return
     setSubmitting(true)
     setErr(null)
     try {
@@ -150,68 +153,35 @@ export function PendingDecisionsSection({
         <div className="dsh-taskm-decisions-actions">
           <button
             type="button"
-            data-decisions-confirm-all=""
-            className="dsh-taskm-btn"
-            disabled={submitting || busy !== null}
-            onClick={() => {
-              void submitItems(unresolved.map((d) => ({ id: d.id, confirmDefault: true })))
-            }}
-          >
-            {t('decConfirmAll')}
-          </button>
-          <button
-            type="button"
             data-decisions-submit=""
             className="dsh-taskm-btn dsh-taskm-btn-primary"
-            disabled={submitting || busy !== null}
-            onClick={() => {
-              void submitItems(unresolved.map((d) => {
-                const custom = (drafts[d.id] ?? '').trim()
-                return custom ? { id: d.id, userAnswer: custom } : { id: d.id, confirmDefault: true }
-              }))
-            }}
+            disabled={!items.length || submitting || busy !== null}
+            onClick={() => { void submitItems() }}
           >
             {t('decSubmitWake')}
           </button>
         </div>
       </div>
       {err ? <div className="dsh-taskm-banner is-error" role="alert">{err}</div> : null}
-      <div className="dsh-taskm-table-wrap">
-        <table className="dsh-taskm-table">
-          <thead>
-            <tr>
-              <th>{t('decColQuestion')}</th>
-              <th>{t('decColPurpose')}</th>
-              <th>{t('decColDefault')}</th>
-              <th>{t('decColAnswer')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {unresolved.map((d) => (
-              <tr key={d.id} data-decision-row={d.id}>
-                <td>
-                  <div>{d.question}</div>
-                  <div className="dsh-taskm-row-meta">
-                    <span className={`dsh-taskm-pill ${d.riskLevel === 'high' || d.riskLevel === 'destructive' ? 'is-warn' : ''}`}>{d.riskLevel}</span>
-                    <span className="dsh-taskm-pill">{d.autoApplied ? t('autoDecisionReviewable') : t('pendingHumanTag')}</span>
-                  </div>
-                </td>
-                <td>{d.purpose}</td>
-                <td><code>{d.recommendedDefault}</code></td>
-                <td>
-                  <input
-                    className="dsh-taskm-input"
-                    data-decision-input={d.id}
-                    placeholder={d.recommendedDefault}
-                    value={drafts[d.id] ?? ''}
-                    onChange={(e) => setDrafts((prev) => ({ ...prev, [d.id]: e.target.value }))}
-                  />
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {unresolved.map((d) => (
+        <div className="dsh-taskm-q-card" key={d.id} data-decision-row={d.id}>
+          <div className="dsh-taskm-row-meta">
+            <span className={`dsh-taskm-pill ${d.blocking || d.riskLevel === 'high' || d.riskLevel === 'destructive' ? 'is-warn' : ''}`}>{d.riskLevel}</span>
+            <span className="dsh-taskm-pill">{d.autoApplied ? t('autoDecisionReviewable') : t('pendingHumanTag')}</span>
+          </div>
+          <div className="dsh-taskm-q-text">{d.question}</div>
+          <div>{t('decColPurpose')}: {d.purpose}</div>
+          <div>{t('decColDefault')}: <code>{d.recommendedDefault}</code></div>
+          <input
+            className="dsh-taskm-input"
+            data-decision-input={d.id}
+            aria-label={d.question}
+            placeholder={t('decColAnswer')}
+            value={drafts[d.id] ?? ''}
+            onChange={(e) => setDrafts((prev) => ({ ...prev, [d.id]: e.target.value }))}
+          />
+        </div>
+      ))}
     </section>
   )
 }

@@ -842,7 +842,7 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     let currentTasks: TaskRecord[] = [
       makeTask({
         id: 'tw', title: 'Wait Task', status: 'waiting', project: '/p/alpha', directory: '/p/alpha',
-        questions: [{ id: 'q-inline', text: 'Which branch?', at: 10 }],
+        questions: [{ id: 'q-inline', text: 'Which branch?', options: [{ label: 'dev', isDefault: true }, { label: 'main' }], at: 10 }],
       }),
       makeTask({ id: 'tf', title: 'Fail Task', status: 'failed', project: '/p/beta', directory: '/p/beta' }),
     ]
@@ -876,7 +876,9 @@ describe('MarkdownView XSS safety & TaskPanel interactive workflows', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
 
     // Inline reply on q-inline
-    await changeNode(container.querySelector('input[data-reply-input="q-inline"]')!, 'main')
+    expect(container.querySelector('button[data-reply-submit="q-inline"]')!.disabled).toBe(true)
+    await clickNode(container.querySelector('button[data-reply-option="main"]')!)
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/answer'))).toBe(false)
     await clickNode(container.querySelector('button[data-reply-submit="q-inline"]')!)
     expect(container.textContent).toContain('Answered: main')
 
@@ -2297,6 +2299,7 @@ describe('Schema v3 unified 3-view UI, mode capsule, pending decisions & accepta
           autoApplied: true,
           createdAt: 100,
         },
+        { id: 'pd-2', project: '/p/demo', taskId: 't-1', question: '另一个问题？', purpose: '确认', recommendedDefault: 'B', riskLevel: 'low', status: 'pending', autoApplied: false, createdAt: 101 },
       ],
       acceptanceBatches: [],
       ownerSessions: [
@@ -2438,9 +2441,14 @@ describe('Schema v3 unified 3-view UI, mode capsule, pending decisions & accepta
       expect(container.querySelector('.dsh-taskm-root')!.getAttribute('data-reader-font')).toBe('28')
       await clickNode(container.querySelector('[data-routing-dialog] button[aria-label]')!)
 
-      // Confirm all pending decisions -> POST /decisions
-      await clickNode(container.querySelector('button[data-decisions-confirm-all]')!)
-      expect(calls.some((c) => c.url.endsWith('/decisions') && c.method === 'POST')).toBe(true)
+      // Submit only explicitly filled cards, leaving later questions open.
+      expect(container.querySelector('button[data-decisions-confirm-all]')).toBeNull()
+      const submit = container.querySelector('button[data-decisions-submit]')!
+      expect(submit.disabled).toBe(true)
+      await changeNode(container.querySelector('input[data-decision-input="pd-1"]')!, ' 15 分钟 ')
+      await changeNode(container.querySelector('input[data-decision-input="pd-2"]')!, '   ')
+      await clickNode(submit)
+      expect(calls.find((c) => c.url.endsWith('/decisions') && c.method === 'POST')?.body).toEqual({ items: [{ id: 'pd-1', userAnswer: '15 分钟' }] })
 
       // 2. Switch to 3rd view: Acceptance & Worktree Merge Workbench
       await clickNode(container.querySelector('button[data-view-switch="acceptance"]')!)

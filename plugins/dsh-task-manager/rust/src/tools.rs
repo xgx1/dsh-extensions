@@ -304,19 +304,19 @@ fn all_specs() -> Vec<ToolSpec> {
 
         ToolSpec {
             name: "task_question".into(),
-            description: "登记任务决策问题并挂在任务卡片上。普通问题请带 recommendation/defaultAnswer/options 作为默认答案（自治 L2+ 会立即按默认自动答复并继续，不阻塞任务）；仅不可逆安全门/确需人工确认时传 safety 与 blocking: true，不要用普通提问让用户拍板。".into(),
+            description: "向任务卡片新增一条问题。普通询问用 ask_user_question。默认不阻塞，可继续工作并多次新增；recommendation/defaultAnswer/options 仅供用户手动选择。仅必须立即回答时传 blocking: true；安全门必须标 safety 并等待本人答完。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "taskId": { "type": "string", "description": "任务 ID" },
                     "text": { "type": "string", "description": "需要决策的问题内容" },
-                    "recommendation": { "type": "string", "description": "推荐选项/默认答案；系统按它自动答复并继续" },
-                    "blocking": { "type": "boolean", "description": "仅不可逆/安全门传 true：暂停当前任务并联动阻塞所有下游依赖，待人工确认后自动恢复；普通问题保持 false（按默认自动答复）" },
+                    "recommendation": { "type": "string", "description": "推荐答案，仅供参考" },
+                    "blocking": { "type": "boolean", "description": "默认 false。必须立即由本人决定才传 true：暂停任务和下游，等全部阻塞问题答完，无超时。" },
                     "safety": { "type": "string", "enum": ["irreversible", "data-loss", "credentials", "production", "external", "money", "system"], "description": "不可逆/安全门类别；命中后永不自动答复，标记需人工关注" },
-                    "defaultAnswer": { "type": "string", "description": "agent 给出的默认答案（无 recommendation 时作为自动默认）" },
+                    "defaultAnswer": { "type": "string", "description": "参考答案，不能代替用户确认" },
                     "options": {
                         "type": "array",
-                        "description": "候选选项；isDefault=true 的项可作为自动默认",
+                        "description": "候选选项；isDefault=true 的项仅为建议",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -811,24 +811,12 @@ pub async fn call(
                     },
                 )
                 .await?;
-            let text = match &question.answer {
-                Some(ans) if ans.source.is_auto() => format!(
-                    "已在任务 {} 上登记问题 {}，系统按默认自动答复（{}）：{}，任务继续推进。",
-                    task.id, question.id, ans.source.as_str(), ans.text
-                ),
-                Some(ans) => format!(
-                    "已在任务 {} 上登记问题 {}，已由用户答复：{}。",
-                    task.id, question.id, ans.text
-                ),
-                None if question.safety.is_some() => format!(
-                    "已在任务 {} 上登记问题 {}，命中安全门（{}），已标记需人工关注，不会自动答复。",
-                    task.id, question.id, question.safety.as_deref().unwrap_or("unknown")
-                ),
-                None => format!(
-                    "已在任务 {} 上登记问题 {}，等待用户答复（自治等级未开启自动默认）。",
-                    task.id, question.id
-                ),
+            let state = if question.blocking {
+                "已暂停，须等待本人答完全部阻塞问题。"
+            } else {
+                "用户可随时补答，可继续不依赖答案的工作或新增卡片。"
             };
+            let text = format!("任务 {} 已新增问题卡片 {}。{state}", task.id, question.id);
             Ok(ToolOutput {
                 data: json!({
                     "text": text,
@@ -1341,7 +1329,7 @@ mod tests {
         assert!(question.parameters["properties"]["recommendation"]["description"]
             .as_str()
             .unwrap()
-            .contains("自动答复"));
+            .contains("仅供参考"));
     }
 
     /// 人工测试文档的 `manualGuide` 字段必须和后端 `ManualAcceptanceGuide::validate()`

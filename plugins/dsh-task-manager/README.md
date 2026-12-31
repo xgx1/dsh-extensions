@@ -35,6 +35,12 @@ DSH Host / Web (TypeScript)              dsh-task-manager-core (Rust)
 | `task_acceptance_submit` | `exec`, `project`, `general` | 验收裁决：`pass` 硬校验必填人工测试文档（`launch` 启动命令 / `deviceNotes` 设备说明 / `features` 功能点清单 / `readingList` / `passCriteria` / `changedFiles` / `notDone`，且 howToTest/expected/passCriteria 不能只写「符合预期」这类空话），写作要求见 `briefs::MANUAL_GUIDE_RUBRIC`。两条路径同一套文档：验收圈（`gateId`）落到 gate，固定时段批量 AI 验收（`taskId`）落到任务卡并展示在人工勾选清单。`reject` 打回原开发/测试会话返工 |
 | `task_list` | 全部角色 | 查询任务清单、项目编排图、模型路由配置与管理器注册表 |
 
+## 提问与迟答
+
+- 普通询问统一调用 `ask_user_question`；全局及项目管理器白名单均放行该工具。默认发卡后继续，可多次新增并随时补答；只有立即需要本人决定时才传 `wait: true`。
+- 需要写入任务记录的询问用 `task_question`。默认不改变执行状态；`blocking: true` 或安全门才暂停，全部阻塞卡片答完才继续。推荐、默认项和选项仅供手动选择，不倒计时、不代答。已结束的执行或测试会话由新会话接力，人工锁定的终态不自动重开。
+- v3 待审卡只提交明确填写的答案；`POST /decisions` 的 `items` 每项须有非空 `userAnswer`，不能用 `dismiss` 或 `confirmDefault`。存量自动记录仍可人工更正；历史问题期限和 `questionGraceMs` 不再触发任何提交。各自治等级的其他验收、定型策略不变。
+
 ## HTTP 路由（`/plugins/dsh-task-manager`，33 条）
 
 （完整清单见 `http.rs` 的 `ROUTES`；以下为常用入口，其余为 v3 工作台、主动提醒与运维路由）

@@ -623,7 +623,7 @@ fn parse_params<T: DeserializeOwned>(method: &str, params: Value) -> Result<T> {
     })
 }
 
-/// Dispatch one of the 11 Node -> Rust RPC methods against `engine`.
+/// Dispatch one Node -> Rust RPC method against `engine`.
 pub async fn dispatch_rpc(
     engine: &TaskManagerEngine,
     method: &str,
@@ -660,6 +660,21 @@ pub async fn dispatch_rpc(
             let req: HttpRequest = parse_params(method, params)?;
             let res = http::handle_http(engine, req).await;
             serde_json::to_value(res).map_err(internal)
+        }
+        "task.question_answer" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Query { task_id: String, question_id: String }
+            let query: Query = parse_params(method, params)?;
+            let task = engine.store.get_task(&query.task_id)?.ok_or_else(|| {
+                OrchestratorError::new(ErrorCode::TaskNotFound, "task no longer exists")
+            })?;
+            let question = task.questions.iter().find(|q| q.id == query.question_id).ok_or_else(|| {
+                OrchestratorError::new(ErrorCode::QuestionNotFound, "question no longer exists")
+            })?;
+            let Some(answer) = &question.answer else { return Ok(Value::Null) };
+            if engine.pending_answers(&task, false)? { return Ok(Value::Null); }
+            Ok(json!({ "text": answer.text, "question": question, "task": task }))
         }
         "task.attachment_ref" => {
             let p: TaskAttachmentRefParams = parse_params(method, params)?;

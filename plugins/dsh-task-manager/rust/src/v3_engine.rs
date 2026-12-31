@@ -13,7 +13,7 @@ use crate::briefs;
 use crate::git;
 use crate::graph;
 use crate::models::{
-    AcceptanceBatchRecord, AutoDecision, DecisionRiskLevel, DocFingerprint, EffectiveMode,
+    AcceptanceBatchRecord, AutoDecision, DecisionRiskLevel, DocFingerprint,
     ErrorCode, ManualAcceptanceGuide, MergeExecuteResult, MergePreviewResult, OrchestratorError,
     OwnerSessionRecord,
     PROJECT_MANAGER_PRESET, PauseSource, PendingDecision, PendingDecisionStatus, RequirementGroup,
@@ -56,6 +56,8 @@ pub struct CreatePendingDecisionInput {
     pub recommended_default: String,
     #[serde(default)]
     pub risk_level: Option<DecisionRiskLevel>,
+    #[serde(default)]
+    pub blocking: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -232,10 +234,11 @@ impl TaskManagerEngine {
         let q = input.question.trim();
         let purpose = input.purpose.trim();
         let default_ans = input.recommended_default.trim();
-        if q.is_empty() || purpose.is_empty() || default_ans.is_empty() {
+        if input.project.trim().is_empty() || input.task_id.trim().is_empty()
+            || q.is_empty() || purpose.is_empty() || default_ans.is_empty() {
             return Err(OrchestratorError::new(
                 ErrorCode::InvalidInput,
-                "question, purpose, and recommendedDefault are required",
+                "project, taskId, question, purpose, and recommendedDefault are required",
             ));
         }
         let safety = classify_safety_gate(&format!("{q} {purpose} {default_ans}"));
@@ -245,34 +248,31 @@ impl TaskManagerEngine {
             SafetyGateLevel::L1Review => DecisionRiskLevel::Medium,
             SafetyGateLevel::L0Safe => DecisionRiskLevel::Low,
         });
-        let effective = self.current_system_mode_view().effective_mode;
-        let can_auto_apply = effective == EffectiveMode::Auto
-            && !risk.is_high_risk()
-            && safety.allows_auto_proceed();
-
+        let task = self.store.find_task_any_id(input.task_id.trim())?;
+        if task.as_ref().is_some_and(|t| t.project != input.project.trim()) {
+            return Err(OrchestratorError::new(ErrorCode::InvalidInput, "task does not belong to this project"));
+        }
         let stamp = now_ms();
         let decision = PendingDecision {
             id: format!("pd-{}", uuid::Uuid::new_v4().simple()),
             project: input.project.trim().to_string(),
-            task_id: input.task_id.trim().to_string(),
+            task_id: task.as_ref().map_or(input.task_id.trim(), |t| &t.id).to_string(),
             question: q.to_string(),
             purpose: purpose.to_string(),
             recommended_default: default_ans.to_string(),
             risk_level: risk,
-            status: if can_auto_apply {
-                PendingDecisionStatus::AutoApplied
-            } else {
-                PendingDecisionStatus::Pending
-            },
+            status: PendingDecisionStatus::Pending,
+            blocking: input.blocking || risk.is_high_risk() || !safety.allows_auto_proceed(),
             user_answer: None,
-            auto_applied: can_auto_apply,
+            auto_applied: false,
             created_at: stamp,
             resolved_at: None,
         };
+        let _task_guard = self.task_locks.lock(&decision.task_id).await;
         self.store.upsert_pending_decision(&decision)?;
 
-        if risk.is_high_risk() || !safety.allows_auto_proceed() {
-            if let Ok(Some(t)) = self.store.find_task_any_id(&decision.task_id)
+        if decision.blocking {
+            if let Some(t) = task
                 && !t.locked_done
                 && let Ok(updated) = self.store.mutate_task(&t.id, |rec| {
                     rec.status = Status::Paused;
@@ -280,7 +280,7 @@ impl TaskManagerEngine {
                     rec.pause_source = Some(PauseSource::Engine);
                     rec.paused_at = Some(stamp);
                     rec.pause_reason = Some(format!(
-                        "安全门拦截（{} / {}）：需人类拍板「{}」",
+                        "阻塞决策（{} / {}）：需人类拍板「{}」",
                         safety.as_str(),
                         risk.as_str(),
                         decision.question
@@ -295,22 +295,8 @@ impl TaskManagerEngine {
                 "system",
                 safety,
                 format!(
-                    "paused branch {} for high-risk decision (never auto-approve L2/L3): {}",
+                    "paused branch {} for blocking decision: {}",
                     decision.task_id, decision.question
-                ),
-                stamp,
-            )
-            .for_project(&decision.project)
-            .for_task(&decision.task_id);
-            let _ = self.store.append_decision_audit(&audit);
-        } else if can_auto_apply {
-            let audit = AutoDecision::new(
-                "auto-mode-default-applied",
-                "auto",
-                safety,
-                format!(
-                    "auto-applied safe default '{}' for decision {}: {}",
-                    decision.recommended_default, decision.id, decision.question
                 ),
                 stamp,
             )
@@ -332,8 +318,9 @@ impl TaskManagerEngine {
                 "items must be a non-empty list of decision resolutions",
             ));
         }
+        let guard = self.console_locks.lock("pending-decisions").await;
         let stamp = now_ms();
-        let mut resolved = Vec::new();
+        let mut resolved = Vec::<PendingDecision>::new();
         let mut by_project: BTreeMap<String, Vec<PendingDecision>> = BTreeMap::new();
 
         for item in items {
@@ -343,34 +330,29 @@ impl TaskManagerEngine {
                     format!("pending decision {} not found", item.id),
                 ));
             };
-            if item.dismiss {
-                pd.status = PendingDecisionStatus::Dismissed;
-            } else if item.confirm_default {
-                pd.status = PendingDecisionStatus::Confirmed;
-                pd.user_answer = Some(pd.recommended_default.clone());
-            } else if let Some(ans) = item
-                .user_answer
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            if !matches!(pd.status, PendingDecisionStatus::Pending | PendingDecisionStatus::AutoApplied)
+                || resolved.iter().any(|d| d.id == pd.id)
             {
-                if ans == pd.recommended_default {
-                    pd.status = PendingDecisionStatus::Confirmed;
-                } else {
-                    pd.status = PendingDecisionStatus::Overridden;
-                }
-                pd.user_answer = Some(ans.to_string());
-            } else {
-                return Err(OrchestratorError::new(
-                    ErrorCode::InvalidInput,
-                    format!(
-                        "decision {} requires userAnswer, confirmDefault, or dismiss",
-                        item.id
-                    ),
-                ));
+                return Err(OrchestratorError::new(ErrorCode::AlreadyAnswered,
+                    format!("decision {} already answered", item.id)));
             }
+            let ans = item.user_answer.as_deref().unwrap_or_default().trim();
+            if item.dismiss || item.confirm_default || ans.is_empty() {
+                return Err(OrchestratorError::new(ErrorCode::InvalidInput,
+                    format!("decision {} requires a non-empty userAnswer", item.id)));
+            }
+            pd.status = if ans == pd.recommended_default {
+                PendingDecisionStatus::Confirmed
+            } else {
+                PendingDecisionStatus::Overridden
+            };
+            pd.user_answer = Some(ans.to_string());
             pd.resolved_at = Some(stamp);
-            self.store.upsert_pending_decision(&pd)?;
+            resolved.push(pd);
+        }
+
+        for pd in &resolved {
+            self.store.upsert_pending_decision(pd)?;
 
             let audit = AutoDecision::new(
                 "pending-decision-resolved",
@@ -380,7 +362,7 @@ impl TaskManagerEngine {
                     "decision {} -> {} (answer={})",
                     pd.id,
                     pd.status.as_str(),
-                    pd.user_answer.as_deref().unwrap_or("(dismissed)")
+                    pd.user_answer.as_deref().unwrap_or_default()
                 ),
                 stamp,
             )
@@ -392,12 +374,13 @@ impl TaskManagerEngine {
                 .entry(pd.project.clone())
                 .or_default()
                 .push(pd.clone());
-            resolved.push(pd);
         }
+        drop(guard);
 
         let mut woken_projects = Vec::new();
-        let console = self.store.load_console().unwrap_or_default();
         for (project, items_for_proj) in &by_project {
+            let _guard = self.console_locks.lock(project).await;
+            let console = self.store.load_console().unwrap_or_default();
             let owner_sid = self
                 .store
                 .get_owner_session(project)
@@ -405,21 +388,19 @@ impl TaskManagerEngine {
                 .flatten()
                 .map(|o| o.session_id)
                 .or_else(|| console.projects.get(project).map(|m| m.session_id.clone()));
-            if let Some(sid) = owner_sid {
-                let brief = briefs::decision_reval_brief(project, items_for_proj);
-                if self
-                    .bridge
-                    .deliver_message(DeliverMessageRequest {
-                        session_id: sid,
-                        text: brief,
-                        source: MessageSourceKind::TaskManager,
-                        attachments: Vec::new(),
-                    })
-                    .await
-                    .is_ok()
-                {
-                    woken_projects.push(project.clone());
-                }
+            let Some(sid) = owner_sid else { continue };
+            let brief = briefs::decision_reval_brief(project, items_for_proj);
+            let sent = !self.session_ended(&sid).await && self.bridge
+                .deliver_message(DeliverMessageRequest {
+                    session_id: sid,
+                    text: brief.clone(),
+                    source: MessageSourceKind::TaskManager,
+                    attachments: Vec::new(),
+                })
+                .await
+                .is_ok();
+            if sent || self.replace_owner(project, Some(&brief)).await.is_ok() {
+                woken_projects.push(project.clone());
             }
         }
 
@@ -446,6 +427,7 @@ impl TaskManagerEngine {
                 "task is locked_done and immutable; create a rework_of task instead",
             ));
         }
+        self.require_answers(&task, false)?;
         let stamp = now_ms();
         let passed = exit_code == 0;
         let check = SelfCheckResult {
@@ -527,7 +509,9 @@ impl TaskManagerEngine {
             {
                 continue;
             }
-            if !t.locked_done && t.workflow_stage == Some(TaskWorkflowStage::WaitingAiAcceptance) {
+            if !t.locked_done && t.workflow_stage == Some(TaskWorkflowStage::WaitingAiAcceptance)
+                && !self.pending_answers(&t, false)?
+            {
                 grouped.entry(t.project.clone()).or_default().push(t);
             }
         }
@@ -606,6 +590,7 @@ impl TaskManagerEngine {
                 "task is locked_done and immutable; create a rework_of task instead",
             ));
         }
+        self.require_answers(&task, false)?;
         // 用户只看得懂人工测试文档：通过必须先通过它的完整性/具体性校验，再改任何状态。
         let guide = if passed {
             let g = guide.ok_or_else(|| {
@@ -760,6 +745,7 @@ impl TaskManagerEngine {
         let task = self.store.find_task_any_id(task_id)?.ok_or_else(|| {
             OrchestratorError::new(ErrorCode::TaskNotFound, format!("task {task_id} not found"))
         })?;
+        self.require_answers(&task, false)?;
         if task.verified_unmerged && task.worktree_branch.is_some() {
             return Err(OrchestratorError::new(
                 ErrorCode::InvalidInput,
@@ -955,6 +941,10 @@ impl TaskManagerEngine {
     }
 
     pub async fn rollover_owner_session(&self, project: &str) -> Result<RolloverResult> {
+        self.replace_owner(project, None).await
+    }
+
+    async fn replace_owner(&self, project: &str, reply: Option<&str>) -> Result<RolloverResult> {
         let proj = project.trim();
         if proj.is_empty() {
             return Err(OrchestratorError::new(
@@ -968,7 +958,7 @@ impl TaskManagerEngine {
             .iter()
             .filter(|t| t.status == Status::Running)
             .count();
-        if in_flight > 0 {
+        if reply.is_none() && in_flight > 0 {
             return Err(OrchestratorError::new(
                 ErrorCode::TaskRunning,
                 format!(
@@ -1008,15 +998,19 @@ impl TaskManagerEngine {
                 agent_preset: PROJECT_MANAGER_PRESET.into(),
             })
             .await?;
-        let _ = self
+        let sent = self
             .bridge
             .deliver_message(DeliverMessageRequest {
                 session_id: created.session_id.clone(),
-                text: brief_text,
+                text: match reply {
+                    Some(text) => format!("{brief_text}\n\n{text}"),
+                    None => brief_text,
+                },
                 source: MessageSourceKind::TaskManager,
                 attachments: Vec::new(),
             })
             .await;
+        if reply.is_some() { sent?; }
 
         let stamp = now_ms();
         let owner = OwnerSessionRecord {
@@ -1025,7 +1019,7 @@ impl TaskManagerEngine {
             cwd: proj.to_string(),
             rollover_count: next_count,
             context_tokens: 0,
-            in_flight_subagents: 0,
+            in_flight_subagents: in_flight,
             last_fingerprint: None,
             rollover_brief_path: Some(brief_path.to_string_lossy().to_string()),
             updated_at: stamp,
@@ -1187,7 +1181,7 @@ mod tests {
     };
     use crate::http::{HttpRequest, handle_http};
     use crate::models::{
-        FeaturePoint, ManualAcceptanceGuide, ManagerEntry, ReadingItem, RunMode, TaskReport,
+        EffectiveMode, FeaturePoint, ManualAcceptanceGuide, ManagerEntry, ReadingItem, RunMode, TaskReport,
     };
     use crate::orchestrator::{CreateTaskInput, EngineConfig};
     use crate::resume::StoredHeader;
@@ -1470,11 +1464,13 @@ mod tests {
                 purpose: "统一卡片样式".into(),
                 recommended_default: "8px".into(),
                 risk_level: None,
+                blocking: false,
             })
             .await
             .unwrap();
-        assert!(safe_pd.auto_applied);
-        assert_eq!(safe_pd.status, PendingDecisionStatus::AutoApplied);
+        assert!(!safe_pd.auto_applied);
+        assert_eq!(safe_pd.status, PendingDecisionStatus::Pending);
+        assert_eq!(engine.store.get_task(&t.id).unwrap().unwrap().status, Status::Queued);
 
         let danger_pd = engine
             .record_pending_decision(CreatePendingDecisionInput {
@@ -1484,6 +1480,7 @@ mod tests {
                 purpose: "重建表结构".into(),
                 recommended_default: "执行".into(),
                 risk_level: None,
+                blocking: false,
             })
             .await
             .unwrap();
@@ -1492,6 +1489,19 @@ mod tests {
         let paused_t = engine.store.get_task(&t.id).unwrap().unwrap();
         assert_eq!(paused_t.status, Status::Paused);
         assert_eq!(paused_t.pause_source, Some(PauseSource::Engine));
+        assert!(engine.update_status(&t.id, "resume", None).await.is_err());
+        let mixed = vec![
+            ResolveDecisionItem { id: safe_pd.id.clone(), user_answer: Some("12px".into()), confirm_default: false, dismiss: false },
+            ResolveDecisionItem { id: danger_pd.id.clone(), user_answer: None, confirm_default: true, dismiss: false },
+        ];
+        assert!(engine.resolve_pending_decisions(mixed).await.is_err());
+        assert_eq!(engine.store.get_pending_decision(&safe_pd.id).unwrap().unwrap().status, PendingDecisionStatus::Pending);
+
+        for (confirm_default, dismiss) in [(false, false), (true, false), (false, true)] {
+            assert!(engine.resolve_pending_decisions(vec![ResolveDecisionItem {
+                id: danger_pd.id.clone(), user_answer: Some(" ".into()), confirm_default, dismiss,
+            }]).await.is_err());
+        }
 
         let res = engine
             .resolve_pending_decisions(vec![ResolveDecisionItem {
@@ -1508,7 +1518,7 @@ mod tests {
             bridge
                 .messages()
                 .iter()
-                .any(|(sid, txt)| sid == "owner-sess-1" && txt.contains("12px"))
+                .any(|(sid, txt)| sid != "owner-sess-1" && txt.contains("12px"))
         );
     }
 

@@ -1028,7 +1028,7 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                         <div key={q.id} className="dsh-taskm-q-open" data-goal-question={q.id}>
                           <div className="dsh-taskm-meta-row">
                             {q.safety ? <span className="dsh-taskm-pill is-warn" data-goal-question-safety={q.safety}>{`${t('safetyGateLabel')}: ${q.safety}`}</span> : null}
-                            {q.blocking ? <span className="dsh-taskm-pill is-warn" data-goal-question-blocking="true">{t('pendingHumanTag')}</span> : null}
+                            {q.blocking || q.safety ? <span className="dsh-taskm-pill is-warn" data-goal-question-blocking="true">{t('pendingHumanTag')}</span> : null}
                           </div>
                           <div className="dsh-taskm-q-text">{renderMarkdown(q.text)}</div>
                           {q.recommendation ? (
@@ -1038,7 +1038,11 @@ export function ProjectGraphView(props: ProjectGraphViewProps) {
                             </div>
                           ) : null}
                           <div className="dsh-taskm-q-reply">
-                            <input className="dsh-taskm-input" value={replyDrafts[q.id] ?? ''} placeholder={t('replyPlaceholder')} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
+                            {q.options?.filter((o) => o.label.trim()).map(({ label }, i) => (
+                              <button type="button" className="dsh-taskm-btn" key={i} data-reply-option={label} disabled={busy !== null}
+                                onClick={() => setReplyDrafts((prev) => ({ ...prev, [q.id]: label }))}>{label}</button>
+                            ))}
+                            <input className="dsh-taskm-input" aria-label={q.text} value={replyDrafts[q.id] ?? ''} placeholder={t('replyPlaceholder')} onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
                             <button type="button" className="dsh-taskm-btn dsh-taskm-btn-primary" disabled={busy !== null || !(replyDrafts[q.id] ?? '').trim()} onClick={() => { void handleAnswer(task.id, q.id, replyDrafts[q.id] ?? '') }}>{t('sendReply')}</button>
                             {q.recommendation ? (
                               <button type="button" className="dsh-taskm-btn" disabled={busy !== null} onClick={() => { void handleAnswer(task.id, q.id, q.recommendation!) }}>{t('acceptRec')}</button>

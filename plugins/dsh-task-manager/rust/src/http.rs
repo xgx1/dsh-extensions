@@ -290,6 +290,8 @@ struct DecisionsPostBody {
     recommended_default: Option<String>,
     #[serde(default)]
     risk_level: Option<DecisionRiskLevel>,
+    #[serde(default)]
+    blocking: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -731,6 +733,7 @@ pub async fn handle_http(engine: &TaskManagerEngine, req: HttpRequest) -> HttpRe
                     purpose: body.purpose.unwrap_or_default(),
                     recommended_default: body.recommended_default.unwrap_or_default(),
                     risk_level: body.risk_level,
+                    blocking: body.blocking,
                 };
                 return match engine.record_pending_decision(input).await {
                     Ok(created) => json_response(201, &created),
