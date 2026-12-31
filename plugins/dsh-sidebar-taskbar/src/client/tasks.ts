@@ -75,6 +75,26 @@ function rootOf(list: SessionListState, start: SessionSummary): SessionId | unde
 }
 
 /**
+ * Walk `parentId` links up through subagents only: the conversation a
+ * Session's pending question belongs to. A fork is a conversation of its own,
+ * so its unanswered cards do not leave the root row waiting.
+ */
+function conversationRootOf(list: SessionListState, start: SessionSummary): SessionId | undefined {
+  const visited = new Set<SessionId>()
+  let summary: SessionSummary = start
+  for (;;) {
+    if (isTaskConsole(summary)) return undefined
+    if (!isSubagentSession(summary)) return summary.id
+    const parent: SessionSummary | undefined = summary.parentId === undefined
+      ? undefined
+      : list.byId[summary.parentId]
+    if (parent === undefined || visited.has(summary.id)) return undefined
+    visited.add(summary.id)
+    summary = parent
+  }
+}
+
+/**
  * Root conversations that count as running, including work their branch
  * descendants (subagents, forks) are still doing. Reads `byId` because
  * subagent rows may be projected into `byId` without appearing in `ids`.
@@ -93,9 +113,10 @@ export function runningRoots(
 }
 
 /**
- * Root conversations waiting on user input, including any branch descendant
+ * Root conversations waiting on user input, including any subagent descendant
  * with a pending interaction or an unanswered question card (so a root blocked
- * on a subagent or fork question does not falsely look finished).
+ * on a subagent question does not falsely look finished). Fork conversations
+ * are not rolled up: their cards stay their own.
  */
 export function waitingRoots(
   list: SessionListState,
@@ -104,7 +125,7 @@ export function waitingRoots(
   const waiting = new Set<SessionId>()
   for (const row of Object.values(list.byId)) {
     if (status.get(row.id)?.pendingInteraction === undefined && !hasPendingQuestions(row)) continue
-    const root = rootOf(list, row)
+    const root = conversationRootOf(list, row)
     if (root !== undefined) waiting.add(root)
   }
   return waiting

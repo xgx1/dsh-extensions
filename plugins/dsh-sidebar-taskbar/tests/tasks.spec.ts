@@ -267,18 +267,27 @@ describe('classifyTasks', () => {
     expect(groups.done).toEqual([])
   })
 
-  it('rolls an unanswered question on a chain of forks up to the root waiting row', () => {
+  it('keeps a fork conversation\'s unanswered card off the root waiting row', () => {
     const state = list([
       summary({ id: 'root', updatedAt: 1 }),
-      summary({ id: 'mid', parentId: sid('root'), updatedAt: 2 }),
-      summary({ id: 'leaf', parentId: sid('mid'), updatedAt: 3, projectionValues: questions(true) }),
+      summary({ id: 'fork', parentId: sid('root'), updatedAt: 2, projectionValues: questions(true) }),
     ])
     const groups = classifyTasks(state, statusOf({
-      root: { running: false },
-      leaf: { running: false },
-    }), new Set([sid('root')]))
-    expect(groups.waiting.map((row) => row.id)).toEqual(['root'])
-    expect(groups.done).toEqual([])
+      root: { running: true },
+      fork: { running: false },
+    }), new Set())
+    expect(groups.waiting).toEqual([])
+    expect(groups.running.map((row) => row.id)).toEqual(['root'])
+  })
+
+  it('still rolls a fork conversation\'s pending interaction to its own row only', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'fork', parentId: sid('root'), updatedAt: 2 }),
+    ])
+    const waiting = waitingRoots(state, statusOf({ fork: { pendingInteraction: pending('fork') } }))
+    expect(waiting.has(sid('root'))).toBe(false)
+    expect(waiting.has(sid('fork'))).toBe(true)
   })
 })
 
