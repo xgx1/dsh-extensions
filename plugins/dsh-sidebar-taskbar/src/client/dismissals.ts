@@ -45,7 +45,7 @@ export function recordRunning(
     const listedIds = new Set(list.ids)
     for (const id of [...seenRunning]) {
       const summary = list.byId[id]
-      if (!listedIds.has(id) || summary === undefined || !isTaskbarRoot(summary)) {
+      if (!listedIds.has(id) || summary === undefined || !isTaskbarRoot(list, summary)) {
         seenRunning.delete(id)
       }
     }
@@ -82,7 +82,7 @@ export function reduceDone(
   }
   for (const id of list.ids) {
     const summary = list.byId[id]
-    if (summary === undefined || !isTaskbarRoot(summary)) {
+    if (summary === undefined || !isTaskbarRoot(list, summary)) {
       shown.delete(id)
       announced.delete(id)
       seenRunning.delete(id)

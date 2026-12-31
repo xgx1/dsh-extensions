@@ -38,8 +38,9 @@ function isTaskConsole(session: SessionSummary): boolean {
   return preset === 'task-console-global' || preset === 'task-console-project' || preset === 'task-exec'
 }
 
-export function isTaskbarRoot(session: SessionSummary): boolean {
-  return !isSubagentSession(session) && !isTaskConsole(session)
+/** Whether the Session owns a task-bar row (it is the root of its lineage, not a branch). */
+export function isTaskbarRoot(list: SessionListState, session: SessionSummary): boolean {
+  return rootOf(list, session) === session.id
 }
 
 /**
@@ -52,28 +53,31 @@ export function hasPendingQuestions(session: SessionSummary): boolean {
 }
 
 /**
- * Walk `parentId` links up to the first conversation that is not a subagent.
- * Returns `undefined` when a parent link leaves the list or cycles.
+ * Walk `parentId` links up to the conversation that owns the task-bar row: a
+ * subagent, a fork, or a side chat belongs to its root's row. A subagent whose
+ * parent left the list has no row of its own; a fork whose parent left keeps
+ * its own row (the official lineage list's root fallback). Task consoles and
+ * cycles yield `undefined`.
  */
 function rootOf(list: SessionListState, start: SessionSummary): SessionId | undefined {
-  if (!isSubagentSession(start)) return isTaskConsole(start) ? undefined : start.id
   const visited = new Set<SessionId>()
-  let summary: SessionSummary | undefined = start
-  while (summary !== undefined && isSubagentSession(summary)) {
+  let summary: SessionSummary = start
+  for (;;) {
+    if (isTaskConsole(summary)) return undefined
     const parent: SessionSummary | undefined = summary.parentId === undefined
       ? undefined
       : list.byId[summary.parentId]
-    if (parent === undefined || visited.has(summary.id)) return undefined
+    if (parent === undefined) return isSubagentSession(summary) ? undefined : summary.id
+    if (visited.has(summary.id)) return undefined
     visited.add(summary.id)
     summary = parent
   }
-  return summary && !isTaskConsole(summary) ? summary.id : undefined
 }
 
 /**
- * Root conversations that count as running, including work their subagent
- * descendants are still doing. Reads `byId` because subagent rows may be
- * projected into `byId` without appearing in `ids`.
+ * Root conversations that count as running, including work their branch
+ * descendants (subagents, forks) are still doing. Reads `byId` because
+ * subagent rows may be projected into `byId` without appearing in `ids`.
  */
 export function runningRoots(
   list: SessionListState,
@@ -89,9 +93,9 @@ export function runningRoots(
 }
 
 /**
- * Root conversations waiting on user input, including any subagent descendant
+ * Root conversations waiting on user input, including any branch descendant
  * with a pending interaction or an unanswered question card (so a root blocked
- * on a subagent question does not falsely look finished).
+ * on a subagent or fork question does not falsely look finished).
  */
 export function waitingRoots(
   list: SessionListState,
@@ -118,7 +122,7 @@ export interface TaskGroups {
 
 /**
  * Classify the Session list snapshot and the unified UI status snapshot into
- * the three task-bar groups. Subagent-origin rows are rolled up to their root.
+ * the three task-bar groups. Subagent and forked rows are rolled up to their root.
  */
 export function classifyTasks(
   list: SessionListState,
@@ -132,7 +136,7 @@ export function classifyTasks(
   const pendingSet = waitingRoots(list, status)
   for (const id of list.ids) {
     const summary = list.byId[id]
-    if (summary === undefined || !isTaskbarRoot(summary)) continue
+    if (summary === undefined || !isTaskbarRoot(list, summary)) continue
     const facts = status.get(id)
     const active = (summary.retainedBy.mainView ?? 0) > 0
     const row: TaskRow = active

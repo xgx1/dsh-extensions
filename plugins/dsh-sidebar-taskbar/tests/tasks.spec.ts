@@ -247,10 +247,38 @@ describe('classifyTasks', () => {
     expect(groups.waiting).toEqual([])
   })
 
-  it('keeps a parented session that is not subagent-origin', () => {
+  it('keeps a forked session whose parent left the list on its own row', () => {
     const state = list([summary({ id: 'forked', parentId: sid('parent'), updatedAt: 1 })])
     const groups = classifyTasks(state, statusOf({ forked: { running: true } }), new Set())
     expect(groups.running.map((row) => row.id)).toEqual(['forked'])
+  })
+
+  it('rolls a forked session up to its root row instead of listing it twice', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'fork', parentId: sid('root'), updatedAt: 2 }),
+    ])
+    const groups = classifyTasks(state, statusOf({
+      root: { running: false },
+      fork: { running: true },
+    }), new Set())
+    expect(groups.running.map((row) => row.id)).toEqual(['root'])
+    expect(groups.waiting).toEqual([])
+    expect(groups.done).toEqual([])
+  })
+
+  it('rolls an unanswered question on a chain of forks up to the root waiting row', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'mid', parentId: sid('root'), updatedAt: 2 }),
+      summary({ id: 'leaf', parentId: sid('mid'), updatedAt: 3, projectionValues: questions(true) }),
+    ])
+    const groups = classifyTasks(state, statusOf({
+      root: { running: false },
+      leaf: { running: false },
+    }), new Set([sid('root')]))
+    expect(groups.waiting.map((row) => row.id)).toEqual(['root'])
+    expect(groups.done).toEqual([])
   })
 })
 
@@ -570,5 +598,21 @@ describe('subagent activity belongs to its root', () => {
     }))
     expect(next.shown).toEqual([])
     expect(next.unread).toEqual([])
+  })
+
+  it('announces a forked session completion on its root row only', () => {
+    const state = list([
+      summary({ id: 'root', updatedAt: 1 }),
+      summary({ id: 'fork', parentId: sid('root'), updatedAt: 2 }),
+    ])
+    const seen = new Set<SessionId>()
+    recordRunning(state, statusOf({ fork: { running: true } }), seen)
+    expect([...seen]).toEqual([sid('root')])
+    const next = reduceDone(EMPTY_DONE, state, statusOf({
+      root: { running: false },
+      fork: { running: false },
+    }), seen)
+    expect(next.shown).toEqual([sid('root')])
+    expect(next.shown).not.toContain(sid('fork'))
   })
 })
