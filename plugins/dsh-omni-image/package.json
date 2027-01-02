@@ -1,0 +1,9 @@
+{
+  "name": "dsh-omni-image",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./index.js",
+  "exports": { ".": "./index.js", "./package.json": "./package.json" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "scripts": { "test": "node --test index.test.js" }
+}
