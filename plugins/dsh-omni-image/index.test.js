@@ -31,7 +31,12 @@ test('omni_generate_image: CLI arguments, last line, attachment and failures', a
   ].join('\n'), { mode: 0o700 })
   const registered = []
   const attachment = { attachmentId: 'test', mediaType: 'image/png', bytes: data.length, width: 1, height: 1 }
+  let spec, hooks
+  const events = []
+  const agent = { id: 'owner', session: { append: (...args) => events.push(args) } }
   apply({
+    agents: { turnBoundaryOf: () => ({ lastTurn: 3 }) },
+    jobs: { start(value) { spec = value; hooks = spec.run(); return 'omni-1' } },
     tools: { register: tool => registered.push(tool) },
     attachments: {
       imageLimits: { maxImageBytes: 1024, maxMessageImageBytes: 1024 },
@@ -40,7 +45,7 @@ test('omni_generate_image: CLI arguments, last line, attachment and failures', a
   })
   assert.deepEqual(registered.map(tool => tool.name), ['omni_generate_image'])
   const [tool] = registered
-  const run = (prompt, signal = AbortSignal.timeout(2000)) => tool.execute({ prompt }, { signal })
+  const run = (prompt, signal = AbortSignal.timeout(2000)) => tool.execute({ prompt, wait: true }, { signal })
   const value = await run('--猫 $(id); *')
   const image = { type: 'image', attachment }
   assert.deepEqual(value, { path, image })
@@ -49,4 +54,19 @@ test('omni_generate_image: CLI arguments, last line, attachment and failures', a
   await assert.rejects(run('bad'), /PNG/)
   await assert.rejects(run('fail'), /busy/)
   await assert.rejects(run('wait', AbortSignal.timeout(100)), { name: 'TimeoutError' })
+  const start = prompt => tool.execute({ prompt }, { agent, callId: 'sub', rootCallId: 'root', signal: AbortSignal.timeout(2000) })
+  const ticket = await start('--猫 $(id); *')
+  assert.deepEqual(ticket, { jobId: 'omni-1' })
+  assert.match(tool.output.render({}, ticket)[0].text, /omni-1/)
+  assert.equal(spec.owner, agent.id)
+  assert.deepEqual(spec.toolCall, { callId: 'sub', rootCallId: 'root' })
+  assert.deepEqual(await hooks.done, { status: 'completed', result: path })
+  assert.deepEqual(events, [['deliverables/presented', { turn: 3, callId: 'sub', files: [{ path }] }]])
+  await start('fail')
+  assert.match((await hooks.done).detail, /busy/)
+  await start('wait')
+  hooks.cancel()
+  assert.equal((await hooks.done).status, 'killed')
+  await assert.rejects(start('  '), /prompt/)
+  assert.equal(events.length, 1)
 })
