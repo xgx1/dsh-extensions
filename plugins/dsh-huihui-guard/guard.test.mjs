@@ -166,3 +166,40 @@ test('unrelated failure follows the existing retry handler; non-repeating stream
   ]
   expect(await Array.fromAsync(hooks['llm/stream'](model, () => chunks))).toEqual(chunks)
 })
+
+test('incremental replies suppress copied prefixes across turns, but a newer full-text request wins', async () => {
+  const { hooks } = fixture()
+  const message = (kind, text) => ({
+    role: kind === 'model' ? 'assistant' : 'user',
+    source: { kind },
+    content: [{ type: 'text', text }],
+  })
+  const old = Array.from({ length: 12 }, (_, i) => `第${i}站：完成路标检查并登记位置。`).join('\n')
+  const messages = [
+    message('model', old),
+    message('user', '你不要重复已经说过的内容，只输出新增内容'),
+    message('model', '下一站是西湖。'),
+    message('user', '继续'),
+    message('notice', '系统提示'),
+  ]
+  const run = (text, route = model) =>
+    Array.fromAsync(
+      hooks['llm/stream']({ ...route, messages }, () => [
+        ...[...text].map((text) => ({ type: 'text-delta', index: 0, text })),
+        { type: 'block-end', index: 0 },
+        { type: 'finish', reason: { kind: 'stop' } },
+      ]),
+    )
+  const copy = '好的。\n' + old.replaceAll('\n', '  ')
+  const denied = await run(copy)
+  expect(denied.at(-1).reason.kind).toBe('error')
+  expect(denied.some((c) => c.type === 'text-delta')).toBe(false)
+  expect((await run(old.slice(0, 70))).at(-1).reason.kind).toBe('error')
+  const fresh = Array.from({ length: 12 }, (_, i) => `新发现${i}：湖边有一条铺满鹅卵石的小路。`).join('\n')
+  expect((await run(fresh)).map((c) => c.text).join('')).toBe(fresh)
+  expect((await run(old, { ...model, provider: 'other' })).at(-1).reason.kind).toBe('stop')
+  messages.push(message('user', '重新给我完整全文'))
+  expect((await run(old)).at(-1).reason.kind).toBe('stop')
+  messages.push(message('user', '你说的内容又有重复部分，不要这样'))
+  expect((await run(old)).at(-1).reason.kind).toBe('error')
+})

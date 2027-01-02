@@ -6,7 +6,7 @@ export const inject = ['systemPrompt', 'tools', 'llm']
 const local = (route) => route?.provider === 'huihui-local' && route.model === 'qwen3.6-35b-a3b-huihui'
 const code = 'HUIHUI_REPEATED_OUTPUT'
 const prompt =
-  '不要重复已完成的操作。连续两次没有新信息就换方法；失败先判断原因，不要原样重试。证据足够时直接回答，无法完成就说明缺口。'
+  '不要重复已完成的操作。连续两次没有新信息就换方法；失败先判断原因，不要原样重试。证据足够时直接回答，无法完成就说明缺口。用户要求只输出新增内容时，从上次结束的位置继续，不要回顾、复述或重写前文。'
 const notice = (text) =>
   createUserMessage({
     source: { kind: 'repeat-tool-reminder', form: 'notice', summary: 'Huihui 防循环' },
@@ -40,6 +40,67 @@ function repeating(text) {
   return false
 }
 
+const visible = (m) =>
+  m.content
+    .filter((c) => c.type === 'text')
+    .map((c) => c.text)
+    .join('\n')
+function previousText(messages = []) {
+  let count = 0
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role !== 'user' || m.source?.kind !== 'user') continue
+    const text = visible(m).trim()
+    if (++count > 5) return ''
+    if (/^(继续|接着写|接着来|然后呢|再来|下一段|续写)[。！!？?]*$/.test(text)) continue
+    if (/(?:输出|给我|发我|重发|展示)(?:完整|全文|原文)/.test(text)) return ''
+    const incremental =
+      /(?:只|仅)(?:输出|给我|写|说|返回|展示|显示)?(?:新增|增量|新内容)|(?:不要|别|禁止|不再|不用)(?:再)?(?:重复|复述|重述|回顾)|(?:又|仍然|还是).{0,6}重复.{0,12}(?:不要|别)/
+    if (!incremental.test(text)) return ''
+    return messages
+      .filter((x) => x.role === 'assistant' && x.source?.kind === 'model')
+      .slice(-5)
+      .map((x) => visible(x).replace(/\s/g, ''))
+      .join('\n')
+  }
+  return ''
+}
+
+// Hold one window so a copied opening never reaches the stream consumer.
+async function* incremental(stream, history, stop) {
+  let pending
+  for await (const chunk of stream) {
+    if (chunk.type !== 'text-delta') {
+      if (pending) {
+        const tail = pending.text.replace(/\s/g, '')
+        if (tail.length >= 48 && history.includes(tail)) {
+          yield stop
+          return
+        }
+        yield pending
+      }
+      pending = undefined
+      yield chunk
+      continue
+    }
+    const text = (pending?.text ?? '') + chunk.text
+    pending = { ...chunk, text }
+    const plain = text.replace(/\s/g, '')
+    if (plain.length < 96 && text.length < 512) continue
+    for (let i = 0; i + 96 <= plain.length; i += 24) {
+      let matches = 0
+      for (let j = i; j < i + 96; j += 24) if (history.includes(plain.slice(j, j + 24))) matches++
+      if (matches >= 3) {
+        yield stop
+        return
+      }
+    }
+    yield pending
+    pending = undefined
+  }
+  if (pending) yield pending
+}
+
 async function* monitor(options, next) {
   if (!local(options) || options.purpose != null) return yield* next()
   const stop = {
@@ -50,7 +111,8 @@ async function* monitor(options, next) {
     block,
     type,
     checked = 0
-  for await (const chunk of next()) {
+  const history = previousText(options.messages)
+  for await (const chunk of history ? incremental(next(), history, stop) : next()) {
     if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
       if (block !== chunk.index || type !== chunk.type) {
         block = chunk.index
@@ -102,7 +164,7 @@ export function apply(ctx) {
               turn,
               step,
               message: notice(
-                '上次生成出现复读。换一种简短思路，直接给出结论或缺失信息，不要重复已经执行的工具。',
+                '上次生成出现复读。遵守用户最新指令；要求增量时，跳过前文，只写新增部分，没有新增就简短说明。不要重复已经执行的工具。',
               ),
             },
             { surfaceOp: 'append' },
