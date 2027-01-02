@@ -3,13 +3,13 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 export const name = 'huihui-loop-guard'
 export const inject = ['systemPrompt', 'tools', 'llm']
-const local = (route) => route?.provider === 'huihui-local' && route.model === 'qwen3.6-35b-a3b-huihui'
+const local = (route) => route?.provider === 'heretic-local' && route.model === 'qwen3.5-2b-heretic-bf16'
 const code = 'HUIHUI_REPEATED_OUTPUT'
 const prompt =
-  '不要重复已完成的操作。连续两次没有新信息就换方法；失败先判断原因，不要原样重试。证据足够时直接回答，无法完成就说明缺口。用户要求只输出新增内容时，从上次结束的位置继续，不要回顾、复述或重写前文。'
+  '不要重复已完成的操作。连续两次没有新信息就换方法；失败先判断原因，不要原样重试。证据足够时直接回答，无法完成就说明缺口。用户指定的必含词须原样出现，不能仅用近义词替代。用户要求只输出新增内容时，从上次结束的位置继续，不要回顾、复述或重写前文。'
 const notice = (text) =>
   createUserMessage({
-    source: { kind: 'repeat-tool-reminder', form: 'notice', summary: 'Huihui 防循环' },
+    source: { kind: 'repeat-tool-reminder', form: 'notice', summary: '本地模型防循环' },
     content: [{ type: 'text', text }],
   })
 const waits = /^(job_output|terminal_read|ego_wait(?:_.*)?|ego_verify)$/
@@ -105,7 +105,7 @@ async function* monitor(options, next) {
   if (!local(options) || options.purpose != null) return yield* next()
   const stop = {
     type: 'finish',
-    reason: { kind: 'error', failure: { code, message: 'Huihui 连续重复输出，已停止本次生成。' } },
+    reason: { kind: 'error', failure: { code, message: '本地模型连续重复输出，已停止本次生成。' } },
   }
   let text = '',
     block,

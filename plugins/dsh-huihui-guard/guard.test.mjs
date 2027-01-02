@@ -1,6 +1,6 @@
 import { test, expect } from 'bun:test'
 import { apply } from './index.mjs'
-const model = { provider: 'huihui-local', model: 'qwen3.6-35b-a3b-huihui' }
+const model = { provider: 'heretic-local', model: 'qwen3.5-2b-heretic-bf16' }
 function fixture() {
   const hooks = {},
     agent = { session: { append: (...args) => (hooks.log = args) } }
