@@ -21,9 +21,14 @@ test('omni_generate_image: CLI arguments, last line, attachment and failures', a
   await writeFile(path, data)
   await writeFile(`${home}/.local/bin/omni-h3`, [
     '#!/bin/sh',
-    '[ "$#" = 3 ] && [ "$1" = image ] && [ "$2" = -- ] || exit 2',
-    'echo "$3" >> "$HOME/order"',
-    'case "$3" in',
+    '[ "$1" = image ] || exit 2',
+    'shift; refs=""',
+    'if [ "$1" = --character ]; then python3 -c \'import json,sys;print(json.dumps(sys.argv[1:]))\' "$@" > "$HOME/args"; echo "$HOME/Pictures/Omni-H3/test image.png"; exit; fi',
+    'while [ "$1" = --ref ]; do refs="$refs$2|"; shift 2; done',
+    '[ "$1" = -- ] && [ "$#" = 2 ] || exit 2',
+    'shift',
+    'echo "$refs$1" >> "$HOME/order"',
+    'case "$1" in',
     '  locked) if mkdir "$HOME/first" 2>/dev/null; then echo "已有一个生成任务占用显卡，稍后重试。" >&2; exit 1; fi; echo "$HOME/Pictures/Omni-H3/test image.png";;',
     '  slow) sleep 0.15; echo "$HOME/Pictures/Omni-H3/test image.png";;',
     '  fail) echo busy >&2; exit 1;;',
@@ -54,12 +59,33 @@ test('omni_generate_image: CLI arguments, last line, attachment and failures', a
   const image = { type: 'image', attachment }
   assert.deepEqual(value, { path, image })
   assert.deepEqual(tool.output.render({}, value), [{ type: 'text', text: path }, image])
+  const submit = args => tool.execute({ prompt: '--猫 $(id); *', wait: true, ...args }, { signal: AbortSignal.timeout(2000) })
+  await assert.rejects(submit({ mode: 'consistency', ref: path }), /三视图/)
+  await assert.rejects(submit({ mode: 'consistency' }), /三视图/)
+  const a = { name: '甲', sheet: path }
+  const b = { name: '乙', sheet: `${folder}/second.png` }
+  await assert.rejects(submit({ characters: [b] }), /三视图/)
+  await writeFile(b.sheet, data)
+  await assert.rejects(submit({ characters: [a, { ...b, name: a.name }] }), /重复/)
+  await assert.rejects(submit({ characters: [a, { ...b, sheet: path }] }), /重复/)
+  await assert.rejects(submit({ characters: [a], ref: path }), /三视图/)
+  await assert.rejects(submit({ width: 832 }), /尺寸/)
+  await assert.rejects(submit({ width: 1024, height: 1536 }), /尺寸/)
+  await assert.rejects(submit({ seed: -1 }), /seed/)
+  assert.deepEqual(await submit({ characters: [a, b], seed: 0, width: 832, height: 1216 }), value)
+  assert.deepEqual(JSON.parse(await readFile(`${home}/args`, 'utf8')), ['--character', '甲', path, '--character', '乙', b.sheet, '--size', '832', '1216', '--seed', '0', '--', '--猫 $(id); *'])
+  const withRef = (ref, prompt = '--猫 $(id); *') => tool.execute({ prompt, ref, wait: true }, { signal: AbortSignal.timeout(2000) })
+  assert.deepEqual(await withRef('/a.png'), value)
+  assert.deepEqual(await withRef(['/a.png', '/b.png']), value)
+  await assert.rejects(withRef('rel.png'), /ref/)
+  await assert.rejects(withRef(['']), /ref/)
+  await assert.rejects(withRef([1]), /ref/)
   await assert.rejects(run('  '), /prompt/)
   await assert.rejects(run('bad'), /PNG/)
   await assert.rejects(run('fail'), /busy/)
   await assert.rejects(run('wait', AbortSignal.timeout(100)), { name: 'TimeoutError' })
-  const start = prompt => tool.execute({ prompt }, { agent, callId: 'sub', rootCallId: 'root', signal: AbortSignal.timeout(2000) })
-  const ticket = await start('--猫 $(id); *')
+  const start = (prompt, ref) => tool.execute({ prompt, ref }, { agent, callId: 'sub', rootCallId: 'root', signal: AbortSignal.timeout(2000) })
+  const ticket = await start('--猫 $(id); *', ['/a.png'])
   assert.deepEqual(ticket, { jobId: 'omni-1' })
   assert.match(tool.output.render({}, ticket)[0].text, /omni-1/)
   assert.equal(spec.owner, agent.id)
@@ -81,11 +107,11 @@ test('omni_generate_image: CLI arguments, last line, attachment and failures', a
   const skipped = hooks
   await start('fail')
   const failed = hooks
-  const last = run('locked')
+  const last = withRef(['/a.png', '/b.png'], 'locked')
   skipped.cancel()
   assert.equal((await skipped.done).status, 'killed')
   assert.equal((await first.done).status, 'completed')
   assert.equal((await failed.done).status, 'failed')
   assert.equal((await last).path, path)
-  assert.equal(await readFile(`${home}/order`, 'utf8'), 'slow\nfail\nlocked\nlocked\n')
+  assert.equal(await readFile(`${home}/order`, 'utf8'), 'slow\nfail\n/a.png|/b.png|locked\n/a.png|/b.png|locked\n')
 })
