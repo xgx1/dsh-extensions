@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { apply } from './index.js'
 
 test('omni_generate_image: CLI arguments, last line, attachment and failures', async t => {
@@ -12,6 +12,7 @@ test('omni_generate_image: CLI arguments, last line, attachment and failures', a
     process.env.HOME = old
     await rm(home, { recursive: true })
   })
+  await mkdir(`${home}/.local/share/omni-h3`, { recursive: true })
   await mkdir(`${home}/.local/bin`, { recursive: true })
   const folder = `${home}/Pictures/Omni-H3`
   await mkdir(folder, { recursive: true })
@@ -21,7 +22,10 @@ test('omni_generate_image: CLI arguments, last line, attachment and failures', a
   await writeFile(`${home}/.local/bin/omni-h3`, [
     '#!/bin/sh',
     '[ "$#" = 3 ] && [ "$1" = image ] && [ "$2" = -- ] || exit 2',
+    'echo "$3" >> "$HOME/order"',
     'case "$3" in',
+    '  locked) if mkdir "$HOME/first" 2>/dev/null; then echo "已有一个生成任务占用显卡，稍后重试。" >&2; exit 1; fi; echo "$HOME/Pictures/Omni-H3/test image.png";;',
+    '  slow) sleep 0.15; echo "$HOME/Pictures/Omni-H3/test image.png";;',
     '  fail) echo busy >&2; exit 1;;',
     '  bad) echo relative.png; exit 0;;',
     '  wait) exec sleep 10;;',
@@ -69,4 +73,19 @@ test('omni_generate_image: CLI arguments, last line, attachment and failures', a
   assert.equal((await hooks.done).status, 'killed')
   await assert.rejects(start('  '), /prompt/)
   assert.equal(events.length, 1)
+
+  await writeFile(`${home}/order`, '')
+  await start('slow')
+  const first = hooks
+  await start('wait')
+  const skipped = hooks
+  await start('fail')
+  const failed = hooks
+  const last = run('locked')
+  skipped.cancel()
+  assert.equal((await skipped.done).status, 'killed')
+  assert.equal((await first.done).status, 'completed')
+  assert.equal((await failed.done).status, 'failed')
+  assert.equal((await last).path, path)
+  assert.equal(await readFile(`${home}/order`, 'utf8'), 'slow\nfail\nlocked\nlocked\n')
 })
